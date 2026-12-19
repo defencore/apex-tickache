@@ -151,7 +151,8 @@
             <ol>
               <li>Use the base URL above. On the server itself, the default is <code>http://127.0.0.1:8787/api/v1</code>. From another machine, use the server’s HTTPS address.</li>
               <li>Read the token from <code>data/token</code> on the server. Send it in the <code>Authorization: Bearer</code> header. The token grants full access. Keep it out of URLs.</li>
-              <li>Choose a request below. Use <strong>Send request</strong> to test a JSON read here, or <strong>Copy curl</strong> and paste the command into Bash or zsh. The dashboard uses your connected session automatically.</li>
+              <li>Choose a request below. Use <strong>Send request</strong> to test a read here, or <strong>Copy curl</strong> and paste the command into Bash or zsh. The dashboard uses your connected session automatically.</li>
+              <li>Choose <strong>Live records</strong> to follow new events. Supply the last processed cursor to resume. Use the snapshot list to check for closed or revised windows.</li>
               <li>For a snapshot, start with <strong>List streams</strong>, select a stream in <strong>List snapshots</strong>, then use the window’s <code>start_ms</code> to preview or download it. Only closed windows are available.</li>
             </ol>
             <p>For browser clients on another origin, add that origin to <code>TICKACHE_ORIGINS</code>. A 401 means the token is missing or invalid. Reconnect with the current token after a rotation.</p>

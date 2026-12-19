@@ -9,6 +9,7 @@ use std::{
     sync::{Mutex, RwLock},
 };
 use subtle::ConstantTimeEq;
+use tokio_util::sync::CancellationToken;
 
 pub fn lock(dir: &Path) -> Result<File> {
     let mut builder = fs::DirBuilder::new();
@@ -52,7 +53,7 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
 
 pub struct Token {
     path: PathBuf,
-    value: RwLock<String>,
+    value: RwLock<(String, CancellationToken)>,
     rotation: Mutex<()>,
 }
 
@@ -80,7 +81,7 @@ impl Token {
         };
         Ok(Self {
             path,
-            value: RwLock::new(value),
+            value: RwLock::new((value, CancellationToken::new())),
             rotation: Mutex::new(()),
         })
     }
@@ -97,16 +98,15 @@ impl Token {
         // Keep the lock seen by request handlers out of the fsync path.
         let _guard = self.rotation.lock().unwrap();
         let token = Self::generate(&self.path)?;
-        *self.value.write().unwrap() = token.clone();
+        let mut current = self.value.write().unwrap();
+        current.1.cancel();
+        *current = (token.clone(), CancellationToken::new());
         Ok(token)
     }
-    pub fn accepts(&self, supplied: &str) -> bool {
-        self.value
-            .read()
-            .unwrap()
-            .as_bytes()
-            .ct_eq(supplied.as_bytes())
-            .into()
+    // Bind long-lived readers to the exact token they authenticated with.
+    pub fn authorize(&self, supplied: &str) -> Option<CancellationToken> {
+        let current = self.value.read().unwrap();
+        bool::from(current.0.as_bytes().ct_eq(supplied.as_bytes())).then(|| current.1.clone())
     }
 }
 
@@ -121,7 +121,11 @@ mod tests {
         assert!(lock(&dir).is_err());
         let token = Token::load(&dir)?;
         let secret = token.rotate()?;
-        assert!(Token::load(&dir)?.accepts(&secret));
+        let session = token.authorize(&secret).unwrap();
+        assert!(Token::load(&dir)?.authorize(&secret).is_some());
+        token.rotate()?;
+        assert!(session.is_cancelled());
+        assert!(token.authorize(&secret).is_none());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

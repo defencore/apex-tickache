@@ -1,9 +1,11 @@
+mod live;
+
 use crate::{
     download,
     engine::{self, Change, Engine},
     files::Token,
     metrics::Host,
-    model::{Feed, Market, Snapshot, Subscription, exchange_key},
+    model::{Feed, Market, Snapshot, Subscription, TimeBasis, exchange_key},
 };
 use axum::{
     Json, Router,
@@ -38,6 +40,7 @@ pub struct App {
     pub started: Instant,
     pub control: mpsc::Sender<Action>,
     pub jobs: TaskTracker,
+    pub stop: tokio_util::sync::CancellationToken,
 }
 
 #[derive(Debug)]
@@ -77,14 +80,15 @@ impl IntoResponse for ApiError {
     }
 }
 
-async fn authenticate(State(app): State<App>, request: Request, next: Next) -> Response {
+async fn authenticate(State(app): State<App>, mut request: Request, next: Next) -> Response {
     let authorized = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
-        .is_some_and(|s| app.token.accepts(s));
-    let mut response = if authorized {
+        .and_then(|s| app.token.authorize(s));
+    let mut response = if let Some(session) = authorized {
+        request.extensions_mut().insert(session);
         next.run(request).await
     } else {
         let mut res = ApiError::new(StatusCode::UNAUTHORIZED, "A valid bearer token is required")
@@ -103,8 +107,12 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(origins)
         .allow_methods([Method::GET, Method::POST, Method::DELETE])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
-        .expose_headers([header::CONTENT_DISPOSITION])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::IF_MATCH,
+        ])
+        .expose_headers([header::CONTENT_DISPOSITION, header::ETAG])
         .allow_private_network(true)
         .max_age(Duration::from_secs(300));
     let protected = Router::new()
@@ -118,6 +126,7 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
         .route("/status", get(status))
         .route("/subscriptions", get(subscriptions).post(subscribe))
         .route("/subscriptions/{id}", delete(pause))
+        .route("/subscriptions/{id}/live", get(live::connect))
         .route("/subscriptions/{id}/snapshots", get(list))
         .route("/subscriptions/{id}/snapshots/{start}", get(single))
         .route(
@@ -276,16 +285,22 @@ async fn clear(State(app): State<App>, Path(id): Path<String>) -> Result<StatusC
 async fn clear_all(State(app): State<App>) -> Result<StatusCode, ApiError> {
     mutate(app, Change::Clear(None)).await
 }
+#[cfg(test)]
+mod selection_tests;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Period {
     from_ms: Option<u64>,
     to_ms: Option<u64>,
+    #[serde(default)]
+    time_basis: TimeBasis,
 }
+
 async fn selected(
     app: &App,
     id: &str,
-    q: Period,
+    q: &Period,
 ) -> Result<(PathBuf, Feed, Vec<Snapshot>), ApiError> {
     let from = q.from_ms.unwrap_or(0);
     let to = q.to_ms.unwrap_or(u64::MAX);
@@ -295,7 +310,7 @@ async fn selected(
             "from_ms must precede to_ms",
         ));
     }
-    Ok(app.engine.snapshots(id, from, to).await?)
+    Ok(app.engine.snapshots(id, from, to, q.time_basis).await?)
 }
 #[derive(serde::Serialize)]
 struct SnapshotInfo {
@@ -317,7 +332,8 @@ impl From<Snapshot> for SnapshotInfo {
 struct Manifest {
     snapshots: Vec<SnapshotInfo>,
     format: &'static str,
-    time_basis: &'static str,
+    time_basis: TimeBasis,
+    selection_basis: TimeBasis,
     schema_version: u8,
 }
 async fn list(
@@ -325,11 +341,12 @@ async fn list(
     Path(id): Path<String>,
     Query(q): Query<Period>,
 ) -> Result<Json<Manifest>, ApiError> {
-    let (_, feed, snapshots) = selected(&app, &id, q).await?;
+    let (_, feed, snapshots) = selected(&app, &id, &q).await?;
     Ok(Json(Manifest {
         snapshots: snapshots.into_iter().map(SnapshotInfo::from).collect(),
         format: "ndjson.gz",
-        time_basis: "received_ms",
+        time_basis: TimeBasis::ReceivedMs,
+        selection_basis: q.time_basis,
         schema_version: if feed.is_trade() { 1 } else { 2 },
     }))
 }
@@ -338,19 +355,44 @@ async fn range(
     Path(id): Path<String>,
     Query(q): Query<Period>,
 ) -> Result<Response, ApiError> {
-    let (dir, _, list) = selected(&app, &id, q).await?;
+    let (dir, _, list) = selected(&app, &id, &q).await?;
     download::archive(dir, id, list).await
 }
 async fn lookup(app: &App, id: &str, start: u64) -> Result<(PathBuf, Snapshot), ApiError> {
     let (dir, snapshot) = app.engine.snapshot(id, start).await?;
     Ok((dir, snapshot.ok_or_else(ApiError::missing)?))
 }
+
+fn matches_revision(headers: &axum::http::HeaderMap, etag: Option<&str>) -> bool {
+    !headers.contains_key(header::IF_MATCH)
+        || headers.get_all(header::IF_MATCH).iter().any(|field| {
+            field.to_str().is_ok_and(|value| {
+                value.trim() == "*" || value.split(',').any(|tag| Some(tag.trim()) == etag)
+            })
+        })
+}
+
 async fn single(
     State(app): State<App>,
     Path((id, start)): Path<(String, u64)>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
     let (dir, snapshot) = lookup(&app, &id, start).await?;
-    download::archive(dir, id, vec![snapshot]).await
+    let etag = snapshot.sha256.as_ref().map(|hash| format!("\"{hash}\""));
+    if !matches_revision(&headers, etag.as_deref()) {
+        return Err(ApiError::new(
+            StatusCode::PRECONDITION_FAILED,
+            "Snapshot revision does not match. Refresh the snapshot list.",
+        ));
+    }
+    let mut response = download::archive(dir, id, vec![snapshot]).await?;
+    if let Some(tag) = etag {
+        response.headers_mut().insert(
+            header::ETAG,
+            HeaderValue::from_str(&tag).map_err(anyhow::Error::from)?,
+        );
+    }
+    Ok(response)
 }
 async fn preview(
     State(app): State<App>,

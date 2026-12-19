@@ -171,7 +171,9 @@ async function apiResponse(path, method = "GET", data, download = false, cancel)
   if (!current) throw new Error("Connect to a server first.");
   const headers = path === "/healthz" ? {} : { Authorization: "Bearer " + current.token };
   if (data) headers["Content-Type"] = "application/json";
-  const signal = AbortSignal.any([current.abort.signal, AbortSignal.timeout(download ? 3600000 : 20000), cancel].filter(Boolean));
+  const discovery = path.startsWith("/pairs?") || (path === "/subscriptions" && method === "POST");
+  const timeoutMs = download ? 3600000 : discovery ? 65000 : 20000;
+  const signal = AbortSignal.any([current.abort.signal, AbortSignal.timeout(timeoutMs), cancel].filter(Boolean));
   try {
     return await fetch(apiUrl(path), {
       method, headers, signal, cache: "no-store", redirect: "error", credentials: "omit",
@@ -995,6 +997,10 @@ async function preview(s, file) {
     ...(canRecover(s) ? {"Recovered trades": number(file.recovered)} : {}),
     ...(checksHistory(s) ? {"Reconnect check": capitalize(file.reconciliation ?? (file.pending_checks ? "pending" : "unknown"))} : {}),
     ...(file.pending_checks ? {"Pending checks": number(file.pending_checks)} : {}),
+    ...(file.source_rows != null ? {"Rows with source time": number(file.source_rows)} : {}),
+    ...(file.source_min_ms != null ? {"Earliest source (UTC)": preciseStamp(file.source_min_ms)} : {}),
+    ...(file.source_max_ms != null ? {"Latest source (UTC)": preciseStamp(file.source_max_ms)} : {}),
+    ...(file.sha256 ? {"Gzip SHA-256": element("code", "", file.sha256)} : {}),
   }), info);
   $("#detail-content").replaceChildren(target);
   $("#detail").showModal();

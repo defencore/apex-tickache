@@ -1,5 +1,6 @@
 //! Per-writer counters. Only the writer touches these on the ingestion path.
 use super::{JOURNAL, Store};
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{self, BufWriter, Write},
@@ -9,6 +10,7 @@ use std::{
 pub(super) struct Archive {
     out: BufWriter<File>,
     pub bytes: u64,
+    digest: Sha256,
 }
 
 impl Archive {
@@ -16,19 +18,21 @@ impl Archive {
         Self {
             out: BufWriter::new(file),
             bytes: 0,
+            digest: Sha256::new(),
         }
     }
 
-    pub fn finish(mut self) -> io::Result<u64> {
+    pub fn finish(mut self) -> io::Result<(u64, String)> {
         self.flush()?;
         self.out.get_ref().sync_all()?;
-        Ok(self.bytes)
+        Ok((self.bytes, format!("{:x}", self.digest.finalize())))
     }
 }
 
 impl Write for Archive {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let written = self.out.write(data)?;
+        self.digest.update(&data[..written]);
         self.bytes += written as u64;
         Ok(written)
     }

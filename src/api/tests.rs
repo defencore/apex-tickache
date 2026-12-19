@@ -26,6 +26,7 @@ struct Client {
     engine: Arc<Engine>,
     token: String,
     actions: mpsc::Receiver<Action>,
+    stop: tokio_util::sync::CancellationToken,
 }
 
 impl Client {
@@ -40,8 +41,10 @@ impl Client {
             started: Instant::now(),
             control,
             jobs: TaskTracker::new(),
+            stop: tokio_util::sync::CancellationToken::new(),
         };
         Self {
+            stop: app.stop.clone(),
             router: router(app, vec![HeaderValue::from_static(ORIGIN)]),
             engine,
             token: fs::read_to_string(dir.join("token")).unwrap().trim().into(),
@@ -115,6 +118,39 @@ async fn json_body(response: Response) -> Value {
 }
 
 #[tokio::test]
+async fn idle_live_readers_exit_on_rotation_and_shutdown() {
+    use futures_util::StreamExt;
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("subscriptions.json"),
+        json!([{"config":subscription(),"enabled":false}]).to_string(),
+    )
+    .unwrap();
+    let mut client = Client::open(dir.path()).await;
+    let path = format!("/subscriptions/{ID}/live");
+    for rotate in [true, false] {
+        let response = client.call(Method::GET, &path, None, 200).await;
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let mut stream = response.into_body().into_data_stream();
+        let ready: Value = serde_json::from_slice(&stream.next().await.unwrap().unwrap()).unwrap();
+        assert_eq!(ready["type"], "ready");
+        if rotate {
+            let response = client.call(Method::POST, "/token", None, 200).await;
+            client.token = json_body(response).await["token"].as_str().unwrap().into();
+        } else {
+            client.stop.cancel();
+        }
+        assert!(
+            timeout(Duration::from_secs(1), stream.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    client.close().await;
+}
+
+#[tokio::test]
 async fn rotation_revokes_previous_token_and_persists_the_replacement() {
     let dir = tempdir().unwrap();
     let mut client = Client::open(dir.path()).await;
@@ -128,7 +164,12 @@ async fn rotation_revokes_previous_token_and_persists_the_replacement() {
     let data = json_body(rotated).await;
     let new_token = data["token"].as_str().unwrap();
     assert_ne!(new_token, client.token);
-    assert!(Token::load(dir.path()).unwrap().accepts(new_token));
+    assert!(
+        Token::load(dir.path())
+            .unwrap()
+            .authorize(new_token)
+            .is_some()
+    );
     client.call(Method::GET, "/status", None, 401).await;
     client.call(Method::POST, "/service/stop", None, 401).await;
     client.token = new_token.into();
@@ -590,7 +631,7 @@ async fn live_clear_fences_the_writer_and_restarts_the_source() {
     let stream = &status["subscriptions"][0];
     let archived: u64 = client
         .engine
-        .snapshots(ID, 0, u64::MAX)
+        .snapshots(ID, 0, u64::MAX, TimeBasis::ReceivedMs)
         .await
         .unwrap()
         .2

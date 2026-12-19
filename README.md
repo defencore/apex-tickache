@@ -1,10 +1,12 @@
 # APEX Tickache
 
-A Rust service for caching trades, order books, liquidation reports, open interest and mark prices from [ten exchanges](#exchanges-and-feeds) on a small VPS. One binary serves a REST API and a browser dashboard. The [hosted dashboard](https://apex.tickache.defencore.com/) connects directly to the API address you select. All market data comes from live public endpoints. No exchange credentials are needed.
+A Rust service for caching trades, order books, liquidation reports, open interest and mark prices from [ten exchanges](#exchanges-and-feeds) on a small VPS. One binary serves a REST API, live NDJSON streams and a browser dashboard. The [hosted dashboard](https://apex.tickache.defencore.com/) connects directly to the API address you select. All market data comes from live public endpoints. No exchange credentials are needed.
 
 ## How it works
 
-The dashboard and downstream services use the same authenticated REST API. Each subscription selects one exchange, market, pair and feed, with its own window length and retention period.
+The dashboard and downstream services use the same authenticated HTTP API. Each subscription selects one exchange, market, pair and feed, with its own window length and retention period.
+
+Tickache keeps a rolling cache. A downstream tool can [follow live records](#follow-live-records) as they arrive and [build longer histories](#build-longer-histories) from published windows. The tool owns its durable copies and checkpoints. Tickache expires old windows on schedule, regardless of whether a reader has downloaded them.
 
 ![An API subscription starts an exchange adapter. Normalized records pass through a per-stream queue to a disk writer, which publishes compressed UTC snapshots for download until they expire.](docs/service-flow.drawio.png)
 
@@ -60,6 +62,8 @@ Use `BTCUSDT` for KuCoin's `BTC-USDT` Spot pair and `XBTUSDTM` perpetual. For Ga
 - **KuCoin** obtains a temporary public WebSocket token automatically.
 - **MEXC** Spot sends 50 ms batches. The adapter stores each trade with its own match ID.
 
+Gate.io loads the USDT futures catalog in pages of 100 contracts, with up to four requests in flight. Discovery can take up to 60 seconds on a slow link. Successful catalogs are cached for five minutes.
+
 When starting several streams at once, allow for the minimum interval between WebSocket connection attempts on each exchange. This is 250 ms for Gate.io, 350 ms for BingX and HTX, 500 ms for KuCoin and MEXC, and 1,100 ms for Bitget.
 
 A WebSocket reconnect can miss trades. The service marks known interruptions and never invents missing fills. An aggregate may contain multiple executions. Choose `trades` for an archive of individual executions.
@@ -103,10 +107,10 @@ The reference uses decoded messages. MEXC Spot Protobuf frames appear as JSON. N
 
 After connecting to the dashboard, open **API** in the top navigation. Expand **How to connect** for the base URL, authentication and the snapshot workflow. Select a request to build its curl command with the current server address. On smaller screens, use the **Request** dropdown.
 
-- **Send request** runs a read-only JSON request against the connected server and shows the HTTP status, elapsed time and response. This time includes the browser round trip. The local queue latency is available separately as `receive_p999_ms` in **Service status**.
+- **Send request** runs a read-only request against the connected server and shows the HTTP status, elapsed time and response. The live preview reads a limited sample of events. Elapsed time includes the browser round trip. The local queue latency is available separately as `receive_p999_ms` in **Service status**.
 - **Copy curl** includes your current bearer token by default. The preview masks it. Paste the command into Bash or zsh on a trusted machine. Anyone with access to the clipboard or saved shell history may be able to use this token. To keep it out of the command, uncheck **Include token when copying** and set `TICKACHE_TOKEN` in your shell.
 - **Create or resume** builds a subscription from the selected exchange’s active pairs and supported feeds. Commands that change the service are copy-only. They take effect when executed in a terminal.
-- **List snapshots** accepts optional UTC dates. **Preview records** and **Download file** use actual closed windows from the selected stream. Use **Refresh windows** to see new snapshots after a boundary. Downloads use curl to write a gzip file in the current directory.
+- **List snapshots** accepts optional UTC dates and a time basis. **Preview records** and **Download file** use actual closed windows from the selected stream. Use **Refresh windows** to see new snapshots after a boundary. Downloads use curl to write a gzip file in the current directory.
 
 [OpenAPI 3.1](docs/openapi.yaml) describes the routes and schemas. All routes under `/api/v1` require the same full-control credential. The dashboard files and `GET /healthz` are public. In a second shell from the repository root, run the following example.
 
@@ -163,6 +167,7 @@ tickache_api --output SOLUSDT.ndjson.gz "$API/subscriptions/$ID/download" &&
 | `POST /subscriptions` | Create or resume a stream, or update a paused stream |
 | `DELETE /subscriptions/{id}` | Pause collection and retain the cache |
 | `DELETE /subscriptions/{id}?forget=true` | Remove the configuration of a paused, empty stream |
+| `GET /subscriptions/{id}/live` | Stream accepted records and snapshot events as newline-delimited JSON |
 | `GET /subscriptions/{id}/snapshots` | List closed snapshots in ascending order, including any repairs |
 | `GET /subscriptions/{id}/snapshots/{start_ms}/preview` | Decode the first ten rows at most |
 | `GET /subscriptions/{id}/snapshots/{start_ms}` | Download a single gzip file |
@@ -180,9 +185,72 @@ All stored timestamps and API time bounds are **integer Unix milliseconds in UTC
 
 Local latency is a duration in milliseconds with up to three decimal places. API clients should read `receive_p999_ms`, `quality.local_queue_ms`, `quality.thresholds.local_queue_p999_ms`, `quality.window_ms` and `uptime_ms`. These replace the earlier microsecond latency and second duration fields. The subscription settings `interval_minutes` and `retention_hours` retain their existing units.
 
+### Follow live records
+
+Use the `tickache_api` shell helper above with a saved stream ID. The default starts at the live edge. This example stops after five records. Omit `limit` to keep reading. A quiet feed can take time to produce five records.
+
+```sh
+tickache_api --no-buffer "$API/subscriptions/$ID/live?limit=5"
+```
+
+Read `application/x-ndjson` one complete UTF-8 line at a time. A single HTTP chunk can contain several events or only part of a line. Preserve integer IDs with a 64-bit decoder. Disable response buffering in any reverse proxy on this route.
+
+| Event `type` | How to handle it |
+| --- | --- |
+| `ready` | Check the stream `id` and row `schema_version`. Save the starting `cursor` on a new connection. On resume it matches `after`. |
+| `record` | Apply `data` provisionally to `window_start_ms`. It has the same row schema as a downloaded record. The writer has accepted it and may still have it in memory. |
+| `snapshot` | Refresh the manifest for `start_ms`. The `change` is `sealed` for a new window or `revised` after a repair or metadata update. Recovered rows arrive through snapshots. |
+| `interrupted` | Mark coverage uncertain and check the stream's state and [recovery mode](#automatic-trade-recovery). |
+| `heartbeat` | The HTTP connection is open. During idle periods expect one about every 15 seconds. Check `/status` for exchange freshness. |
+| `reset` | A reader fell behind (`lagged`) or the cache was cleared (`cleared`). Discard the cursor, reconnect at the live edge and reconcile retained snapshots. |
+
+Persist each cursor **after** processing its event. A cursor belongs to one stream generation. Treat it as opaque and keep it separate from exchange IDs. After a disconnect, set `CURSOR` to the last committed value and resume **after** it.
+
+```sh
+tickache_api --no-buffer --get --data-urlencode "after=$CURSOR" \
+  "$API/subscriptions/$ID/live"
+```
+
+Replay starts with the first live reader and holds up to 512 events or 256 KiB per stream, whichever fills first. Pausing or suspending capture leaves the connection open. Token rotation, shutdown or forgetting the stream ends delivery.
+
+HTTP 409 means the writer is unavailable or the cursor is outside the replay buffer, ahead of the stream or from a different generation. A restart or cache clear changes the generation. Once the writer is available, recover as for `reset`. HTTP 400 indicates an invalid cursor or a `limit` outside 1–1,000. At most 32 readers can follow live streams concurrently. Back off on HTTP 429.
+
+### Build longer histories
+
+1. Open the live connection first and start processing or buffering events. Then list retained snapshots. The first open window may contain earlier rows that you will see only when it seals.
+2. Store each downloaded window by stream ID and `start_ms`. Check the byte count and available SHA-256 digest before committing a version. When a window seals, replace its provisional rows with the downloaded rows. Repeated book observations can have identical IDs and values.
+3. Re-list periodically and after reconnecting. Replace changed files, update coverage metadata even if the bytes stayed the same, and rebuild affected historical periods. Fetch copies before expiry. An outage longer than retention may require an external source.
+4. Group records by `trade_ms` for trades or `source_ms` for timestamped observations. Report missing timestamps separately. [Deduplicate trades](#trade-format-and-deduplication) within each exchange, market, symbol and feed. Individual and aggregate trade IDs belong to separate streams.
+
+For example, list candidate files for the last hour of exchange time. This includes newly published windows that contain older fills. Repeat the query after open windows close and after repairs.
+
+```sh
+TO_MS=$(($(date +%s) * 1000))
+FROM_MS=$((TO_MS - 3600000))
+tickache_api "$API/subscriptions/$ID/snapshots?time_basis=source_ms&from_ms=$FROM_MS&to_ms=$TO_MS"
+```
+
 ### Snapshot contract for consumers
 
-Both list and bulk download accept optional Unix milliseconds `?from_ms=...&to_ms=...`. A snapshot qualifies when it overlaps the half-open period `[from_ms, to_ms)`. Returned windows are whole files. A list with no matches is empty. An empty download returns 404.
+Both list and bulk download accept optional UTC millisecond bounds `from_ms` and `to_ms` for the half-open period `[from_ms, to_ms)`. A list with no matches is empty. An empty download returns 404.
+
+| Query `time_basis` | Which whole windows qualify |
+| --- | --- |
+| `received_ms` (default) | Receipt window overlaps the requested period. |
+| `source_ms` | Exchange-time bounds overlap the period. A window with `source_max_ms == from_ms` qualifies. The service also includes windows with missing metadata or any unknown timestamps. |
+
+The manifest's `time_basis` remains `received_ms` because storage boundaries stay fixed. Its `selection_basis` records the query choice. `source_rows` counts rows with a known exchange timestamp. `source_min_ms` and `source_max_ms` are the inclusive extremes of those timestamps. Bounds alone cannot prove continuous coverage. For an exact result, filter each decoded row with `from_ms <= timestamp < to_ms`.
+
+For one snapshot, `sha256` covers the exact **compressed bytes**. The corresponding `ETag` is the quoted digest. Older windows can lack this digest and source metadata. To pin a download to a manifest entry, set `START_MS` and `SHA256` from that entry. The following uses `shasum` to verify the file. Refresh the list on HTTP 412 (version changed), 404 (entry missing) or 410 (file gone).
+
+```sh
+FILE="$ID-$START_MS.ndjson.gz"
+tickache_api --header "If-Match: \"$SHA256\"" --output "$FILE.part" \
+  "$API/subscriptions/$ID/snapshots/$START_MS" &&
+  printf '%s  %s\n' "$SHA256" "$FILE.part" | shasum -a 256 -c - &&
+  gzip -t "$FILE.part" &&
+  mv "$FILE.part" "$FILE"
+```
 
 - Live rows use **local receipt time in UTC**. A trade received at 12:14:59.999 belongs to the 12:00–12:15 window. At 12:15:00.000 the next one begins. Publication follows compression finalization and a filesystem sync. A timer closes idle windows. Empty windows produce no file.
 - Retention is rolling. A window expires when its end is at or before the cutoff. At 48 hours and 15 minutes this gives up to 192 sealed windows plus the current one. Subscribing starts collection now and does not fetch 48 hours of history.
@@ -224,7 +292,7 @@ Open **Streams → Manage** for progress and **Snapshots → Coverage** for each
 - `pending_checks` counts interruptions awaiting publication. The field is absent when there are none. Numeric `gaps` remains zero on exchanges without a contiguous ID sequence.
 - `reconciliation` describes the worst completed check in a window or across retained windows. **Verified** means both boundaries were covered with no missing rows. **Recovered** means the interval was covered and rows were restored. **Partial** means some trades were restored from incomplete history. **Unrecoverable** means history was incomplete and yielded no new trades. Without a completed check, coverage is **Unknown**. These results apply only to detected interruptions. An unnoticed loss in a connected stream cannot be ruled out.
 - Every added row has `recovered: true`. It goes into the window containing the first live trade after the gap. Its `trade_ms` is the exchange execution time. Its `received_ms` is the actual history or replay receipt time, which can be outside the window. Missing publication times remain null. History never contributes to live latency or throughput measurements.
-- The writer publishes a new archive revision atomically after validating the original gzip file. Re-list windows with `gaps` or `pending_checks` and replace your copy if `recovered` increases. A check with zero new trades changes metadata only. Refresh the list and retry after HTTP 410 or an interrupted bulk transfer. The original `partial` flag remains set even after a successful repair.
+- The writer publishes a new archive revision atomically after validating the original gzip file. Re-list windows with `gaps` or `pending_checks` and replace your copy if `sha256` changes or `recovered` increases. A check with zero new trades changes metadata only. Refresh the list and retry after HTTP 410, HTTP 412 or an interrupted bulk transfer. The original `partial` flag remains set even after a successful repair.
 
 ### Trade format and deduplication
 

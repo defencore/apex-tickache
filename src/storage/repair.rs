@@ -2,15 +2,31 @@
 //! The live writer owns publication. These functions only read a specific
 //! revision and prepare a disposable candidate on a blocking thread.
 
-use super::{MAX_ROW, archive_path};
+use super::{Archive, MAX_ROW, archive_path};
 use crate::model::{Snapshot, Trade, TradeId};
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, BufWriter, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
 };
+
+// Validate the original member while the recovery scan already reads it.
+// A metadata-only update can also index a legacy archive without rewriting it.
+struct MemberReader {
+    file: File,
+    hash: Sha256,
+}
+
+impl Read for MemberReader {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let count = self.file.read(bytes)?;
+        self.hash.update(&bytes[..count]);
+        Ok(count)
+    }
+}
 
 /// Reading through the end of a single gzip member also verifies the CRC.
 /// Never publish a revision built from a truncated or mismatched source file.
@@ -18,7 +34,7 @@ pub(super) fn scan_trades(
     dir: &Path,
     snapshot: &Snapshot,
     mut visit: impl FnMut(u64, Trade, &[u8]) -> Result<()>,
-) -> Result<()> {
+) -> Result<String> {
     ensure!(
         snapshot.start_ms < snapshot.end_ms
             && snapshot.rows > 0
@@ -31,7 +47,11 @@ pub(super) fn scan_trades(
         file.metadata()?.len() == snapshot.bytes,
         "Archive size mismatch"
     );
-    let mut reader = BufReader::new(GzDecoder::new(BufReader::new(file)));
+    let member = MemberReader {
+        file,
+        hash: Sha256::new(),
+    };
+    let mut reader = BufReader::new(GzDecoder::new(BufReader::new(member)));
     let mut line = Vec::with_capacity(256);
     let (mut rows, mut recovered) = (0u64, 0u64);
     loop {
@@ -73,15 +93,21 @@ pub(super) fn scan_trades(
         visit(rows, trade, &line)?;
         rows += 1;
     }
+    let mut member = reader.into_inner().into_inner();
     ensure!(
-        reader.into_inner().into_inner().fill_buf()?.is_empty(),
+        member.fill_buf()?.is_empty(),
         "Unexpected trailing archive data"
+    );
+    let digest = format!("{:x}", member.into_inner().hash.finalize());
+    ensure!(
+        snapshot.sha256.as_ref().is_none_or(|old| old == &digest),
+        "Archive SHA-256 mismatch"
     );
     ensure!(
         rows == snapshot.rows && recovered == snapshot.recovered,
         "Archive contents disagree with snapshot metadata"
     );
-    Ok(())
+    Ok(digest)
 }
 
 /// Visit each original line and the half-open gap [expected, id) preceding it.
@@ -89,7 +115,7 @@ pub(super) fn scan_trades(
 fn scan(
     dir: &Path,
     snapshot: &Snapshot,
-    mut visit: impl FnMut(u64, u64, &[u8]) -> Result<()>,
+    mut visit: impl FnMut(u64, u64, u64, &[u8]) -> Result<()>,
 ) -> Result<()> {
     let first = snapshot
         .first_id
@@ -117,7 +143,7 @@ fn scan(
             "Unexpected snapshot trade ID {id}"
         );
         missing += id - next;
-        visit(next, id, line)?;
+        visit(next, id, trade.trade_ms, line)?;
         expected = id.checked_add(1);
         Ok(())
     })?;
@@ -128,7 +154,7 @@ fn scan(
 /// Up to 128 inclusive missing-ID ranges, in ascending order.
 pub(crate) fn ranges(dir: &Path, snapshot: &Snapshot, from: u64) -> Result<Vec<(u64, u64)>> {
     let mut gaps = Vec::new();
-    scan(dir, snapshot, |next, id, _| {
+    scan(dir, snapshot, |next, id, _, _| {
         let start = next.max(from);
         if start < id && gaps.len() < 128 {
             gaps.push((start, id - 1));
@@ -145,14 +171,20 @@ pub(crate) struct Prepared {
     pub snapshot: Snapshot,
 }
 
-type ArchiveWriter = GzEncoder<BufWriter<File>>;
+type ArchiveWriter = GzEncoder<Archive>;
 
 impl Prepared {
     pub(super) fn new(snapshot: &Snapshot) -> Self {
+        // Rebuild from the original scan and inserted fills, including files
+        // written before source timestamps were indexed.
+        let mut snapshot = snapshot.clone();
+        snapshot.source_min_ms = None;
+        snapshot.source_max_ms = None;
+        snapshot.source_rows = Some(0);
         Self {
             base_recovered: snapshot.recovered,
             path: PathBuf::new(),
-            snapshot: snapshot.clone(),
+            snapshot,
         }
     }
 
@@ -165,21 +197,21 @@ impl Prepared {
             .create_new(true)
             .open(&path)?;
         self.path = path;
-        Ok(GzEncoder::new(BufWriter::new(file), Compression::fast()))
+        Ok(GzEncoder::new(Archive::new(file), Compression::fast()))
     }
 
     pub(super) fn finish(&mut self, output: ArchiveWriter, added: u64) -> Result<()> {
-        let mut writer = output.finish()?;
-        writer.flush()?;
+        let writer = output.finish()?;
         if added > 0 {
-            writer.get_ref().sync_all()?;
+            let (bytes, digest) = writer.finish()?;
             self.snapshot.rows = self
                 .snapshot
                 .rows
                 .checked_add(added)
                 .context("Too many snapshot rows")?;
             self.snapshot.recovered += added;
-            self.snapshot.bytes = writer.get_ref().metadata()?.len();
+            self.snapshot.bytes = bytes;
+            self.snapshot.sha256 = Some(digest);
             // Keep partial set even after every known gap disappears. There
             // may be unobservable losses at the start or end of the interval.
         }
@@ -223,7 +255,8 @@ pub(crate) fn prepare(dir: &Path, snapshot: &Snapshot, mut fills: Vec<Trade>) ->
     let mut output = candidate.create(dir)?;
     let mut encoded = Vec::with_capacity(256);
     let mut inserted = 0u64;
-    scan(dir, snapshot, |next, id, line| {
+    scan(dir, snapshot, |next, id, trade_ms, line| {
+        candidate.snapshot.note_source(trade_ms);
         // Ignore page overlap, including rows already present in the archive.
         // Never extrapolate a tail beyond the last observed ID.
         while let Some(fill) = fills.next_if(|t| t.id.number() < Some(id)) {
@@ -231,6 +264,7 @@ pub(crate) fn prepare(dir: &Path, snapshot: &Snapshot, mut fills: Vec<Trade>) ->
             if key < next {
                 continue;
             }
+            candidate.snapshot.note_source(fill.trade_ms);
             write_fill(&mut output, &mut encoded, fill)?;
             if inserted == 0 && Some(key) < snapshot.first_id.number() {
                 candidate.snapshot.first_id = TradeId::Numeric(key);
@@ -392,6 +426,13 @@ mod tests {
         assert_eq!(snapshot.first_id, trades[1].id);
         assert_eq!(snapshot.last_id, original.last_id);
         assert_eq!(snapshot.recovered, 2);
+        assert_ne!(snapshot.sha256, original.sha256);
+        let digest = Sha256::digest(fs::read(archive_path(dir, snapshot))?);
+        assert_eq!(snapshot.sha256, Some(format!("{digest:x}")));
+        let source = [1, split, split + 1].map(|i| trades[i].trade_ms);
+        assert_eq!(snapshot.source_rows, Some(3));
+        assert_eq!(snapshot.source_min_ms, source.into_iter().min());
+        assert_eq!(snapshot.source_max_ms, source.into_iter().max());
         assert_eq!(restored.last_id(), original.last_id.number());
         assert!(!archive_path(dir, &original).exists());
         assert_eq!(
@@ -413,6 +454,20 @@ mod tests {
         let store = sealed(dir, &trades, &[1, 4, 6])?;
         let original = &store.snapshots()[0];
         let mut bad = original.clone();
+        // Changing a gzip header can preserve all rows, sizes and the gzip CRC.
+        // A mismatched source digest must block publication in that case.
+        let archive = archive_path(dir, original);
+        let mut bytes = fs::read(&archive)?;
+        bytes[4] ^= 1; // First byte of gzip MTIME.
+        fs::write(&archive, &bytes)?;
+        assert!(
+            prepare(dir, original, trades.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("SHA-256")
+        );
+        bytes[4] ^= 1;
+        fs::write(&archive, bytes)?;
         bad.gaps = u64::MAX;
         assert!(ranges(dir, &bad, 0).is_err());
 

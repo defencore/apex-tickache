@@ -10,9 +10,11 @@ use crate::{
     model::{Exchange, Feed, HistoryMode, Market, Subscription, Trade, TradeId, now_ms},
 };
 use anyhow::{Context, Result, bail, ensure};
+use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue};
 use std::{
+    collections::HashSet,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -37,26 +39,11 @@ struct Contract {
     kind: String,
 }
 
-fn instruments(body: &[u8], market: Market) -> Result<Instruments> {
+fn spot_instruments(body: &[u8]) -> Result<Instruments> {
     let mut pairs = Pairs::default();
-    match market {
-        Market::Spot => {
-            for pair in serde_json::from_slice::<Vec<SpotPair>>(body)? {
-                if pair.trade_status == "tradable" {
-                    pairs.add(&pair.base, &pair.quote, &pair.id);
-                }
-            }
-        }
-        Market::Futures => {
-            for item in serde_json::from_slice::<Vec<Contract>>(body)? {
-                if item.status == "trading"
-                    && !item.in_delisting
-                    && item.kind == "direct"
-                    && let Some(base) = item.name.strip_suffix("_USDT")
-                {
-                    pairs.add(base, "USDT", &item.name);
-                }
-            }
+    for pair in serde_json::from_slice::<Vec<SpotPair>>(body)? {
+        if pair.trade_status == "tradable" {
+            pairs.add(&pair.base, &pair.quote, &pair.id);
         }
     }
     Ok(pairs.finish())
@@ -197,20 +184,73 @@ impl Gate {
             .await
     }
 
-    async fn catalog(&self, market: Market) -> Result<Arc<Instruments>> {
-        let (cache, path) = match market {
-            Market::Spot => (&self.spot, "spot/currency_pairs"),
-            Market::Futures => (&self.futures, "futures/usdt/contracts"),
-        };
-        cache
-            .load(async {
-                // Only identities and trading status are read from the catalog.
-                // Keep the decimal-size header on trade and history requests.
-                pace(&self.next_request, Duration::from_millis(125)).await;
-                let body = self.client.get_catalog(&format!("{API}/{path}")).await?;
-                tokio::task::spawn_blocking(move || instruments(&body, market)).await?
-            })
+    async fn catalog_page(&self, path: &str) -> Result<Vec<u8>> {
+        self.client
+            .get_catalog(
+                &format!("{API}/{path}"),
+                &self.next_request,
+                Duration::from_millis(125),
+            )
             .await
+            .with_context(|| format!("Gate catalog request failed for {path}"))
+    }
+
+    // The full USDT contract catalog can exceed a megabyte uncompressed.
+    // Bound transfer time per page and pace these requests alongside history.
+    async fn contracts(&self) -> Result<Instruments> {
+        const PAGE: usize = 100;
+        let mut pages = stream::iter(0..64)
+            .map(|page| async move {
+                let path = format!("futures/usdt/contracts?limit={PAGE}&offset={}", page * PAGE);
+                let body = self.catalog_page(&path).await?;
+                tokio::task::spawn_blocking(move || serde_json::from_slice::<Vec<Contract>>(&body))
+                    .await?
+                    .context("Invalid Gate contract page")
+            })
+            .buffered(4);
+        let mut pairs = Pairs::default();
+        let mut names = HashSet::new();
+        while let Some(result) = pages.next().await {
+            let contracts = result?;
+            ensure!(contracts.len() <= PAGE, "Oversized Gate contract page");
+            let last = contracts.len() < PAGE;
+            for item in contracts {
+                if item.status == "trading"
+                    && !item.in_delisting
+                    && item.kind == "direct"
+                    && let Some(base) = item.name.strip_suffix("_USDT")
+                {
+                    pairs.add(base, "USDT", &item.name);
+                }
+                ensure!(names.insert(item.name), "Overlapping Gate contract pages");
+            }
+            if last {
+                return Ok(pairs.finish());
+            }
+        }
+        bail!("Gate contract catalog exceeded the page limit")
+    }
+
+    async fn catalog(&self, market: Market) -> Result<Arc<Instruments>> {
+        match market {
+            Market::Spot => {
+                self.spot
+                    .load(async {
+                        let body = self.catalog_page("spot/currency_pairs").await?;
+                        tokio::task::spawn_blocking(move || spot_instruments(&body)).await?
+                    })
+                    .await
+            }
+            Market::Futures => {
+                self.futures
+                    .load(async {
+                        timeout(Duration::from_secs(60), self.contracts())
+                            .await
+                            .context("Gate contract catalog timed out")?
+                    })
+                    .await
+            }
+        }
     }
 
     async fn pair(&self, config: &Subscription) -> Result<String> {
@@ -269,7 +309,10 @@ impl Exchange for Gate {
             Some(_) => bail!("Invalid Gate trade ID"),
             None => format!("{route}={pair}&limit=100"),
         };
-        let body = self.get(&path).await?;
+        let body = self
+            .get(&path)
+            .await
+            .context("Fetching Gate trade history")?;
         let received = now_ms();
         let fills: Vec<Fill<'_>> = serde_json::from_slice(&body)?;
         ensure!(fills.len() <= 101, "Oversized Gate history page");

@@ -233,12 +233,31 @@ impl Trade {
     }
 }
 
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TimeBasis {
+    #[default]
+    ReceivedMs,
+    SourceMs,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub start_ms: u64,
     pub end_ms: u64,
     pub rows: u64,
     pub bytes: u64,
+    /// Lowercase digest of this exact gzip member. Older archives omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Inclusive extrema of trade_ms or source_ms, including recovered rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_min_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_max_ms: Option<u64>,
+    /// Zero means no row has a source time. None means unindexed legacy data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_rows: Option<u64>,
     pub first_id: TradeId,
     pub last_id: TradeId,
     pub partial: bool,
@@ -254,6 +273,38 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub(crate) fn source_overlap(&self, from: u64, to: u64) -> bool {
+        // A partial index gives no information about untimestamped rows. Return
+        // the entire window if we cannot rule out an intersection.
+        match (self.source_rows, self.source_min_ms, self.source_max_ms) {
+            (Some(rows), Some(first), Some(last)) if rows == self.rows => {
+                first < to && last >= from
+            }
+            _ => true,
+        }
+    }
+
+    pub(crate) fn note_source(&mut self, ms: u64) {
+        self.source_min_ms = Some(self.source_min_ms.map_or(ms, |prev| prev.min(ms)));
+        self.source_max_ms = Some(self.source_max_ms.map_or(ms, |prev| prev.max(ms)));
+        *self.source_rows.get_or_insert(0) += 1;
+    }
+
+    pub(crate) fn valid_index(&self) -> bool {
+        let bounds = match (self.source_rows, self.source_min_ms, self.source_max_ms) {
+            (None | Some(0), None, None) => true,
+            (Some(count), Some(min), Some(max)) => count > 0 && count <= self.rows && min <= max,
+            _ => false,
+        };
+        bounds
+            && self.sha256.as_ref().is_none_or(|digest| {
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+    }
+
     pub fn note_recovery(&mut self, added: u64, complete: bool) {
         use Reconciliation::*;
         let result = match (complete, added) {

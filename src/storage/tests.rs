@@ -4,6 +4,7 @@ use crate::{
     model::{Feed, Market},
 };
 use flate2::read::GzDecoder;
+use sha2::{Digest, Sha256};
 use std::{
     fs::OpenOptions,
     io::{BufRead, BufReader, Read},
@@ -41,6 +42,37 @@ fn read(dir: &Path, stats: &Snapshot) -> Result<Vec<Trade>> {
 }
 
 #[test]
+fn legacy_snapshot_reopens_without_guessing_its_digest_or_source_range() -> Result<()> {
+    let root = tempdir()?;
+    let dir = root.path();
+    let cfg = config();
+    let rows = recorded_trades();
+    let begin = start(&rows[0], &cfg);
+    let end = begin + cfg.interval_ms();
+    let mut store = Store::open(dir, &cfg, begin, IdPolicy::Sequential)?;
+    assert!(store.append(&rows[0])?);
+    assert_eq!(store.current_start_ms(), Some(begin));
+    let mut line = serde_json::to_vec(&rows[0])?;
+    line.push(b'\n');
+    assert_eq!(store.last_line(), line);
+    store.tick(end)?;
+    assert_eq!(store.current_start_ms(), None);
+    drop(store);
+
+    let path = dir.join(begin.to_string()).join(META);
+    let mut metadata: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    for key in ["sha256", "source_rows", "source_min_ms", "source_max_ms"] {
+        assert!(metadata.as_object_mut().unwrap().remove(key).is_some());
+    }
+    fs::write(path, serde_json::to_vec(&metadata)?)?;
+    let store = Store::open(dir, &cfg, end, IdPolicy::Sequential)?;
+    let restored = &store.snapshots()[0];
+    assert_eq!(serde_json::to_value(restored)?, metadata);
+    assert_eq!(read(dir, restored)?[0].id, rows[0].id);
+    Ok(())
+}
+
+#[test]
 fn utc_rotation_on_append_and_while_idle() -> Result<()> {
     let root = tempdir()?;
     let dir = root.path();
@@ -61,6 +93,12 @@ fn utc_rotation_on_append_and_while_idle() -> Result<()> {
     assert!(store.append(&rows[split])?);
     assert_eq!(store.current_rows(), 1);
     let first = &store.snapshots()[0];
+    let source = rows[..split].iter().map(|t| t.trade_ms);
+    assert_eq!(first.source_rows, Some(first.rows));
+    assert_eq!(first.source_min_ms, source.clone().min());
+    assert_eq!(first.source_max_ms, source.max());
+    let digest = Sha256::digest(fs::read(archive_path(dir, first))?);
+    assert_eq!(first.sha256, Some(format!("{digest:x}")));
     assert_eq!(
         (first.start_ms, first.end_ms),
         (first_start, first_start + cfg.interval_ms())
@@ -542,6 +580,12 @@ fn market_journals_reopen_and_seal_without_inventing_trade_ids() -> Result<()> {
         let store = Store::open(dir, &config, end, policy)?;
         let meta = &store.snapshots()[0];
         assert_eq!((meta.gaps, meta.recovered), (0, 0));
+        let source = records.iter().filter_map(|row| row["source_ms"].as_u64());
+        assert_eq!(meta.source_rows, Some(source.clone().count() as u64));
+        assert_eq!(meta.source_min_ms, source.clone().min());
+        assert_eq!(meta.source_max_ms, source.max());
+        let digest = Sha256::digest(fs::read(archive_path(dir, meta))?);
+        assert_eq!(meta.sha256, Some(format!("{digest:x}")));
         assert_eq!(serde_json::to_value(&meta.first_id)?, records[0]["id"]);
         let archive = GzDecoder::new(File::open(archive_path(dir, meta))?);
         let mut lines = BufReader::new(archive).lines();

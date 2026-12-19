@@ -2,6 +2,7 @@
 use anyhow::{Result, bail, ensure};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
@@ -403,6 +404,104 @@ async fn live_binance() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "Streams Binance Futures aggregate trades from a private recorder before UTC close"]
+async fn live_record_replay_and_clear() -> Result<()> {
+    let mut s = Service::start().await?;
+    let id = "binance-futures-SOLUSDT-agg_trades";
+    s.post("subscriptions")
+        .json(&json!({
+            "exchange":"binance","symbol":"SOLUSDT","feed":"agg_trades",
+            "market":"futures","interval_minutes":15,"retention_hours":48
+        }))
+        .send()
+        .await?
+        .error_for_status()?;
+    let url = format!("{}/api/v1/subscriptions/{id}/live", s.address);
+    let live = || s.client.get(&url).bearer_auth(s.token());
+    assert_eq!(
+        s.client.get(&url).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for query in [("limit", "0"), ("limit", "1001"), ("after", "invalid")] {
+        assert_eq!(
+            live().query(&[query]).send().await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    // Read two complete lines of market data from an open-ended HTTP body.
+    // A TCP chunk can split a JSON record or carry several events.
+    let mut response = live()
+        .timeout(Duration::from_secs(45))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert!(
+        response.headers()["content-type"]
+            .to_str()?
+            .starts_with("application/x-ndjson")
+    );
+    let mut pending = Vec::new();
+    let mut ready = false;
+    let mut records = Vec::new();
+    while records.len() < 2 {
+        let Some(chunk) = response.chunk().await? else {
+            bail!("Live stream closed before two records arrived");
+        };
+        pending.extend_from_slice(&chunk);
+        while let Some(end) = pending.iter().position(|&byte| byte == b'\n') {
+            let event: Value = serde_json::from_slice(&pending[..end])?;
+            pending.drain(..=end);
+            if !ready {
+                assert_eq!(event["type"], "ready");
+                assert_eq!(event["id"], id);
+                assert_eq!(event["schema_version"], 1);
+                assert!(event["cursor"].is_string());
+                ready = true;
+            } else if event["type"] == "record" {
+                let row = &event["data"];
+                verify_time_units(row);
+                let received = row["received_ms"].as_u64().unwrap();
+                assert_eq!(event["window_start_ms"], received / 900_000 * 900_000);
+                assert!(row["price"].is_string() && row["quantity"].is_string());
+                assert_ne!(row["recovered"], true);
+                records.push(event);
+                if records.len() == 2 {
+                    break;
+                }
+            } else {
+                assert!(matches!(
+                    event["type"].as_str(),
+                    Some("heartbeat" | "interrupted" | "snapshot")
+                ));
+            }
+        }
+    }
+    drop(response);
+    let cursor = records[0]["cursor"].as_str().unwrap();
+    assert_ne!(records[1]["cursor"], cursor);
+    let resume = || live().query(&[("after", cursor), ("limit", "1")]);
+    let body = resume().send().await?.error_for_status()?.text().await?;
+    assert!(body.ends_with('\n'));
+    let events = body
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(events[0]["type"], "ready");
+    assert_eq!(events[0]["cursor"], cursor);
+    let replayed: Vec<_> = events.iter().filter(|e| e["type"] == "record").collect();
+    assert_eq!(replayed, [&records[1]]);
+    s.client
+        .delete(format!("{}/api/v1/cache/{id}", s.address))
+        .bearer_auth(s.token())
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(resume().send().await?.status(), StatusCode::CONFLICT);
+    s.stop().await
+}
+
+#[tokio::test]
 #[ignore = "Checks suspension, restart and automatic resume on a private live Binance recorder"]
 async fn live_storage_limit() -> Result<()> {
     // Even one real record crosses this threshold. No other recorder shares
@@ -468,7 +567,9 @@ async fn live_snapshot() -> Result<()> {
         .send()
         .await?
         .error_for_status()?;
-    verify_snapshot(&s, "binance-futures-SOLUSDT-trades").await?;
+    let id = "binance-futures-SOLUSDT-trades";
+    verify_snapshot(&s, id).await?;
+    verify_source_selection(&s, id).await?;
     let streams = s.get("subscriptions").await?;
     let storage = &streams["subscriptions"][0]["storage"];
     assert!(storage["input_bytes"].as_u64().unwrap() > 0);
@@ -479,6 +580,52 @@ async fn live_snapshot() -> Result<()> {
     latency_ms(&storage["last_flush_ms"]);
     latency_ms(&storage["last_seal_ms"]);
     s.stop().await
+}
+
+async fn verify_source_selection(s: &Service, id: &str) -> Result<()> {
+    let path = format!("subscriptions/{id}/snapshots");
+    let manifest = s.get(&path).await?;
+    assert_eq!(manifest["selection_basis"], "received_ms");
+    let snapshot = &manifest["snapshots"][0];
+    let start = &snapshot["start_ms"];
+    let min = snapshot["source_min_ms"].as_u64().unwrap();
+    let max = snapshot["source_max_ms"].as_u64().unwrap();
+    let hash = snapshot["sha256"].as_str().unwrap();
+    let tag = format!("\"{hash}\"");
+    let download = |etag: &str| {
+        s.client
+            .get(format!("{}/api/v1/{path}/{start}", s.address))
+            .bearer_auth(s.token())
+            .header("if-match", etag)
+    };
+    let response = download(&tag).send().await?.error_for_status()?;
+    assert_eq!(response.headers()["etag"], tag);
+    let payload = response.bytes().await?;
+    assert_eq!(format!("{:x}", Sha256::digest(&payload)), hash);
+    let stale = format!("\"{:x}\"", Sha256::digest(&payload[1..]));
+    assert_eq!(
+        download(&stale).send().await?.status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+
+    // Both source bounds are inclusive. Query end remains exclusive.
+    for (from, to, matches) in [
+        (min - 1, min, false),
+        (min, min + 1, true),
+        (max, max + 1, true),
+        (max + 1, max + 2, false),
+    ] {
+        let selected = s
+            .get(&format!(
+                "{path}?time_basis=source_ms&from_ms={from}&to_ms={to}"
+            ))
+            .await?;
+        assert_eq!(selected["time_basis"], "received_ms");
+        assert_eq!(selected["selection_basis"], "source_ms");
+        let windows = selected["snapshots"].as_array().unwrap();
+        assert_eq!(windows.iter().any(|w| w["start_ms"] == *start), matches);
+    }
+    Ok(())
 }
 
 async fn verify_snapshot(s: &Service, stream: &str) -> Result<()> {
@@ -538,6 +685,7 @@ async fn verify_trade_window(
         );
     };
     assert_eq!(bytes.len() as u64, metadata["bytes"]);
+    assert_eq!(metadata["sha256"], format!("{:x}", Sha256::digest(&bytes)));
     let mut lines = String::new();
     flate2::read::GzDecoder::new(&bytes[..]).read_to_string(&mut lines)?;
     let mut prev = Value::Null;
@@ -549,11 +697,15 @@ async fn verify_trade_window(
         && !(venue == "mexc" && market == "spot");
     verify_recovery(&metadata, opaque);
     let mut recovered = 0u64;
+    let (mut earliest, mut latest) = (u64::MAX, 0);
     for (index, line) in lines.lines().enumerate() {
         let row: Value = serde_json::from_str(line)?;
         verify_time_units(&row);
         let id = &row["id"];
-        assert!(seen.insert((row["trade_ms"].as_u64().unwrap(), id.clone())));
+        let trade_ms = row["trade_ms"].as_u64().unwrap();
+        earliest = earliest.min(trade_ms);
+        latest = latest.max(trade_ms);
+        assert!(seen.insert((trade_ms, id.clone())));
         if index == 0 {
             assert_eq!(metadata["first_id"], *id);
         }
@@ -598,6 +750,9 @@ async fn verify_trade_window(
         prev = id.clone();
     }
     assert_eq!((seen.len() - previous_rows) as u64, metadata["rows"]);
+    assert_eq!(metadata["source_rows"], metadata["rows"]);
+    assert_eq!(metadata["source_min_ms"], earliest);
+    assert_eq!(metadata["source_max_ms"], latest);
     assert_eq!(prev, metadata["last_id"]);
     assert_eq!(metadata["recovered"], recovered);
     if recovered > 0 || metadata["gaps"].as_u64().unwrap() > 0 {
@@ -621,7 +776,11 @@ async fn subscribe_market(
         .get(format!("{}/api/v1/pairs", service.address))
         .query(&[("exchange", exchange), ("market", market)])
         .bearer_auth(service.token())
-        .timeout(Duration::from_secs(35))
+        .timeout(Duration::from_secs(if matches!(exchange, "gate" | "htx") {
+            65
+        } else {
+            35
+        }))
         .send()
         .await?;
     ensure!(
@@ -998,8 +1157,10 @@ async fn verify_observation_snapshot(service: &Service, stream: &Value) -> Resul
         .bytes()
         .await?;
     assert_eq!(bytes.len() as u64, meta["bytes"]);
+    assert_eq!(meta["sha256"], format!("{:x}", Sha256::digest(&bytes)));
     let gzip = flate2::read::GzDecoder::new(&bytes[..]);
     let mut count = 0;
+    let (mut dated, mut earliest, mut latest) = (0u64, u64::MAX, 0);
     let mut last = Value::Null;
     for line in BufReader::new(gzip).lines() {
         let row: Value = serde_json::from_str(&line?)?;
@@ -1011,6 +1172,11 @@ async fn verify_observation_snapshot(service: &Service, stream: &Value) -> Resul
         if count == 0 {
             assert_eq!(meta["first_id"], row["id"]);
         }
+        if let Some(ms) = row["source_ms"].as_u64() {
+            dated += 1;
+            earliest = earliest.min(ms);
+            latest = latest.max(ms);
+        }
         observation_payload(&row, stream);
         last = row["id"].clone();
         count += 1;
@@ -1018,6 +1184,15 @@ async fn verify_observation_snapshot(service: &Service, stream: &Value) -> Resul
     assert!(count > 0);
     assert_eq!(records.len(), count.min(10));
     assert_eq!(meta["rows"], count);
+    assert_eq!(meta["source_rows"], dated);
+    assert_eq!(
+        meta["source_min_ms"].as_u64(),
+        (dated > 0).then_some(earliest)
+    );
+    assert_eq!(
+        meta["source_max_ms"].as_u64(),
+        (dated > 0).then_some(latest)
+    );
     assert_eq!(meta["last_id"], last);
     Ok(true)
 }

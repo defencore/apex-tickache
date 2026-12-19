@@ -181,16 +181,31 @@ impl Client {
     pub async fn get(&self, url: &str) -> Result<Vec<u8>> {
         self.fetch(self.http.get(url)).await
     }
-    pub async fn get_catalog(&self, url: &str) -> Result<Vec<u8>> {
-        // Large instrument lists can take longer than a live market request.
-        // Some venues return uncompressed JSON even when gzip is requested.
-        self.fetch(
+    // Some venues ignore gzip and transfer megabytes of instrument data.
+    // Retry one interrupted transfer with the same pacing as history. HTTP
+    // errors, rate limits, oversized responses and invalid data fail directly.
+    pub async fn get_catalog(
+        &self,
+        url: &str,
+        next: &Mutex<Instant>,
+        spacing: Duration,
+    ) -> Result<Vec<u8>> {
+        let request = || {
             self.http
                 .get(url)
                 .header(reqwest::header::ACCEPT_ENCODING, "gzip")
-                .timeout(Duration::from_secs(18)),
-        )
-        .await
+                .timeout(Duration::from_secs(25))
+        };
+        pace(next, spacing).await;
+        let result = self.fetch(request()).await;
+        if let Err(error) = &result
+            && let Some(cause) = error.downcast_ref::<reqwest::Error>()
+            && (cause.is_timeout() || cause.is_connect())
+        {
+            pace(next, spacing).await;
+            return self.fetch(request()).await;
+        }
+        result
     }
     pub async fn get_with_header(
         &self,

@@ -78,6 +78,10 @@ impl Window {
                 end_ms: start_ms + interval,
                 rows: 0,
                 bytes: 0,
+                sha256: None,
+                source_min_ms: None,
+                source_max_ms: None,
+                source_rows: Some(0),
                 first_id: id.clone(),
                 last_id: id.clone(),
                 partial,
@@ -165,13 +169,14 @@ impl Window {
     fn publish(mut self, dir: &Path, totals: &mut Totals) -> Result<Snapshot> {
         self.sync()?;
         let archive = self.encoder.finish()?;
-        let bytes = archive.finish()?;
+        let (bytes, digest) = archive.finish()?;
         totals.journal += self.journal.written;
         totals.archive += bytes;
         totals.sealed_raw += self.stats.bytes;
         totals.sealed_gzip += bytes;
         totals.last_flush_ms = self.last_flush_ms.or(totals.last_flush_ms);
         self.stats.bytes = bytes;
+        self.stats.sha256 = Some(digest);
         let current = dir.join(CURRENT);
         let mut meta = File::create(current.join(META))?;
         serde_json::to_writer(&mut meta, &self.stats)?;
@@ -264,6 +269,7 @@ impl Store {
                     && start_ms.is_multiple_of(interval)
                     && snapshot.end_ms.checked_sub(start_ms) == Some(interval)
                     && snapshot.rows > 0
+                    && snapshot.valid_index()
                     && snapshot.recovered <= snapshot.rows
                     && snapshot.bytes == fs::metadata(archive_path(dir, &snapshot))?.len(),
                 "inconsistent snapshot at {}",
@@ -397,6 +403,11 @@ impl Store {
         self.record(row, false)
     }
 
+    /// The normalized JSON line including its newline, valid after an accepted append.
+    pub(crate) fn last_line(&self) -> &[u8] {
+        &self.line
+    }
+
     pub fn is_late(&self, row: &Record) -> bool {
         row.received_ms() < self.floor_ms
     }
@@ -451,6 +462,13 @@ impl Store {
         let active = self.active.as_mut().expect("window initialized above");
         let resume = self.resume.take();
         active.write(row.id(), missing, &self.line, replay, resume.as_ref())?;
+        let source = match row {
+            Record::Trade(t) => Some(t.trade_ms),
+            Record::Observation(o) => o.source_ms,
+        };
+        if let Some(ms) = source {
+            active.stats.note_source(ms);
+        }
         if !replay {
             self.totals.input += self.line.len() as u64;
         }
@@ -627,6 +645,10 @@ impl Store {
         self.active.as_ref().map_or(0, |w| w.stats.rows)
     }
 
+    pub(crate) fn current_start_ms(&self) -> Option<u64> {
+        self.active.as_ref().map(|w| w.stats.start_ms)
+    }
+
     pub fn current_bytes(&self) -> u64 {
         self.active.as_ref().map_or(0, |w| {
             w.journal.recovered
@@ -675,6 +697,9 @@ impl Store {
         ensure!(
             valid
                 && old.rows.checked_add(added) == Some(new.rows)
+                && new.valid_index()
+                && new.sha256.is_some()
+                && new.source_rows == Some(new.rows)
                 && old.last_id == new.last_id
                 && old.end_ms == new.end_ms,
             "Stale recovery revision"

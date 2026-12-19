@@ -1,9 +1,10 @@
+pub(crate) mod live;
 mod pressure;
 mod worker;
 use crate::{
     files,
     metrics::Latency,
-    model::{Exchange, Feed, Market, Snapshot, Subscription},
+    model::{Exchange, Feed, Market, Snapshot, Subscription, TimeBasis},
 };
 use anyhow::{Context, Result, ensure};
 use pressure::Pressure;
@@ -202,18 +203,29 @@ impl Engine {
             .map(Worker::status)
             .collect()
     }
+    pub(crate) async fn live(
+        &self,
+        id: &str,
+        after: Option<live::Cursor>,
+    ) -> Result<(Feed, live::Reader), Error> {
+        let workers = self.workers.lock().await;
+        let worker = workers.get(id).ok_or(Error::Missing)?;
+        Ok((worker.config.feed, worker.reader(after)?))
+    }
+
     pub async fn snapshots(
         &self,
         id: &str,
         from: u64,
         to: u64,
+        basis: TimeBasis,
     ) -> Result<(PathBuf, Feed, Vec<Snapshot>), Error> {
         let workers = self.workers.lock().await;
         let worker = workers.get(id).ok_or(Error::Missing)?;
         Ok((
             self.root.join("streams").join(id),
             worker.config.feed,
-            worker.snapshots(from, to),
+            worker.snapshots(from, to, basis),
         ))
     }
     pub async fn snapshot(

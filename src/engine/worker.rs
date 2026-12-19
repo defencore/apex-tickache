@@ -1,3 +1,4 @@
+use super::live;
 mod reconcile;
 mod recovery;
 
@@ -5,7 +6,7 @@ use crate::{
     metrics::{Latency, quality::Quality},
     model::{
         Exchange, Feed, HistoryMode, IdPolicy, Interruption, Observation, Reconciliation, Record,
-        Snapshot, Subscription, Trade, now_ms,
+        Snapshot, Subscription, TimeBasis, Trade, now_ms,
     },
     storage::{Activity, Store},
 };
@@ -107,6 +108,7 @@ struct Health {
 }
 
 struct Stats {
+    live: live::Hub,
     latency: Latency,
     age: Latency,
     quality: Quality,
@@ -124,6 +126,7 @@ impl Stats {
         let mut cache = Cache::default();
         cache.update(store, 0);
         Self {
+            live: live::Hub::default(),
             latency: Latency::default(),
             age: Latency::default(),
             quality: Quality::default(),
@@ -281,11 +284,15 @@ fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) 
     while let Some(message) = rx.blocking_recv() {
         let mut ack = None;
         let old_len = store.snapshots().len();
+        let old_last = store.snapshots().last().map(|s| s.start_ms);
+        let mut accepted = false;
+        let mut cleared = false;
         let old_count = store.active_checks().map_or(0, |(_, gaps)| gaps.len());
         match message {
             Command::Row(row) => {
                 peak = peak.max((rx.len() + 1).min(CAPACITY));
-                if !store.append_record(&row)? && store.is_late(&row) {
+                accepted = store.append_record(&row)?;
+                if !accepted && store.is_late(&row) {
                     stats.late.fetch_add(1, Relaxed);
                 }
                 if !replay.is_empty()
@@ -298,6 +305,9 @@ fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) 
                 if old_len == store.snapshots().len()
                     && old_count == store.active_checks().map_or(0, |(_, gaps)| gaps.len())
                 {
+                    if accepted {
+                        stats.live.record(&store);
+                    }
                     continue;
                 }
             }
@@ -313,6 +323,8 @@ fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) 
                         .expect("published revision");
                     cache.snapshots[i].clone_from(&store.snapshots()[i]);
                     cache.totals();
+                    drop(cache);
+                    stats.live.snapshot(start, true);
                 }
                 let _ = reply.send(result);
                 continue;
@@ -335,18 +347,24 @@ fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) 
             Command::Interrupted => {
                 replay = Vec::new();
                 store.interrupt();
+                stats.live.interrupted();
                 continue;
             }
             Command::Control(action, done) => {
                 replay = Vec::new();
                 *stats.replay.lock().unwrap() = None;
                 match action {
-                    Control::Clear => store.clear(now_ms())?,
+                    Control::Clear => {
+                        store.clear(now_ms())?;
+                        cleared = true;
+                    }
                     Control::Pause => {
+                        stats.live.interrupted();
                         store.mark_partial();
                         store.shutdown()?;
                     }
                     Control::Suspend(cursor) => {
+                        stats.live.interrupted();
                         store.interrupt();
                         store.shutdown()?;
                         let _ = cursor.send(store.last_id());
@@ -357,6 +375,19 @@ fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) 
             }
         }
         stats.cache.lock().unwrap().update(&store, peak);
+        if cleared {
+            stats.live.clear();
+        }
+        // Notify after the manifest is visible. A boundary-crossing row
+        // follows the seal notification for the preceding window.
+        if let Some(last) = store.snapshots().last()
+            && Some(last.start_ms) != old_last
+        {
+            stats.live.snapshot(last.start_ms, false);
+        }
+        if accepted {
+            stats.live.record(&store);
+        }
         if old_len != store.snapshots().len()
             || old_count != store.active_checks().map_or(0, |(_, gaps)| gaps.len())
         {
@@ -419,6 +450,7 @@ impl Worker {
             .stack_size(512 * 1024)
             .spawn(move || {
                 let result = write_loop(store, rx, &info);
+                info.live.close();
                 if let Err(error) = &result {
                     tracing::error!(stream=%id,%error,"Writer failed");
                     info.state("failed", Some(format!("Storage error: {error:#}")));
@@ -544,9 +576,18 @@ impl Worker {
         let cache = self.stats.cache.lock().unwrap();
         cache.current_rows == 0 && cache.snapshots.is_empty()
     }
-    pub fn snapshots(&self, from: u64, to: u64) -> Vec<Snapshot> {
+    pub fn snapshots(&self, from: u64, to: u64, basis: TimeBasis) -> Vec<Snapshot> {
         let cache = self.stats.cache.lock().unwrap();
         let list = &cache.snapshots;
+        if matches!(basis, TimeBasis::SourceMs) {
+            // Revisions can introduce older trades in any later window.
+            // Scan just the metadata and clone only matching descriptors.
+            return list
+                .iter()
+                .filter(|s| s.source_overlap(from, to))
+                .cloned()
+                .collect();
+        }
         let start = list.partition_point(|s| s.end_ms <= from);
         let end = list.partition_point(|s| s.start_ms < to);
         list[start..end].to_vec()
@@ -558,6 +599,14 @@ impl Worker {
         list.binary_search_by_key(&start, |s| s.start_ms)
             .ok()
             .map(|i| list[i].clone())
+    }
+
+    pub(super) fn reader(&self, after: Option<live::Cursor>) -> Result<live::Reader, super::Error> {
+        let reader = self.stats.live.subscribe(after)?;
+        if self.tx.is_closed() {
+            return Err(super::Error::Conflict("Writer unavailable"));
+        }
+        Ok(reader)
     }
 
     pub fn status(&self) -> Value {
@@ -608,6 +657,116 @@ impl Worker {
         let _ = self.clock.await;
         drop(self.tx);
         self.result.await.context("Writer thread panicked")??;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        exchange::recorded_trades,
+        model::Market,
+        storage::{archive_path, repair},
+    };
+    use flate2::read::GzDecoder;
+    use std::{fs::File, io::Read};
+
+    #[tokio::test]
+    async fn live_rows_match_published_windows_and_repairs_only_emit_revisions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = Subscription {
+            exchange: "binance".into(),
+            market: Market::Futures,
+            symbol: "SOLUSDT".into(),
+            feed: Feed::Trades,
+            interval_minutes: 1,
+            retention_hours: 48,
+        };
+        let rows = recorded_trades();
+        let store = Store::open(
+            dir.path(),
+            &config,
+            rows[0].received_ms,
+            IdPolicy::Sequential,
+        )?;
+        let stats = Arc::new(Stats::new(&store));
+        let mut reader = stats.live.subscribe(None).unwrap();
+        let (tx, rx) = mpsc::channel(CAPACITY);
+        let writer = stats.clone();
+        let handle = std::thread::spawn(move || {
+            let result = write_loop(store, rx, &writer);
+            writer.live.close();
+            result
+        });
+        // Replay a captured page overlap and omit one genuine fill for repair.
+        for row in std::iter::once(&rows[0])
+            .chain(&rows[..1])
+            .chain(&rows[2..])
+        {
+            tx.send(Command::Row(Record::Trade(row.clone())))
+                .await
+                .unwrap();
+        }
+        tx.send(Command::Tick(
+            rows.last().unwrap().received_ms + config.interval_ms(),
+        ))
+        .await
+        .unwrap();
+        let mut sealed = Vec::new();
+        let mut pending = Vec::new();
+        let mut count = 0;
+        while sealed.len() < 2 {
+            let frame = tokio::time::timeout(Duration::from_secs(3), reader.next())
+                .await?
+                .unwrap()
+                .unwrap();
+            let event: Value = serde_json::from_slice(&frame.bytes)?;
+            if frame.record {
+                assert_eq!(event["type"], "record");
+                let received = event["data"]["received_ms"].as_u64().unwrap();
+                let start = received / config.interval_ms() * config.interval_ms();
+                assert_eq!(event["window_start_ms"], start);
+                pending.push(event["data"].clone());
+                count += 1;
+            } else {
+                assert_eq!(event["type"], "snapshot");
+                assert_eq!(event["change"], "sealed");
+                let snapshot = stats.cache.lock().unwrap().snapshots[sealed.len()].clone();
+                assert_eq!(event["start_ms"], snapshot.start_ms);
+                let mut archive = String::new();
+                GzDecoder::new(File::open(archive_path(dir.path(), &snapshot))?)
+                    .read_to_string(&mut archive)?;
+                let normalized: Vec<Value> = archive
+                    .lines()
+                    .map(serde_json::from_str)
+                    .collect::<Result<_, _>>()?;
+                assert_eq!(pending, normalized);
+                pending.clear();
+                sealed.push(snapshot);
+            }
+        }
+        assert_eq!(count, rows.len() - 1);
+        let original = &sealed[0];
+        let repair = repair::prepare(dir.path(), original, vec![rows[1].clone()])?;
+        let (reply, ack) = oneshot::channel();
+        tx.send(Command::Repair(Box::new(repair), reply))
+            .await
+            .unwrap();
+        assert!(ack.await??);
+        drop(tx);
+        handle.join().unwrap()?;
+        let revision: Value = serde_json::from_slice(&reader.next().await.unwrap().unwrap().bytes)?;
+        assert_eq!(revision["type"], "snapshot");
+        assert_eq!(revision["change"], "revised");
+        assert_eq!(revision["start_ms"], original.start_ms);
+        assert!(reader.next().await.unwrap().is_none());
+        let cache = stats.cache.lock().unwrap();
+        assert_eq!(cache.snapshots[0].gaps, 0);
+        // The missing IDs between the original pages remain unresolved.
+        assert!(sealed[1].gaps > 0);
+        assert_eq!(cache.gaps, sealed[1].gaps);
+        assert_ne!(cache.snapshots[0].sha256, original.sha256);
         Ok(())
     }
 }

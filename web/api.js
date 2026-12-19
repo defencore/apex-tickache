@@ -4,8 +4,8 @@
 // origin, query strings, paths with IDs, and any JSON supplied to curl.
 const shellWord = value => "'" + value.replaceAll("'", "'\\''") + "'";
 
-function curlCommand({path, method, body, filename}, token) {
-  const args = ["curl --globoff --silent --show-error " + (filename ? "--fail" : "--fail-with-body")];
+function curlCommand({path, method, body, filename, live, sha256}, token) {
+  const args = [(live ? "curl -N" : "curl") + " --globoff --silent --show-error " + (filename ? "--fail" : "--fail-with-body")];
   if (method !== "GET") args.push("--include --request " + method);
   if (path !== "/healthz") {
     args.push("--header " + (token
@@ -16,6 +16,7 @@ function curlCommand({path, method, body, filename}, token) {
     args.push("--header 'Content-Type: application/json'");
     args.push("--data-raw " + shellWord(JSON.stringify(body, null, 2)));
   }
+  if (sha256) args.push("--header " + shellWord('If-Match: "' + sha256 + '"'));
   if (filename) args.push("--output " + shellWord(filename));
   args.push(shellWord(apiUrl(path)));
   return args.join(" \\\n  ");
@@ -28,6 +29,7 @@ const apiGuide = (() => {
       ["venues", "GET", "Exchanges", "/exchanges", "Use market_feeds to find valid feeds for each exchange and market. The feeds list combines all markets on each exchange."],
       ["pairs", "GET", "Trading pairs", "/pairs", "List active symbols in a market. Use a symbol from the response when subscribing."],
       ["streams", "GET", "List streams", "/subscriptions", "Find saved streams, including paused ones. Use id to access snapshots. Check recovery_mode and recovery.state for automatic trade recovery."],
+      ["live", "GET", "Live records", "/subscriptions/{id}/live", "Read one JSON event per line. Save each cursor after processing its event. On reset or an expired cursor, reconnect without a cursor and then check retained snapshots for missed data."],
       ["health", "GET", "Health check", "/healthz", "Probe the service and its writers without a token. HTTP 503 signals a problem. Use Service status for individual exchange connections."],
     ]],
     ["Snapshots", [
@@ -68,6 +70,7 @@ const apiGuide = (() => {
   let pending;
   let raw = "";
   let selectionKey = "";
+  const sendLabel = send.textContent;
 
   for (const [label, entries] of groups) {
     menu.append(element("h3", "", label));
@@ -84,13 +87,18 @@ const apiGuide = (() => {
   }
   picker.onchange = () => select(picker.value);
 
-  function cancel() {
+  function stopPreview() {
     pending?.abort();
     pending = null;
+    send.textContent = sendLabel;
     send.disabled = !current;
+  }
+  function cancel() {
+    stopPreview();
     raw = status.textContent = output.textContent = "";
     copyResult.hidden = output.hidden = true;
   }
+  window.addEventListener("pagehide", cancel);
 
   function renderCurl() {
     // Never write the real bearer to the rendered command, even briefly.
@@ -256,14 +264,42 @@ const apiGuide = (() => {
     }
     const route = path.replace("{id}", encodeURIComponent(id));
     const filename = "ticks-" + id.replace(/[^a-zA-Z0-9_-]/g, "_");
-    if (path.includes("{start_ms}")) {
+    if (operation === "live") {
+      const row = pair();
+      const after = control(row, "Resume cursor (optional)", "after", "text");
+      Object.assign(after, {placeholder: "Start now", spellcheck: false, autocomplete: "off"});
+      const limit = control(row, "Record limit (optional)", "limit", "number");
+      Object.assign(limit, {min: 1, max: 1000, placeholder: "Continuous"});
+      function build() {
+        const params = new URLSearchParams();
+        const cursor = after.value.trim();
+        if (cursor) {
+          if (!/^[0-9a-f]{32}:(0|[1-9]\d{0,19})$/.test(cursor) || BigInt(cursor.split(":")[1]) > 18446744073709551615n) {
+            return setRequest(null, "Paste the full cursor from a live event.");
+          }
+          params.set("after", cursor);
+        }
+        if (!limit.checkValidity()) return setRequest(null, "Choose a whole number from 1 to 1,000 or leave the limit blank.");
+        if (limit.value) params.set("limit", limit.valueAsNumber);
+        setRequest({method, path: route + (params.size ? "?" + params : ""), live: true},
+          "The preview stops after 10 events, 15 seconds or 256 KiB. In curl the limit counts only records. Leave it blank to stream until Ctrl+C.");
+      }
+      after.oninput = limit.oninput = build;
+      build();
+    } else if (path.includes("{start_ms}")) {
       windowField(route, filename, id, revision);
     } else if (operation === "list" || operation === "range") {
+      const basis = control(inputs, "Filter windows by", "time-basis");
+      basis.add(new Option("Receipt time", "received_ms"));
+      basis.add(new Option("Exchange source time", "source_ms"));
       const row = pair();
       const from = control(row, "From (UTC, optional)", "from", "datetime-local");
       const to = control(row, "To (UTC, optional)", "to", "datetime-local");
+      from.step = to.step = "0.001";
       function build() {
         const params = new URLSearchParams();
+        const bySource = basis.value === "source_ms";
+        if (bySource) params.set("time_basis", basis.value);
         for (const [input, name] of [[from, "from_ms"], [to, "to_ms"]]) {
           if (!input.validity.valid) return setRequest(null, "Enter a complete UTC date and time.");
           if (!input.value) continue;
@@ -272,12 +308,15 @@ const apiGuide = (() => {
           params.set(name, ms);
         }
         if (from.valueAsNumber >= to.valueAsNumber) return setRequest(null, "From must be earlier than To.");
-        const file = operation === "range" ? filename + "-" + (params.get("from_ms") || "first") +
+        const file = operation === "range" ? filename + (bySource ? "-source-" : "-") + (params.get("from_ms") || "first") +
           "-" + (params.get("to_ms") || "latest") + ".ndjson.gz" : undefined;
-        setRequest({method, path: route + (params.size ? "?" + params : ""), filename: file},
-          "Leave both fields blank for all retained windows. Bounds use Unix milliseconds. The end is exclusive and overlapping windows are returned whole.");
+        const note = bySource
+          ? "Returns whole windows whose source times overlap the range, plus windows with incomplete or unknown coverage. Filter rows locally by " +
+            (isTradeFeed(selectedStream.feed) ? "trade_ms." : "source_ms and handle missing timestamps separately.")
+          : "Leave both dates blank for all retained windows. Overlapping windows are returned whole.";
+        setRequest({method, path: route + (params.size ? "?" + params : ""), filename: file}, note + " The end is exclusive.");
       }
-      from.oninput = to.oninput = build;
+      basis.onchange = from.oninput = to.oninput = build;
       build();
     } else {
       setRequest({method, path: route});
@@ -302,7 +341,10 @@ const apiGuide = (() => {
       field.onchange = () => {
         const start = field.value;
         const file = operation === "file" ? filename + "-" + start + ".ndjson.gz" : undefined;
-        setRequest({method: "GET", path: route.replace("{start_ms}", start), filename: file});
+        const digest = data.snapshots[field.selectedIndex].sha256;
+        const sha256 = file && /^[0-9a-f]{64}$/.test(digest) ? digest : undefined;
+        setRequest({method: "GET", path: route.replace("{start_ms}", start), filename: file, sha256},
+          sha256 ? "If-Match pins this download to the listed SHA-256. Refresh windows if the server returns HTTP 412." : "");
       };
       field.onchange();
     } catch (e) {
@@ -327,19 +369,72 @@ const apiGuide = (() => {
   $("#api-copy-url").onclick = () => copyText(apiUrl(""), "Base URL copied.");
   copyResult.onclick = () => copyText(raw, "Response copied.");
 
-  // Only the registered JSON reads are executable here. Neither the user nor
+  async function previewLive(response, controller) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let remaining = 256 * 1024;
+    let fragment = "";
+    let count = 0;
+    status.className = "sub live";
+    status.textContent = "Connected · Waiting for events…";
+    try {
+      while (remaining && count < 10) {
+        const {value, done} = await reader.read();
+        if (controller.signal.aborted) return;
+        if (done) break;
+        const chunk = value.subarray(0, remaining);
+        remaining -= chunk.length;
+        // Network chunks can split a UTF-8 code point or a line. Preserve the
+        // original text of complete events so large IDs remain exact on copy.
+        const lines = (fragment + decoder.decode(chunk, {stream: true})).split("\n");
+        fragment = lines.pop();
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          raw += line + "\n";
+          if (++count === 10) break;
+        }
+        if (count) {
+          output.textContent = raw;
+          copyResult.hidden = output.hidden = false;
+          status.textContent = "HTTP " + response.status + " · " + counted(count, "event");
+        }
+      }
+      status.textContent = counted(count, "event") + (remaining ? " · Preview complete" : " · Preview size limit reached");
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+  }
+
+  // Only the registered reads are executable here. Neither the user nor
   // an exchange response can supply a different destination for the bearer.
   send.onclick = async () => {
+    if (pending && current?.live) {
+      stopPreview();
+      status.textContent = "Preview stopped.";
+      return;
+    }
     if (!current || current.method !== "GET" || current.filename || pending) return;
     cancel();
     const controller = new AbortController();
     pending = controller;
-    send.disabled = true;
+    const live = current.live;
+    send.disabled = !live;
+    if (live) send.textContent = "Stop preview";
+    const timer = live && setTimeout(() => {
+      if (pending !== controller) return;
+      stopPreview();
+      status.textContent = "Preview stopped after 15 seconds.";
+    }, 15000);
     status.className = "sub";
     status.textContent = "Sending…";
     const start = performance.now();
     try {
       const response = await apiResponse(current.path, "GET", undefined, false, controller.signal);
+      if (controller.signal.aborted) return;
+      if (live && response.ok) {
+        await previewLive(response, controller);
+        return;
+      }
       const body = await response.text();
       if (controller.signal.aborted) return;
       const elapsed = Math.round(performance.now() - start);
@@ -366,9 +461,11 @@ const apiGuide = (() => {
       status.className = "sub failed";
       status.textContent = e.message;
     } finally {
+      if (timer) clearTimeout(timer);
       if (pending === controller) {
         pending = null;
         send.disabled = false;
+        send.textContent = sendLabel;
       }
     }
   };

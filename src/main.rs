@@ -77,6 +77,7 @@ async fn run(root: PathBuf, bind: SocketAddr) -> Result<Action> {
             host,
             started: Instant::now(),
             jobs: jobs.clone(),
+            stop: stop.clone(),
         },
         origins,
     );

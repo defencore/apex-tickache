@@ -63,7 +63,10 @@ impl Htx {
         };
         catalog
             .load(async {
-                let body = self.get(url).await?;
+                let body = self
+                    .client
+                    .get_catalog(url, &self.next_request, Duration::from_millis(140))
+                    .await?;
                 tokio::task::spawn_blocking(move || instruments(&body, market)).await?
             })
             .await
