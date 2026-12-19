@@ -5,6 +5,7 @@ mod observations;
 use super::common::{
     Catalog, Client, Instruments, Pairs, Socket, check_amount, decimal, epoch_ms, pace,
 };
+use super::ticker::{Channels, Output, SocketStream};
 use crate::{
     engine::Sink,
     model::{Exchange, Feed, HistoryMode, Market, Subscription, Trade, TradeId, now_ms},
@@ -163,7 +164,7 @@ pub struct Gate {
     spot: Catalog,
     futures: Catalog,
     next_request: Mutex<Instant>,
-    next_connection: Mutex<Instant>,
+    channels: Channels,
 }
 
 impl Gate {
@@ -173,7 +174,7 @@ impl Gate {
             spot: Catalog::default(),
             futures: Catalog::default(),
             next_request: Mutex::new(Instant::now()),
-            next_connection: Mutex::new(Instant::now()),
+            channels: Channels::default(),
         })
     }
 
@@ -344,6 +345,17 @@ impl Exchange for Gate {
 
     async fn stream(&self, config: &Subscription, sink: &mut Sink) -> Result<()> {
         let pair = self.pair(config).await?;
+        self.channels.stream::<Self>(config, pair, sink).await
+    }
+}
+
+impl SocketStream for Gate {
+    async fn pump(
+        config: &Subscription,
+        pair: String,
+        next: &Mutex<Instant>,
+        mut output: Output<'_>,
+    ) -> Result<()> {
         let (url, market, book_interval) = match config.market {
             Market::Spot => ("wss://api.gateio.ws/ws/v4/", "spot", "100ms"),
             Market::Futures => ("wss://fx-ws.gateio.ws/v4/ws/usdt", "futures", "0"),
@@ -362,7 +374,7 @@ impl Exchange for Gate {
         } else {
             json!([pair])
         };
-        pace(&self.next_connection, Duration::from_millis(250)).await;
+        pace(next, Duration::from_millis(250)).await;
         let mut socket = Socket::connect_with_header(url, DECIMAL, "1").await?;
         let subscribe = json!({
             "time": now_ms()/1000,
@@ -409,7 +421,7 @@ impl Exchange for Gate {
                     serde_json::from_str::<Ack<'_>>(result)?.status == "success",
                     "Gate subscription rejected"
                 );
-                sink.connected();
+                output.connected();
                 connected = true;
                 continue;
             }
@@ -424,6 +436,20 @@ impl Exchange for Gate {
                 "Unexpected Gate update"
             );
             let event_ms = epoch_ms(packet.time_ms)?;
+            let sink = match &mut output {
+                Output::Direct(sink) => sink,
+                Output::Ticker(publisher) => {
+                    observations::tickers(
+                        publisher,
+                        result,
+                        &pair,
+                        event_ms,
+                        received,
+                        received_ms,
+                    )?;
+                    continue;
+                }
+            };
             if config.feed == Feed::Trades {
                 let decode =
                     |fill: Fill<'_>| fill.trade(config.market, &pair, Some(event_ms), received_ms);

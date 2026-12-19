@@ -3,12 +3,12 @@ mod live;
 use crate::{
     download,
     engine::{self, Change, Engine},
-    files::Token,
+    files::{Role, Tokens},
     metrics::Host,
     model::{Feed, Market, Snapshot, Subscription, TimeBasis, exchange_key},
 };
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::JsonRejection},
     http::{HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
@@ -35,7 +35,7 @@ pub enum Action {
 #[derive(Clone)]
 pub struct App {
     pub engine: Arc<Engine>,
-    pub token: Arc<Token>,
+    pub tokens: Arc<Tokens>,
     pub host: watch::Receiver<Host>,
     pub started: Instant,
     pub control: mpsc::Sender<Action>,
@@ -86,16 +86,24 @@ async fn authenticate(State(app): State<App>, mut request: Request, next: Next) 
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
-        .and_then(|s| app.token.authorize(s));
-    let mut response = if let Some(session) = authorized {
-        request.extensions_mut().insert(session);
-        next.run(request).await
-    } else {
-        let mut res = ApiError::new(StatusCode::UNAUTHORIZED, "A valid bearer token is required")
-            .into_response();
-        res.headers_mut()
-            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-        res
+        .and_then(|s| app.tokens.authorize(s));
+    let mut response = match authorized {
+        Some((Role::Reader, _)) if !matches!(*request.method(), Method::GET | Method::HEAD) => {
+            ApiError::new(StatusCode::FORBIDDEN, "An admin token is required").into_response()
+        }
+        Some((role, session)) => {
+            request.extensions_mut().insert(role);
+            request.extensions_mut().insert(session);
+            next.run(request).await
+        }
+        None => {
+            let mut res =
+                ApiError::new(StatusCode::UNAUTHORIZED, "A valid bearer token is required")
+                    .into_response();
+            res.headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            res
+        }
     };
     response
         .headers_mut()
@@ -106,7 +114,7 @@ async fn authenticate(State(app): State<App>, mut request: Request, next: Next) 
 pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(origins)
-        .allow_methods([Method::GET, Method::POST, Method::DELETE])
+        .allow_methods([Method::GET, Method::HEAD, Method::POST, Method::DELETE])
         .allow_headers([
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
@@ -136,7 +144,11 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
         .route("/subscriptions/{id}/download", get(range))
         .route("/cache/{id}", delete(clear))
         .route("/cache", delete(clear_all))
-        .route("/token", post(rotate))
+        .route("/token", post(|State(app): State<App>| rotate(app, Role::Admin)))
+        .route(
+            "/reader-token",
+            post(|State(app): State<App>| rotate(app, Role::Reader)).delete(revoke_reader),
+        )
         .route(
             "/service/stop",
             post(|State(app): State<App>| control(app, Action::Stop)),
@@ -222,7 +234,7 @@ async fn pairs(State(app): State<App>, Query(q): Query<Catalog>) -> Result<Json<
         .await?;
     Ok(Json(json!({"symbols":symbols})))
 }
-async fn status(State(app): State<App>) -> Json<Value> {
+async fn status(State(app): State<App>, Extension(role): Extension<Role>) -> Json<Value> {
     let subscriptions = app.engine.status().await;
     let mut v = if app.host.has_changed().is_err() {
         json!(Host::default())
@@ -230,6 +242,8 @@ async fn status(State(app): State<App>) -> Json<Value> {
         json!(&*app.host.borrow())
     };
     v["subscriptions"] = Value::Array(subscriptions);
+    v["role"] = json!(role);
+    v["reader_token_enabled"] = json!(app.tokens.reader_enabled());
     v["storage_pressure"] = app.engine.storage_pressure();
     v["uptime_ms"] = json!(app.started.elapsed().as_millis());
     v["receive_p999_ms"] = json!(app.engine.latency.p999_ms());
@@ -401,13 +415,20 @@ async fn preview(
     let (dir, snapshot) = lookup(&app, &id, start).await?;
     download::preview(dir, snapshot).await
 }
-async fn rotate(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+async fn rotate(app: App, role: Role) -> Result<Json<Value>, ApiError> {
     let token = app
         .jobs
-        .spawn_blocking(move || app.token.rotate())
+        .spawn_blocking(move || app.tokens.rotate(role))
         .await
         .map_err(anyhow::Error::from)??;
     Ok(Json(json!({"token":token})))
+}
+async fn revoke_reader(State(app): State<App>) -> Result<StatusCode, ApiError> {
+    app.jobs
+        .spawn_blocking(move || app.tokens.revoke_reader())
+        .await
+        .map_err(anyhow::Error::from)??;
+    Ok(StatusCode::NO_CONTENT)
 }
 async fn control(app: App, action: Action) -> Result<StatusCode, ApiError> {
     app.control

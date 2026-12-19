@@ -1,10 +1,15 @@
 openapi: 3.1.0
 info:
   title: APEX Tickache
-  version: 1.4.0
+  version: 1.5.0
   description: |
-    The service generates a bearer token in the data directory on first start.
-    Send it in the Authorization header for all /api/v1 operations. Use HTTPS
+    The service generates the admin bearer token in the token file on first
+    start. An admin can issue a separate reader token in the reader-token file.
+    Both files live in the data directory. Send one token in the Authorization
+    header for all /api/v1 operations. A reader can use GET and HEAD, including
+    the live endpoint, across all streams. Only an admin can use POST or DELETE.
+    Rotating or revoking a token disconnects live readers using that token.
+    GET /api/v1/status reports the authenticated role. Use HTTPS
     outside loopback. Authenticated responses carry Cache-Control no-store.
     All timestamps are Unix milliseconds in UTC. Latencies are measured in
     milliseconds, with up to three decimal places for local delays.
@@ -141,7 +146,7 @@ paths:
   /api/v1/status:
     get:
       operationId: getStatus
-      summary: Inspect process, host, storage limits, latency and stream metrics
+      summary: Inspect access, resource usage, storage limits, latency and stream metrics
       responses:
         '200':
           description: Host samples refresh every two seconds. Measurements unavailable or still warming up are null. Latency counters reset on service restart.
@@ -194,6 +199,7 @@ paths:
         '204': {description: Configuration saved and ingestion enabled}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '409': {$ref: '#/components/responses/Conflict'}
         '413':
           description: Request body exceeds 4096 bytes
@@ -223,6 +229,7 @@ paths:
         '204': {description: Stream paused with retention still active or configuration removed}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
         '500': {$ref: '#/components/responses/Failure'}
@@ -239,8 +246,8 @@ paths:
         or 256 KiB per stream, whichever fills first. A slow client can fall
         behind without blocking the writer. On reset or HTTP 409, reconnect
         without after and reconcile retained snapshots. Heartbeats continue
-        during a pause or storage suspension. Token rotation, shutdown and
-        forgetting a subscription end the connection.
+        during a pause or storage suspension. Revocation or rotation of the
+        current token, shutdown and forgetting a subscription end the connection.
       parameters:
         - {$ref: '#/components/parameters/Id'}
         - in: query
@@ -278,6 +285,8 @@ paths:
         The period defaults to all retained snapshots. Results are ordered by
         receipt window and may be empty. Automatic trade recovery can revise a published
         window's metadata and archive bytes. List snapshots again after recovery.
+        Check stream integrity in GET /api/v1/status for quarantined windows.
+        These windows are omitted from the manifest and downloads.
         Download a window again when its recovered count increases. A completed
         reconnect check can also change metadata without changing the archive.
       parameters:
@@ -396,6 +405,7 @@ paths:
         '204': {$ref: '#/components/responses/Cleared'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '500': {$ref: '#/components/responses/Failure'}
   /api/v1/cache:
@@ -405,22 +415,38 @@ paths:
       responses:
         '204': {$ref: '#/components/responses/Cleared'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '500': {$ref: '#/components/responses/Failure'}
   /api/v1/token:
     post:
       operationId: rotateToken
-      summary: Replace the token file and revoke the previous credential
+      summary: Replace the admin token
+      description: Invalidates the previous admin token. The existing reader token remains valid.
       responses:
-        '200':
-          description: Use this token for all subsequent requests
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [token]
-                properties:
-                  token: {type: string, pattern: '^[0-9a-f]{64}$'}
+        '200': {$ref: '#/components/responses/IssuedToken'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/Failure'}
+  /api/v1/reader-token:
+    post:
+      operationId: issueReaderToken
+      summary: Create or replace the read-only token
+      description: |
+        Saves a single read-only credential in the reader-token file. Replacing
+        it revokes the prior reader token and closes its live connections.
+        The admin credential remains valid.
+      responses:
+        '200': {$ref: '#/components/responses/IssuedToken'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/Failure'}
+    delete:
+      operationId: revokeReaderToken
+      summary: Remove the read-only token and close its live connections
+      responses:
+        '204': {description: Reader access is disabled. Repeated revocation also succeeds.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '500': {$ref: '#/components/responses/Failure'}
   /api/v1/service/stop:
     post:
@@ -429,6 +455,7 @@ paths:
       responses:
         '202': {description: Stop requested. Starting again requires an external process manager or local command.}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '409': {$ref: '#/components/responses/Conflict'}
   /api/v1/service/restart:
     post:
@@ -437,6 +464,7 @@ paths:
       responses:
         '202': {description: Restart requested. Reconnect after the listener returns.}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '409': {$ref: '#/components/responses/Conflict'}
 components:
   securitySchemes:
@@ -488,7 +516,20 @@ components:
       content:
         application/gzip: {schema: {type: string, format: binary}}
     Cleared:
-      description: Data removed. Enabled streams resume when storage limits allow. Manually paused streams stay paused.
+      description: Cache removed. Quarantined files remain on the server. Enabled streams resume when storage limits allow. Manually paused streams stay paused.
+    IssuedToken:
+      description: Newly issued bearer credential. Keep it out of logs and URLs.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [token]
+            properties:
+              token: {type: string, pattern: '^[0-9a-f]{64}$'}
+    Forbidden:
+      description: This operation requires an admin token.
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
     Unauthorized:
       description: Missing or invalid bearer token
       headers:
@@ -696,6 +737,32 @@ components:
           type: integer
           enum: [5, 20]
           description: Minimum sample count for a latency assessment, 20 for trade feeds and 5 for other feeds.
+    BookChecks:
+      type: object
+      description: |
+        Counts of order book snapshots in the rolling quality window. A row
+        can contribute to several counts. The checks preserve every record
+        and are independent of the timing assessment.
+      required: [unordered, locked, crossed, missing_side, source_repeats, source_regressions]
+      properties:
+        unordered:
+          $ref: '#/components/schemas/UInt'
+          description: Bids failed to decrease strictly or asks failed to increase strictly, including duplicate prices.
+        locked:
+          $ref: '#/components/schemas/UInt'
+          description: Best bid equalled the best ask.
+        crossed:
+          $ref: '#/components/schemas/UInt'
+          description: Best bid exceeded the best ask.
+        missing_side:
+          $ref: '#/components/schemas/UInt'
+          description: At least one side had no price levels.
+        source_repeats:
+          $ref: '#/components/schemas/UInt'
+          description: Adjacent observations had the same known source timestamp. They can represent different updates.
+        source_regressions:
+          $ref: '#/components/schemas/UInt'
+          description: Source time moved backwards between adjacent timestamped observations.
     Quality:
       type: object
       description: |
@@ -703,7 +770,7 @@ components:
         The last row's timestamps remain available after it leaves this window.
         A missing exchange timestamp leaves the corresponding measurements
         unavailable. Local queue latency is measured independently.
-      required: [assessment, reason, window_ms, capacity, samples, server_ms, last_received_ms, last_event_ms, since_update_ms, negative_deltas, clock_skew, exchange_processing_ms, delivery_ms, local_queue_ms, thresholds]
+      required: [assessment, reason, window_ms, capacity, samples, server_ms, last_received_ms, last_event_ms, since_update_ms, negative_deltas, clock_skew, exchange_processing_ms, delivery_ms, local_queue_ms, receipt_interval_ms, max_receipt_interval_ms, thresholds]
       properties:
         assessment:
           type: string
@@ -728,7 +795,7 @@ components:
           description: Number of negative age, exchange processing and delivery measurements. A row can contribute more than one.
         clock_skew:
           type: boolean
-          description: True when any measured time difference is negative or a receipt timestamp is in the future.
+          description: True for a negative delay, a local receipt timestamp moving backwards or a receipt timestamp in the future.
         exchange_processing_ms:
           $ref: '#/components/schemas/Summary'
           description: Exchange event time minus trade or source time in milliseconds when the exchange supplies both timestamps.
@@ -738,6 +805,18 @@ components:
         local_queue_ms:
           $ref: '#/components/schemas/Summary'
           description: Milliseconds from receiving a complete frame or REST body to queue admission, with up to three decimal places.
+        receipt_interval_ms:
+          $ref: '#/components/schemas/Summary'
+          description: |
+            Signed milliseconds between adjacent retained receipts. The later
+            receipt falls within the quality window. Batches can produce zero
+            intervals. Long intervals alone cannot confirm lost records.
+        max_receipt_interval_ms:
+          type: [integer, 'null']
+          description: Largest signed interval between receipts or null if no pair is available.
+        order_book:
+          $ref: '#/components/schemas/BookChecks'
+          description: Present only on order book streams.
         thresholds: {$ref: '#/components/schemas/QualityThresholds'}
     TradeQuality:
       allOf:
@@ -804,14 +883,67 @@ components:
           type: [string, 'null']
           enum: [cache_limit, disk_reserve, disk_unavailable, null]
           description: Active limit or missing disk reading. Null while capture is allowed.
+    StreamIntegrity:
+      type: object
+      description: |
+        Closed windows that fail integrity checks are withheld from publication.
+        The service preserves damaged files in the stream's .quarantine directory
+        for manual inspection. Automatic expiry and cache clearing leave them
+        in place. Clients should check this status when assessing coverage.
+      required: [quarantined_windows, last_quarantined_start_ms, last_reason, last_verified_start_ms, verified_windows, check_errors]
+      properties:
+        quarantined_windows:
+          $ref: '#/components/schemas/UInt'
+          description: Count of quarantined windows, including those found at startup.
+        last_quarantined_start_ms:
+          $ref: '#/components/schemas/NullableUInt'
+          description: Latest start time among quarantined windows.
+        last_reason:
+          type: [string, 'null']
+          description: Reason for the latest quarantined window, or null when none have been quarantined.
+        last_verified_start_ms:
+          $ref: '#/components/schemas/NullableUInt'
+          description: Start time of the most recently verified window, if known.
+        verified_windows:
+          $ref: '#/components/schemas/UInt'
+          description: Successful background checks since the writer started, including repeated checks.
+        check_errors:
+          $ref: '#/components/schemas/UInt'
+          description: Errors while checking or isolating windows since the writer started.
     StreamStorage:
       type: object
       description: |
-        Per-stream counters since the writer opened. Counts exclude repairs,
-        metadata and filesystem overhead. Clearing cached data leaves the
-        writer's cumulative counters intact.
-      required: [input_bytes, journal_bytes, archive_bytes, write_bytes_per_second, compression_ratio, last_flush_ms, last_seal_ms, peak_queue_depth, journal_format]
+        Per-stream disk allocation, writer settings and counters. Cumulative
+        write counts exclude repairs, metadata and filesystem overhead. They
+        start when the writer opens and persist across cache clears.
+      required: [input_bytes, journal_bytes, archive_bytes, write_bytes_per_second, compression_ratio, last_flush_ms, last_seal_ms, peak_queue_depth, journal_format, journal_codec, journal_sync_ms, journal_synced_bytes, compact_snapshots, allocated_bytes, quarantine_bytes, allocation_sample_ms]
       properties:
+        allocated_bytes:
+          $ref: '#/components/schemas/NullableUInt'
+          description: |
+            Sampled filesystem allocation of files in the stream, including
+            metadata, staged history, temporary files and quarantined files.
+            Excludes directory allocation. Null if unavailable. The logical
+            cache_bytes value controls the cache limit.
+        quarantine_bytes:
+          $ref: '#/components/schemas/NullableUInt'
+          description: Allocated bytes in quarantine, included in allocated_bytes. Null if unavailable.
+        allocation_sample_ms:
+          $ref: '#/components/schemas/NullableUInt'
+          description: Unix timestamp in milliseconds of the allocation sample, if available.
+        journal_sync_ms:
+          $ref: '#/components/schemas/UInt'
+          description: Configured interval between periodic journal syncs. Zero disables periodic syncs.
+        journal_synced_bytes:
+          $ref: '#/components/schemas/UInt'
+          description: Newly written bytes synced in the current open journal since startup. Excludes restored bytes and returns zero without an active window.
+        journal_codec:
+          type: string
+          enum: [lz4, zstd]
+          description: Configured codec for new recovery journal blocks.
+        compact_snapshots:
+          type: boolean
+          description: Eligible new windows store metadata with the archive. Public downloads still contain only the gzip payload.
         input_bytes:
           $ref: '#/components/schemas/UInt'
           description: Uncompressed JSON Lines bytes accepted from live capture.
@@ -843,13 +975,13 @@ components:
           description: Highest queue depth observed by the writer when receiving a row.
         journal_format:
           type: [string, 'null']
-          enum: [lz4, legacy, null]
-          description: The active journal uses checksummed LZ4 blocks with a raw fallback or legacy JSON Lines. Null when no window is open.
+          enum: [lz4, zstd, legacy, null]
+          description: Active journal format or null when no window is open.
     Stream:
       allOf:
         - {$ref: '#/components/schemas/Configuration'}
         - type: object
-          required: [id, state, last_error, last_received_ms, received, receive_p999_ms, queue_depth, current_rows, next_close_ms, snapshot_count, cache_bytes, storage, gaps, recovered, recovery_mode, recovery, late_rows, reconnects]
+          required: [id, state, last_error, last_received_ms, received, receive_p999_ms, queue_depth, current_rows, next_close_ms, snapshot_count, cache_bytes, storage, integrity, gaps, recovered, recovery_mode, recovery, late_rows, reconnects]
           properties:
             id: {type: string, examples: [binance-futures-SOLUSDT-trades]}
             exchange: {$ref: '#/components/schemas/Exchange'}
@@ -867,6 +999,7 @@ components:
               $ref: '#/components/schemas/UInt'
               description: Estimated bytes in published archives plus the active journal, pending uncompressed rows and current gzip output.
             storage: {$ref: '#/components/schemas/StreamStorage'}
+            integrity: {$ref: '#/components/schemas/StreamIntegrity'}
             gaps: {$ref: '#/components/schemas/GapCount'}
             recovered: {$ref: '#/components/schemas/RecoveredCount'}
             recovery_mode: {$ref: '#/components/schemas/RecoveryMode'}
@@ -904,8 +1037,15 @@ components:
       allOf:
         - {$ref: '#/components/schemas/Subscriptions'}
         - type: object
-          required: [uptime_ms, samples, receive_p999_ms, cpu_percent, memory_bytes, host_cpu_percent, host_memory_bytes, host_memory_total_bytes, disk_free_bytes, storage_pressure]
+          required: [role, reader_token_enabled, uptime_ms, samples, receive_p999_ms, cpu_percent, memory_bytes, host_cpu_percent, host_memory_bytes, host_memory_total_bytes, disk_free_bytes, storage_pressure]
           properties:
+            role:
+              type: string
+              enum: [admin, reader]
+              description: Access granted to the bearer token used for this request.
+            reader_token_enabled:
+              type: boolean
+              description: True when a read-only credential is configured.
             uptime_ms: {$ref: '#/components/schemas/UInt'}
             samples: {$ref: '#/components/schemas/UInt'}
             receive_p999_ms: {$ref: '#/components/schemas/ReceiveLatency'}

@@ -1,8 +1,11 @@
 //! Bybit V5 public market data. Individual fill IDs are opaque strings.
 //! The cross sequence is shared by many fills, even across message boundaries.
 mod samples;
+#[cfg(test)]
+pub(super) use samples::ticker as captured_ticker;
 
 use super::common::{Catalog, Client, Socket, check_amount, deserialize_ms, epoch_ms, pace};
+use super::ticker::Tickers;
 use crate::{
     engine::Sink,
     model::{
@@ -256,22 +259,39 @@ impl Instrument {
     }
 }
 
-pub struct Bybit {
+struct Rest {
     client: Client,
+    next_request: Mutex<std::time::Instant>,
+}
+
+impl Rest {
+    async fn request(&self, url: &reqwest::Url) -> Result<Vec<u8>> {
+        // Share the 200 requests per five seconds budget across discovery,
+        // sampling and recovery, below Bybit's 600/5s IP limit.
+        pace(&self.next_request, Duration::from_millis(25)).await;
+        self.client.get(url.as_str()).await
+    }
+}
+
+pub struct Bybit {
+    rest: Arc<Rest>,
+    tickers: Tickers,
     spot: Catalog,
     linear: Catalog,
     next_connection: Mutex<std::time::Instant>,
-    next_request: Mutex<std::time::Instant>,
 }
 
 impl Bybit {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            client: Client::new()?,
+            rest: Arc::new(Rest {
+                client: Client::new()?,
+                next_request: Mutex::new(std::time::Instant::now()),
+            }),
+            tickers: Tickers::default(),
             spot: Catalog::default(),
             linear: Catalog::default(),
             next_connection: Mutex::new(std::time::Instant::now()),
-            next_request: Mutex::new(std::time::Instant::now()),
         })
     }
 
@@ -297,7 +317,7 @@ impl Bybit {
         let mut pairs = BTreeMap::new();
         for _ in 0..MAX_PAGES {
             let url = page_url(market, cursor.as_deref())?;
-            let body = self.request(&url).await?;
+            let body = self.rest.request(&url).await?;
             let page = tokio::task::spawn_blocking(move || decode_page(&body, market)).await??;
             for (name, wire) in page.list.into_iter().filter_map(|row| row.pair(market)) {
                 // Overlapping pages may contain the same instrument. Exclude
@@ -327,13 +347,6 @@ impl Bybit {
             cursor = Some(token);
         }
         bail!("Bybit instrument pagination exceeded {MAX_PAGES} pages")
-    }
-
-    async fn request(&self, url: &reqwest::Url) -> Result<Vec<u8>> {
-        // Share the 200 requests per five seconds budget across discovery,
-        // sampling and recovery, below Bybit's 600/5s IP limit.
-        pace(&self.next_request, Duration::from_millis(25)).await;
-        self.client.get(url.as_str()).await
     }
 
     async fn connect(&self, market: Market) -> Result<Socket> {
@@ -387,7 +400,7 @@ impl Exchange for Bybit {
             .append_pair("category", category(market))
             .append_pair("symbol", &wire)
             .append_pair("limit", &limit.to_string());
-        let body = self.request(&url).await?;
+        let body = self.rest.request(&url).await?;
         let received_ms = now_ms();
         ensure!(body.len() <= limit * 1024, "Oversized Bybit trade history");
         tokio::task::spawn_blocking(move || recent_trades(&body, market, &wire, limit, received_ms))

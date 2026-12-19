@@ -14,6 +14,7 @@ use tokio::time::{Instant, sleep};
 
 struct Service {
     process: Child,
+    command: Command,
     address: String,
     dir: tempfile::TempDir,
     client: Client,
@@ -34,18 +35,28 @@ impl Service {
         Self::start_with_limits(origin, 0, 0).await
     }
     async fn start_with_limits(origin: &str, max_cache: u64, min_free: u64) -> Result<Self> {
+        Self::configured(origin, max_cache, min_free, &[]).await
+    }
+    async fn configured(
+        origin: &str,
+        max_cache: u64,
+        min_free: u64,
+        settings: &[(&str, &str)],
+    ) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
-        let process = Command::new(env!("CARGO_BIN_EXE_apex-tickache"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_apex-tickache"));
+        command
             .env("TICKACHE_DATA_DIR", dir.path())
             .env("TICKACHE_BIND", addr.to_string())
             .env_remove("NOTIFY_SOCKET")
             .env("TICKACHE_ORIGINS", origin)
             .env("TICKACHE_MAX_CACHE_BYTES", max_cache.to_string())
             .env("TICKACHE_MIN_FREE_BYTES", min_free.to_string())
-            .spawn()?;
+            .envs(settings.iter().copied());
         let mut s = Self {
-            process,
+            process: command.spawn()?,
+            command,
             address: format!("http://{addr}"),
             dir,
             client: Client::builder()
@@ -502,6 +513,181 @@ async fn live_record_replay_and_clear() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "Kills a private Binance Futures recorder after sync, then checks real rows at UTC close"]
+async fn live_packed_journal_crash_recovery() -> Result<()> {
+    use std::io::Read;
+    let mut s = Service::configured(
+        "",
+        0,
+        0,
+        &[
+            ("TICKACHE_JOURNAL_CODEC", "zstd"),
+            ("TICKACHE_JOURNAL_SYNC_MS", "1000"),
+            ("TICKACHE_COMPACT_SNAPSHOTS", "1"),
+        ],
+    )
+    .await?;
+    let id = "binance-futures-SOLUSDT-agg_trades";
+    let base = format!("{}/api/v1/subscriptions/{id}", s.address);
+    let dir = s.dir.path().join("streams").join(id);
+    let journal = dir.join("current/trades.atj");
+    let issued: Value = s
+        .post("reader-token")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let reader = issued["token"].as_str().unwrap();
+    s.post("subscriptions")
+        .json(&json!({
+            "exchange":"binance","symbol":"SOLUSDT","feed":"agg_trades",
+            "market":"futures","interval_minutes":1,"retention_hours":1
+        }))
+        .send()
+        .await?
+        .error_for_status()?;
+
+    // Wait for a sync covering bytes appended *after* the live event was
+    // received. If the minute is nearly over, capture the following window.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let (start, captured) = 'capture: loop {
+        ensure!(
+            Instant::now() < deadline,
+            "No synced trade before UTC close"
+        );
+        let body = s
+            .client
+            .get(format!("{base}/live?limit=1"))
+            .bearer_auth(reader)
+            .timeout(Duration::from_secs(40))
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        let row: Value = serde_json::from_str(body.lines().last().unwrap())?;
+        ensure!(
+            row["type"] == "record",
+            "Live feed ended before the first record"
+        );
+        let start = row["window_start_ms"].as_u64().unwrap();
+        let observed = match fs::metadata(&journal) {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        loop {
+            ensure!(
+                Instant::now() < deadline,
+                "Timed out waiting for a durable journal block"
+            );
+            let status = s.get("status").await?;
+            let sub = &status["subscriptions"][0];
+            let now = sub["quality"]["server_ms"].as_u64().unwrap();
+            if now >= start + 55_000 {
+                sleep(Duration::from_millis((start + 60_100).saturating_sub(now))).await;
+                continue 'capture;
+            }
+            let storage = &sub["storage"];
+            if storage["journal_synced_bytes"].as_u64().unwrap() > observed {
+                assert_eq!(storage["journal_format"], "zstd");
+                assert_eq!(storage["journal_sync_ms"], 1000);
+                assert_eq!(storage["compact_snapshots"], true);
+                break 'capture (start, row["data"].clone());
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    };
+    // This child alone owns the temp directory and an ephemeral listener.
+    s.process.kill()?;
+    let exit = s.process.wait()?;
+    assert!(!exit.success());
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&exit),
+        Some(9)
+    );
+    assert!(fs::read(journal)?.starts_with(b"ATJ2"));
+    s.process = s.command.spawn()?;
+    s.ready().await?;
+    let denied = s
+        .client
+        .post(format!("{}/api/v1/reader-token", s.address))
+        .bearer_auth(reader)
+        .send()
+        .await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    // If reconnect caused a gap, the repaired window remains mutable. Also
+    // verify a subsequent packed window and check the index stays off the wire.
+    let deadline = Instant::now() + Duration::from_secs(155);
+    let mut restored = false;
+    let mut packed = false;
+    while !restored || !packed {
+        ensure!(
+            Instant::now() < deadline,
+            "Missing restored or compact window"
+        );
+        let catalog: Value = s
+            .client
+            .get(format!("{base}/snapshots?from_ms={start}"))
+            .bearer_auth(reader)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        for window in catalog["snapshots"].as_array().unwrap() {
+            let key = window["start_ms"].as_u64().unwrap();
+            let container = dir.join(key.to_string()).join("snapshot.atc");
+            if (key != start || restored) && !container.is_file() {
+                continue;
+            }
+            let tag = format!("\"{}\"", window["sha256"].as_str().unwrap());
+            let response = s
+                .client
+                .get(format!("{base}/snapshots/{key}"))
+                .bearer_auth(reader)
+                .header("if-match", &tag)
+                .send()
+                .await?;
+            if matches!(
+                response.status(),
+                StatusCode::PRECONDITION_FAILED | StatusCode::GONE
+            ) {
+                continue;
+            }
+            let response = response.error_for_status()?;
+            assert_eq!(response.headers()["etag"], tag);
+            let bytes = response.bytes().await?;
+            assert_eq!(window["sha256"], format!("{:x}", Sha256::digest(&bytes)));
+            assert_eq!(window["bytes"], bytes.len() as u64);
+            if container.is_file() {
+                let disk = fs::read(container)?;
+                assert!(disk.starts_with(&bytes) && disk.len() > bytes.len());
+                packed = true;
+            }
+            if key == start {
+                assert_eq!(window["partial"], true);
+                let mut rows = String::new();
+                flate2::read::GzDecoder::new(&bytes[..]).read_to_string(&mut rows)?;
+                let decoded: Vec<Value> = rows
+                    .lines()
+                    .map(serde_json::from_str)
+                    .collect::<Result<_, _>>()?;
+                assert_eq!(decoded.iter().filter(|r| **r == captured).count(), 1);
+                restored = true;
+            }
+        }
+        if !restored || !packed {
+            sleep(Duration::from_secs(1)).await;
+        }
+    }
+    s.stop().await
+}
+
+#[tokio::test]
 #[ignore = "Checks suspension, restart and automatic resume on a private live Binance recorder"]
 async fn live_storage_limit() -> Result<()> {
     // Even one real record crosses this threshold. No other recorder shares
@@ -574,6 +760,10 @@ async fn live_snapshot() -> Result<()> {
     let storage = &streams["subscriptions"][0]["storage"];
     assert!(storage["input_bytes"].as_u64().unwrap() > 0);
     assert!(storage["journal_bytes"].as_u64().unwrap() > 0);
+    assert!(matches!(
+        storage["journal_codec"].as_str(),
+        Some("lz4" | "zstd")
+    ));
     assert!(storage["archive_bytes"].as_u64().unwrap() > 0);
     assert!(storage["compression_ratio"].as_f64().unwrap() > 0.0);
     assert!((1..=2048).contains(&storage["peak_queue_depth"].as_u64().unwrap()));

@@ -47,21 +47,29 @@ fn read_error(err: io::Error) -> ApiError {
     }
 }
 
-async fn open_member(dir: &Path, snapshot: &Snapshot) -> io::Result<ReaderStream<File>> {
+async fn open_member(
+    dir: &Path,
+    snapshot: &Snapshot,
+) -> io::Result<ReaderStream<tokio::io::Take<File>>> {
     let file = File::open(archive_path(dir, snapshot)).await?;
-    if snapshot.bytes == 0 || file.metadata().await?.len() != snapshot.bytes {
+    let length = file.metadata().await?.len();
+    if !snapshot.valid_archive_size(length) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Snapshot size mismatch",
         ));
     }
-    Ok(ReaderStream::with_capacity(file, CHUNK))
+    // Limit the stream to the authenticated gzip prefix even on a packed file.
+    Ok(ReaderStream::with_capacity(
+        tokio::io::AsyncReadExt::take(file, snapshot.bytes),
+        CHUNK,
+    ))
 }
 
 struct Download {
     dir: PathBuf,
     next: std::vec::IntoIter<Snapshot>,
-    reader: ReaderStream<File>,
+    reader: ReaderStream<tokio::io::Take<File>>,
     remaining: u64,
     // A slow or disconnected client must occupy a slot until EOF or body drop.
     _permit: SemaphorePermit<'static>,

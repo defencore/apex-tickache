@@ -22,6 +22,17 @@ impl Archive {
         }
     }
 
+    pub fn publish(mut self, snapshot: &mut super::Snapshot) -> anyhow::Result<()> {
+        snapshot.bytes = self.bytes;
+        snapshot.sha256 = Some(format!("{:x}", self.digest.finalize()));
+        if snapshot.packed {
+            super::packed::append(&mut self.out, snapshot)?;
+        }
+        self.out.flush()?;
+        self.out.get_ref().sync_all()?;
+        Ok(())
+    }
+
     pub fn finish(mut self) -> io::Result<(u64, String)> {
         self.flush()?;
         self.out.get_ref().sync_all()?;
@@ -61,6 +72,10 @@ pub(crate) struct Activity {
     pub compression_ratio: Option<f64>,
     pub last_seal_ms: Option<f64>,
     pub last_flush_ms: Option<f64>,
+    pub journal_sync_ms: u64,
+    pub journal_synced_bytes: u64,
+    pub compact_snapshots: bool,
+    pub journal_codec: &'static str,
     pub journal_format: Option<&'static str>,
     pub peak_queue_depth: usize,
     pub write_bytes_per_second: u64,
@@ -70,6 +85,9 @@ impl Store {
     pub(crate) fn activity(&self) -> Activity {
         let totals = &self.totals;
         let mut result = Activity {
+            journal_sync_ms: self.settings.sync_ms,
+            compact_snapshots: self.settings.compact,
+            journal_codec: if self.settings.zstd { "zstd" } else { "lz4" },
             input_bytes: totals.input,
             journal_bytes: totals.journal,
             archive_bytes: totals.archive,
@@ -80,11 +98,12 @@ impl Store {
             ..Activity::default()
         };
         if let Some(window) = &self.active {
+            result.journal_synced_bytes = window.journal.synced;
             result.journal_bytes += window.journal.written;
             result.archive_bytes += window.encoder.get_ref().bytes;
             result.last_flush_ms = window.last_flush_ms.or(result.last_flush_ms);
             result.journal_format = Some(if window.journal.name == JOURNAL {
-                "lz4"
+                result.journal_codec
             } else {
                 "legacy"
             });

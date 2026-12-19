@@ -465,7 +465,12 @@ fn restart_finishes_publication_and_retirement_cleanup() -> Result<()> {
     assert_eq!(read(dir, &store.snapshots()[0])?[0].id, row.id);
     drop(store);
     File::create(snapshot_path(dir, begin))?;
-    assert!(Store::open(dir, &cfg, end, IdPolicy::Sequential).is_err());
+    let store = Store::open(dir, &cfg, end, IdPolicy::Sequential)?;
+    assert!(store.snapshots().is_empty());
+    assert_eq!(store.integrity.quarantined_windows, 1);
+    let preserved = fs::read_dir(dir.join(QUARANTINE))?.next().unwrap()?.path();
+    assert!(preserved.join(META).is_file());
+    assert_eq!(fs::metadata(preserved.join(ARCHIVE))?.len(), 0);
     Ok(())
 }
 
@@ -536,6 +541,27 @@ fn native_ids_round_trip_and_replays_are_deduplicated_after_recovery() -> Result
             serde_json::to_value(read(dir, snapshot)?)?,
             serde_json::to_value(&rows)?
         );
+        if cfg.feed == Feed::Trades {
+            // Older windows had to read the archive tail to recover a native
+            // cursor. A damaged tail must never seed the dedupe index.
+            let mut legacy = snapshot.clone();
+            legacy.last_trade_ms = None;
+            legacy.sha256 = None;
+            drop(store);
+            let folder = dir.join(capture.start_ms.to_string());
+            fs::write(folder.join(META), serde_json::to_vec(&legacy)?)?;
+            let path = archive_path(dir, &legacy);
+            let mut bytes = fs::read(&path)?;
+            let crc = bytes.len() - 8;
+            bytes[crc] ^= 1;
+            fs::write(path, bytes)?;
+            let mut reopened =
+                Store::open(dir, &cfg, capture.start_ms + cfg.interval_ms(), policy)?;
+            assert_eq!(reopened.integrity.quarantined_windows, 1);
+            assert!(reopened.snapshots().is_empty());
+            assert!(!reopened.awaiting_resume());
+            assert!(reopened.recent.as_mut().unwrap().insert(rows[0].key()));
+        }
     }
     Ok(())
 }
@@ -596,6 +622,184 @@ fn market_journals_reopen_and_seal_without_inventing_trade_ids() -> Result<()> {
             );
         }
         assert!(lines.next().is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_closed_window_preserves_evidence_and_does_not_block_recovery() -> Result<()> {
+    let rows = recorded_trades();
+    let cfg = config();
+    let begin = start(&rows[0], &cfg);
+    let last = rows.last().unwrap();
+    let end = start(last, &cfg) + cfg.interval_ms();
+    for packed in [false, true] {
+        let root = tempdir()?;
+        let dir = root.path();
+        let mut store = Store::open(dir, &cfg, begin, IdPolicy::Sequential)?;
+        store.settings.compact = packed;
+        for row in &rows {
+            assert!(store.append(row)?);
+        }
+        store.tick(end)?;
+        assert_eq!(store.snapshots().len(), 2);
+        let second = store.snapshots()[1].start_ms;
+        drop(store);
+
+        let name = if packed { packed::FILE } else { META };
+        let path = dir.join(begin.to_string()).join(name);
+        let mut bytes = fs::read(&path)?;
+        bytes.pop();
+        fs::write(&path, &bytes)?;
+        let mut reopened = Store::open(dir, &cfg, end, IdPolicy::Sequential)?;
+        assert_eq!(reopened.integrity.quarantined_windows, 1);
+        assert_eq!(reopened.snapshots().len(), 1);
+        assert_eq!(reopened.snapshots()[0].start_ms, second);
+        assert_eq!(reopened.last_id(), last.id.number());
+        reopened.clear(end)?;
+        drop(reopened);
+
+        let reopened = Store::open(dir, &cfg, end, IdPolicy::Sequential)?;
+        assert!(reopened.snapshots().is_empty());
+        assert_eq!(reopened.integrity.quarantined_windows, 1);
+        let quarantine = fs::read_dir(dir.join(QUARANTINE))?.next().unwrap()?.path();
+        assert_eq!(fs::read(quarantine.join(name))?, bytes);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn integrity_scan_checks_packed_prefix_and_legacy_gzip_crc() -> Result<()> {
+    let rows = recorded_trades();
+    let cfg = config();
+    let begin = start(&rows[0], &cfg);
+    let end = begin + cfg.interval_ms();
+    for (compact, legacy) in [(true, false), (false, false), (false, true)] {
+        let root = tempdir()?;
+        let dir = root.path();
+        let mut store = Store::open(dir, &cfg, begin, IdPolicy::Sequential)?;
+        store.settings.compact = compact;
+        store.append(&rows[0])?;
+        store.tick(end)?;
+        if legacy {
+            let snapshot = &mut store.snapshots[0];
+            snapshot.sha256 = None;
+            fs::write(
+                dir.join(begin.to_string()).join(META),
+                serde_json::to_vec(snapshot)?,
+            )?;
+        }
+        let snapshot = &store.snapshots()[0];
+        let path = archive_path(dir, snapshot);
+        let target = integrity::Target::new(snapshot, store.integrity);
+        store.checked(target.clone().check(dir).await);
+        let status = serde_json::to_value(store.integrity)?;
+        assert_eq!(status["verified_windows"], 1);
+        assert_eq!(status["last_verified_start_ms"], begin);
+
+        // A gzip mtime change preserves the gzip CRC but changes the SHA.
+        // For legacy windows without a SHA, corrupt the gzip CRC itself.
+        let mut bytes = fs::read(&path)?;
+        let at = if legacy { bytes.len() - 8 } else { 4 };
+        bytes[at] ^= 1;
+        fs::write(&path, &bytes)?;
+        store.checked(target.check(dir).await);
+        let status = serde_json::to_value(store.integrity)?;
+        assert_eq!(status["quarantined_windows"], 1);
+        assert_eq!(
+            status["last_reason"],
+            if legacy { "gzip" } else { "sha256" }
+        );
+        assert_eq!(status["last_quarantined_start_ms"], begin);
+        assert_eq!(status["check_errors"], 0);
+        assert!(store.snapshots().is_empty());
+        let evidence = fs::read_dir(dir.join(QUARANTINE))?.next().unwrap()?.path();
+        assert_eq!(fs::read(evidence.join(path.file_name().unwrap()))?, bytes);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_integrity_reports_cannot_remove_a_repaired_or_recreated_window() -> Result<()> {
+    let root = tempdir()?;
+    let dir = root.path();
+    let cfg = config();
+    let rows = recorded_trades();
+    let begin = start(&rows[0], &cfg);
+    let end = begin + cfg.interval_ms();
+    let mut store = Store::open(dir, &cfg, begin, IdPolicy::Sequential)?;
+    store.append(&rows[0])?;
+    store.append(&rows[2])?;
+    store.tick(end)?;
+    let old = &store.snapshots()[0];
+    let target = integrity::Target::new(old, store.integrity);
+    let prepared = repair::prepare(dir, old, vec![rows[1].clone()])?;
+    assert!(store.commit_repair(prepared)?);
+    store.checked(target.check(dir).await);
+    assert_eq!(store.snapshots()[0].recovered, 1);
+    store.clear(begin)?;
+
+    store.append(&rows[0])?;
+    store.tick(end)?;
+    let old = &store.snapshots()[0];
+    let target = integrity::Target::new(old, store.integrity);
+    fs::remove_file(archive_path(dir, old))?;
+    let report = target.check(dir).await;
+    store.clear(begin)?;
+    store.append(&rows[0])?;
+    store.tick(end)?;
+    store.checked(report);
+    assert_eq!(store.snapshots().len(), 1);
+    assert_eq!(store.integrity.quarantined_windows, 0);
+    let target = integrity::Target::new(&store.snapshots()[0], store.integrity);
+    store.tick(end + cfg.retention_ms())?;
+    store.checked(target.check(dir).await);
+    assert!(store.snapshots().is_empty());
+    assert_eq!(store.integrity.quarantined_windows, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn packed_and_mutable_windows_preserve_exact_gzip_downloads() -> Result<()> {
+    use axum::body::to_bytes;
+    let rows = recorded_trades();
+    let cfg = config();
+    let end = start(rows.last().unwrap(), &cfg) + cfg.interval_ms();
+    let mut reference = vec![];
+    for compact in [false, true] {
+        let root = tempdir()?;
+        let dir = root.path();
+        let mut store = Store::open(dir, &cfg, start(&rows[0], &cfg), IdPolicy::Sequential)?;
+        store.settings.compact = compact;
+        store.settings.zstd = compact;
+        for row in &rows {
+            assert!(store.append(row)?);
+        }
+        store.tick(end)?;
+        drop(store);
+        let store = Store::open(dir, &cfg, end, IdPolicy::Sequential)?;
+        let [first, second] = store.snapshots() else {
+            anyhow::bail!("Expected two windows")
+        };
+        assert_eq!(first.packed, compact);
+        assert!(!second.packed && second.gaps > 0);
+        assert_eq!(
+            fs::read_dir(dir.join(first.start_ms.to_string()))?.count(),
+            if compact { 1 } else { 2 }
+        );
+        let digest = repair::scan_trades(dir, first, |_, _, _| Ok(()))?;
+        assert_eq!(first.sha256.as_deref(), Some(digest.as_str()));
+        let response =
+            crate::download::archive(dir.to_owned(), cfg.id(), store.snapshots().to_vec())
+                .await
+                .unwrap();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await?;
+        assert_eq!(bytes.len() as u64, first.bytes + second.bytes);
+        if compact {
+            assert_eq!(reference, bytes.as_ref());
+        } else {
+            reference.extend_from_slice(&bytes);
+        }
     }
     Ok(())
 }

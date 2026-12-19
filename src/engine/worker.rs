@@ -8,7 +8,7 @@ use crate::{
         Exchange, Feed, HistoryMode, IdPolicy, Interruption, Observation, Reconciliation, Record,
         Snapshot, Subscription, TimeBasis, Trade, now_ms,
     },
-    storage::{Activity, Store},
+    storage::{Activity, Store, integrity},
 };
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -30,6 +30,7 @@ const CAPACITY: usize = 2048;
 
 #[derive(Default)]
 struct Cache {
+    integrity: integrity::Status,
     storage: Activity,
     write_sample: Option<(Instant, u64)>,
     current_rows: u64,
@@ -74,10 +75,14 @@ impl Cache {
             self.active_checks = checks.map(|(start, gaps)| (start, gaps.to_vec()));
         }
         let list = store.snapshots();
-        if self.snapshots.len() != list.len()
+        if self.integrity.quarantined_windows != store.integrity.quarantined_windows {
+            // Quarantine can remove an arbitrary window, including the newest.
+            self.snapshots = list.to_vec();
+            self.totals();
+        } else if self.snapshots.len() != list.len()
             || self.snapshots.last().map(|s| s.start_ms) != list.last().map(|s| s.start_ms)
         {
-            // The writer only expires a prefix and appends at the end.
+            // Normal rotation only expires a prefix and appends at the end.
             // Avoid cloning every retained native ID on every rotation.
             if let Some(first) = list.first() {
                 let expired = self
@@ -91,6 +96,7 @@ impl Cache {
             }
             self.totals();
         }
+        self.integrity = store.integrity;
     }
     fn totals(&mut self) {
         self.bytes = self.snapshots.iter().map(|s| s.bytes).sum();
@@ -154,10 +160,13 @@ impl Stats {
 }
 
 enum Command {
+    Integrity(integrity::Report),
     Row(Record),
     Tick(u64),
     Interrupted,
     Replay(Vec<Trade>),
+    LoadNumeric(u64, oneshot::Sender<Result<crate::storage::staged::Load>>),
+    StageNumeric(crate::storage::staged::Encoded, oneshot::Sender<Result<()>>),
     Stage {
         start: u64,
         gap: Interruption,
@@ -230,10 +239,12 @@ impl Sink {
     }
 
     async fn enqueue(&mut self, row: Record, received: Instant, id: Option<u64>) -> Result<()> {
+        use crate::metrics::quality::BookCheck;
+
         let arrival = row.received_ms();
-        let (source_ms, event_ms) = match &row {
-            Record::Trade(trade) => (Some(trade.trade_ms), trade.event_ms),
-            Record::Observation(o) => (o.source_ms, o.event_ms),
+        let (source_ms, event_ms, book) = match &row {
+            Record::Trade(trade) => (Some(trade.trade_ms), trade.event_ms, BookCheck::default()),
+            Record::Observation(o) => (o.source_ms, o.event_ms, BookCheck::inspect(&o.data)),
         };
         let age = source_ms.and_then(|ms| arrival.checked_sub(ms));
         self.tx
@@ -246,7 +257,7 @@ impl Sink {
         self.total.record(elapsed);
         self.stats
             .quality
-            .record(arrival, source_ms, event_ms, elapsed);
+            .record(arrival, source_ms, event_ms, elapsed, book);
         if let Some(age) = age {
             self.stats.age.record(Duration::from_millis(age));
         }
@@ -286,12 +297,15 @@ fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) 
         let old_len = store.snapshots().len();
         let old_last = store.snapshots().last().map(|s| s.start_ms);
         let mut accepted = false;
+        let mut new_gap = false;
         let mut cleared = false;
         let old_count = store.active_checks().map_or(0, |(_, gaps)| gaps.len());
         match message {
             Command::Row(row) => {
                 peak = peak.max((rx.len() + 1).min(CAPACITY));
+                let previous_gaps = store.current_gaps();
                 accepted = store.append_record(&row)?;
+                new_gap = store.current_gaps() > previous_gaps;
                 if !accepted && store.is_late(&row) {
                     stats.late.fetch_add(1, Relaxed);
                 }
@@ -302,7 +316,8 @@ fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) 
                     *stats.replay.lock().unwrap() =
                         Some((checks.last().unwrap().clone(), std::mem::take(&mut replay)));
                 }
-                if old_len == store.snapshots().len()
+                if !new_gap
+                    && old_len == store.snapshots().len()
                     && old_count == store.active_checks().map_or(0, |(_, gaps)| gaps.len())
                 {
                     if accepted {
@@ -312,6 +327,11 @@ fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) 
                 }
             }
             Command::Tick(now) => store.tick(now)?,
+            Command::Integrity(report) => {
+                store.checked(report);
+                stats.cache.lock().unwrap().update(&store, peak);
+                continue;
+            }
             Command::Repair(prepared, reply) => {
                 let start = prepared.snapshot.start_ms;
                 let result = store.commit_repair(*prepared);
@@ -327,6 +347,19 @@ fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) 
                     stats.live.snapshot(start, true);
                 }
                 let _ = reply.send(result);
+                continue;
+            }
+            Command::LoadNumeric(start, reply) => {
+                let _ = reply.send(store.load_numeric_stage(start));
+                continue;
+            }
+            Command::StageNumeric(batch, reply) => {
+                // The observed trade proving the gap may still be buffered.
+                // Make it durable before committing its recovery sidecar.
+                if store.current_start_ms() == Some(batch.start_ms) {
+                    store.shutdown()?;
+                }
+                let _ = reply.send(store.stage_numeric(batch));
                 continue;
             }
             Command::Stage {
@@ -388,7 +421,9 @@ fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) 
         if accepted {
             stats.live.record(&store);
         }
-        if old_len != store.snapshots().len()
+        if new_gap
+            || old_last != store.snapshots().last().map(|s| s.start_ms)
+            || old_len != store.snapshots().len()
             || old_count != store.active_checks().map_or(0, |(_, gaps)| gaps.len())
         {
             stats.wake.notify_one();
@@ -401,13 +436,48 @@ fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) 
     store.shutdown()
 }
 
+// Start with the most recent archive, then sweep backwards. Empty caches
+// cost one short lookup every five seconds, including on paused streams.
+async fn verify_windows(dir: PathBuf, stats: Arc<Stats>, tx: mpsc::Sender<Command>) {
+    let mut before = u64::MAX;
+    let mut pass = Instant::now();
+    while !tx.is_closed() {
+        sleep(Duration::from_secs(5)).await;
+        let next = {
+            let cache = stats.cache.lock().unwrap();
+            let index = cache.snapshots.partition_point(|s| s.start_ms < before);
+            cache.snapshots[..index]
+                .last()
+                .map(|s| integrity::Target::new(s, cache.integrity))
+        };
+        if let Some(target) = next {
+            if before == u64::MAX {
+                pass = Instant::now();
+            }
+            before = target.start;
+            if tx
+                .send(Command::Integrity(target.check(&dir).await))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        } else if before != u64::MAX {
+            sleep(Duration::from_secs(60).saturating_sub(pass.elapsed())).await;
+            before = u64::MAX;
+        }
+    }
+}
+
 pub(super) struct Worker {
+    allocation: tokio::sync::watch::Receiver<super::allocation::Sample>,
     pub config: Subscription,
     pub enabled: bool,
     polling: bool,
     recovery_mode: &'static str,
     tx: mpsc::Sender<Command>,
     clock: JoinHandle<()>,
+    verifier: JoinHandle<()>,
     source: Option<JoinHandle<()>>,
     recovery: Option<JoinHandle<()>>,
     dir: PathBuf,
@@ -472,13 +542,16 @@ impl Worker {
                 }
             }
         });
+        let verifier = tokio::spawn(verify_windows(dir.clone(), stats.clone(), tx.clone()));
         Ok(Self {
+            allocation: super::allocation::monitor(dir.clone()),
             config,
             enabled: false,
             polling,
             recovery_mode,
             tx,
             clock,
+            verifier,
             source: None,
             recovery: None,
             dir,
@@ -625,6 +698,7 @@ impl Worker {
         let mut value = json!({
             "id":self.config.id(),"state":state,"last_error":last_error,
             "storage":cache.storage,
+            "integrity":cache.integrity,
             "quality":quality,"recovery":recovery,"recovery_mode":self.recovery_mode,"recovered":cache.recovered,
             "last_received_ms":(received>0).then_some(received),
             "received":self.stats.latency.samples(),"receive_p999_ms":self.stats.latency.p999_ms(),
@@ -634,6 +708,10 @@ impl Worker {
             "cache_bytes":cache.bytes+cache.current_bytes,"gaps":cache.gaps+cache.current_gaps,
             "late_rows":self.stats.late.load(Relaxed),"reconnects":self.stats.retries.load(Relaxed),
         });
+        let allocation = *self.allocation.borrow();
+        value["storage"]["allocated_bytes"] = json!(allocation.allocated_bytes);
+        value["storage"]["quarantine_bytes"] = json!(allocation.quarantine_bytes);
+        value["storage"]["allocation_sample_ms"] = json!(allocation.allocation_sample_ms);
         let pending = cache.pending_checks
             + cache
                 .active_checks
@@ -654,7 +732,9 @@ impl Worker {
     pub async fn shutdown(mut self) -> Result<()> {
         self.stop_source().await;
         self.clock.abort();
+        self.verifier.abort();
         let _ = self.clock.await;
+        let _ = self.verifier.await;
         drop(self.tx);
         self.result.await.context("Writer thread panicked")??;
         Ok(())
@@ -671,6 +751,52 @@ mod tests {
     };
     use flate2::read::GzDecoder;
     use std::{fs::File, io::Read};
+
+    #[tokio::test]
+    async fn withdrawing_the_latest_window_updates_cache_without_a_false_seal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = Subscription {
+            exchange: "binance".into(),
+            market: Market::Futures,
+            symbol: "SOLUSDT".into(),
+            feed: Feed::Trades,
+            interval_minutes: 1,
+            retention_hours: 48,
+        };
+        let rows = recorded_trades();
+        let mut store = Store::open(
+            dir.path(),
+            &config,
+            rows[0].received_ms,
+            IdPolicy::Sequential,
+        )?;
+        for row in &rows {
+            store.append(row)?;
+        }
+        store.tick(rows.last().unwrap().received_ms + config.interval_ms())?;
+        let stats = Arc::new(Stats::new(&store));
+        let mut reader = stats.live.subscribe(None).unwrap();
+        let first = store.snapshots()[0].clone();
+        let second = &store.snapshots()[1];
+        let target = integrity::Target::new(second, store.integrity);
+        std::fs::remove_file(archive_path(dir.path(), second))?;
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(Command::Integrity(target.check(dir.path()).await))
+            .await
+            .unwrap();
+        drop(tx);
+        let writer = stats.clone();
+        tokio::task::spawn_blocking(move || write_loop(store, rx, &writer)).await??;
+        stats.live.close();
+        assert!(reader.next().await.unwrap().is_none());
+        let cache = stats.cache.lock().unwrap();
+        assert_eq!(cache.integrity.quarantined_windows, 1);
+        assert_eq!(cache.snapshots.len(), 1);
+        assert_eq!(cache.snapshots[0].start_ms, first.start_ms);
+        assert_eq!(cache.bytes, first.bytes);
+        assert_eq!(cache.gaps, first.gaps);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn live_rows_match_published_windows_and_repairs_only_emit_revisions() -> Result<()> {

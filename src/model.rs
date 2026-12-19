@@ -243,6 +243,9 @@ pub(crate) enum TimeBasis {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
+    /// Archive layout is private. API lengths and digests cover only gzip.
+    #[serde(skip)]
+    pub(crate) packed: bool,
     pub start_ms: u64,
     pub end_ms: u64,
     pub rows: u64,
@@ -273,6 +276,15 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub(crate) fn valid_archive_size(&self, length: u64) -> bool {
+        self.bytes != 0
+            && if self.packed {
+                length > self.bytes
+            } else {
+                length == self.bytes
+            }
+    }
+
     pub(crate) fn source_overlap(&self, from: u64, to: u64) -> bool {
         // A partial index gives no information about untimestamped rows. Return
         // the entire window if we cannot rule out an intersection.

@@ -106,6 +106,8 @@ function uptime(seconds) {
 }
 
 let session = null;
+// Servers predating reader tokens only accept the admin credential.
+const canManage = () => session?.role === "admin" || session?.role === "legacy";
 let view = "streams";
 let streams = [];
 let selected = "";
@@ -169,6 +171,7 @@ const apiUrl = path => session.origin + (path === "/healthz" ? "" : api) + path;
 async function apiResponse(path, method = "GET", data, download = false, cancel) {
   const current = session;
   if (!current) throw new Error("Connect to a server first.");
+  if (method !== "GET" && method !== "HEAD" && !canManage()) throw new Error("This action requires an admin token.");
   const headers = path === "/healthz" ? {} : { Authorization: "Bearer " + current.token };
   if (data) headers["Content-Type"] = "application/json";
   const discovery = path.startsWith("/pairs?") || (path === "/subscriptions" && method === "POST");
@@ -190,17 +193,17 @@ async function request(path, method = "GET", data, download = false, cancel) {
   if (response.ok && download) return response.body;
   const body = response.status === 204 ? {} : await response.json().catch(() => null);
   if (session !== current) throw new Error("Disconnected.");
-  if (response.status === 401) throw new Error("Access denied. Check the token in the service’s token file.");
+  if (response.status === 401) throw new Error("Access denied. Check that your token is current.");
   if (!response.ok) throw new Error(body?.error || "API request failed (HTTP " + response.status + ").");
   if (body == null && method === "GET") throw new Error("Unexpected API response. Check the server address.");
   return body;
 }
 
-function reveal(show) {
-  $("#reveal").textContent = show ? "Hide" : "Show";
-  $("#token").type = show ? "text" : "password";
-  $("#reveal").setAttribute("aria-pressed", String(show));
-  $("#reveal").setAttribute("aria-label", (show ? "Hide" : "Show") + " token");
+function reveal(show, input = $("#token"), toggle = $("#reveal")) {
+  toggle.textContent = show ? "Hide" : "Show";
+  input.type = show ? "text" : "password";
+  toggle.setAttribute("aria-pressed", String(show));
+  toggle.setAttribute("aria-label", (show ? "Hide" : "Show") + " token");
 }
 $("#origin").textContent = location.origin;
 $("#endpoint").value = isPagesHost(location.hostname) || !location.host ? local : location.origin;
@@ -264,6 +267,7 @@ function disconnect() {
   }
   $("#server").className = "dot";
   $("#server").textContent = "Disconnected";
+  $("#scope").hidden = $("#integrity-alert").hidden = true;
   $("#gateway").hidden = false;
   $("nav").hidden = $("#disconnect").hidden = $("#dashboard").hidden = true;
   $("#problem").hidden = true;
@@ -281,7 +285,7 @@ function switchView(next) {
     if (active) item.setAttribute("aria-current", "page");
     else item.removeAttribute("aria-current");
   }
-  $("#add").hidden = next !== "streams";
+  $("#add").hidden = next !== "streams" || !canManage();
   $("#status-controls").hidden = view === "schemas";
   $("#schema-back").hidden = view !== "schemas" || !!session;
   $("#page-title").textContent = $("nav button[aria-current]").textContent;
@@ -294,7 +298,7 @@ for (const node of all("nav button")) node.onclick = () => switchView(node.datas
 function showProblem(message) {
   $("#problem").textContent = message;
   $("#problem").hidden = !message;
-  if (message) $("#storage-alert").hidden = true;
+  if (message) $("#storage-alert").hidden = $("#integrity-alert").hidden = true;
   for (const item of all("nav button")) {
     $("#" + item.dataset.view).hidden = (!!message && view !== "api" && view !== "schemas") || view !== item.dataset.view;
   }
@@ -334,6 +338,31 @@ function writeMetrics(storage) {
   };
 }
 
+function renderAccess(status) {
+  session.role = status.role ?? "legacy";
+  $("#scope").hidden = false;
+  $("#scope").textContent = canManage() ? "Admin" : "Read-only";
+  $("#add").hidden = view !== "streams" || !canManage();
+  $("#tokens").hidden = $("#service-controls").hidden = !canManage();
+  $("#reader-actions").hidden = session.role !== "admin";
+  session.hasReader = status.reader_token_enabled === true;
+  $("#reader-description").textContent = session.hasReader
+    ? "Reader token active. Clients can monitor streams and download data."
+    : "Give other tools read-only access to live data, snapshots and status.";
+  $("#issue-reader").textContent = session.hasReader ? "Rotate reader token" : "Create reader token";
+  $("#revoke-reader").hidden = !session.hasReader;
+}
+
+function renderIntegrity() {
+  const count = streams.reduce((total, s) => total + (s.integrity?.quarantined_windows ?? 0), 0);
+  const alert = $("#integrity-alert");
+  alert.hidden = !count;
+  if (count) {
+    const message = counted(count, "quarantined window") + ". Downloads exclude these windows. Check the affected streams before using their data.";
+    if (alert.textContent !== message) alert.textContent = message;
+  }
+}
+
 function renderStorage(pressure, disk) {
   const alert = $("#storage-alert");
   alert.hidden = !pressure?.suspended;
@@ -348,7 +377,7 @@ function renderStorage(pressure, disk) {
   }
   $("#storage").hidden = !pressure;
   if (!pressure) return;
-  const totals = {input_bytes: 0, journal_bytes: 0, archive_bytes: 0, write_bytes_per_second: 0};
+  const totals = {input_bytes: 0, journal_bytes: 0, archive_bytes: 0, write_bytes_per_second: 0, allocated_bytes: 0, quarantine_bytes: 0};
   const keys = Object.keys(totals);
   for (const {storage} of streams) {
     for (const key of keys) {
@@ -357,6 +386,8 @@ function renderStorage(pressure, disk) {
   }
   $("#storage-metrics").replaceChildren(details({
     ...disk,
+    ...(totals.allocated_bytes != null ? {"Allocated on disk": bytes(totals.allocated_bytes)} : {}),
+    ...(totals.quarantine_bytes ? {"In quarantine": bytes(totals.quarantine_bytes)} : {}),
     "Cache limit": pressure.max_cache_bytes === 0 ? "Disabled" : bytes(pressure.max_cache_bytes),
     "Free space reserve": pressure.min_free_bytes === 0 ? "Disabled" : bytes(pressure.min_free_bytes),
     ...writeMetrics(totals),
@@ -366,8 +397,10 @@ function renderStorage(pressure, disk) {
 function render(status) {
   if (!Array.isArray(status?.subscriptions)) throw new Error("Stream data unavailable.");
   streams = status.subscriptions;
+  renderAccess(status);
+  renderIntegrity();
   const totalBytes = streams.reduce((total, s) => total + s.cache_bytes, 0);
-  const disk = {"Cache size": bytes(totalBytes), "Free disk": bytes(status.disk_free_bytes)};
+  const disk = {"Logical cache": bytes(totalBytes), "Free disk": bytes(status.disk_free_bytes)};
   renderStorage(status.storage_pressure, disk);
   $("#resources").replaceChildren(details({
     "Service CPU": percent(status.cpu_percent),
@@ -400,12 +433,14 @@ function renderStreams() {
   if (!visible.length) {
     $("#stream-list").replaceChildren(streams.length
       ? empty("No matching streams", "Try a different pair, market or status.")
-      : empty("No subscriptions yet", "Choose New stream to select a pair and start caching market data."));
+      : empty("No subscriptions yet", canManage() ? "Choose New stream to select a pair and start caching market data."
+        : "An administrator can add streams to this server."));
     return;
   }
   const rows = visible.map(s => {
     const status = element("div", "", element("span", "dot " + s.state, capitalize(s.state)));
-    if (s.last_error) status.append(element("span", "sub failed", "See details"));
+    if (s.integrity?.quarantined_windows) status.append(element("span", "sub failed", number(s.integrity.quarantined_windows) + " quarantined"));
+    else if (s.last_error) status.append(element("span", "sub failed", "See details"));
     else if ((hasSequence(s) && s.gaps) || incompleteCheck(s) || s.recovery?.last_error || s.late_rows) status.append(element("span", "sub caution", "Check coverage"));
     else if (s.pending_checks) status.append(element("span", "sub", counted(s.pending_checks, "pending check")));
     else if (s.recovered) status.append(element("span", "sub", number(s.recovered) + " recovered"));
@@ -415,7 +450,7 @@ function renderStreams() {
       status,
       element("div", "", s.interval_minutes + " min", element("span", "sub", "Keep " + s.retention_hours + " h")),
       element("div", "", bytes(s.cache_bytes), element("span", "sub", counted(s.snapshot_count, "snapshot"))),
-      element("div", "row", button("Snapshots", () => openSnapshots(s), "link"), button("Manage", () => streamDetail(s))),
+      element("div", "row", button("Snapshots", () => openSnapshots(s), "link"), button(canManage() ? "Manage" : "Details", () => streamDetail(s))),
     ];
   });
   const position = Array.from(all("#stream-list button")).indexOf(document.activeElement);
@@ -451,15 +486,33 @@ function hasNextClose(s) {
   return s.next_close_ms && (s.current_rows || !["paused", "suspended"].includes(s.state));
 }
 
+function quarantineNote(s) {
+  const info = s.integrity;
+  const latest = info.last_quarantined_start_ms;
+  const reason = {
+    metadata: "Invalid window metadata.",
+    missing: "A snapshot file is missing.",
+    size: "The file size changed.",
+    sha256: "The SHA-256 checksum failed.",
+    gzip: "The archive could not be decompressed.",
+    trade_history: "The trade history could not be verified.",
+  }[info.last_reason];
+  return counted(info.quarantined_windows, "quarantined window") + " excluded from downloads." +
+    (latest == null ? "" : " Last affected window started " + stamp(latest) + " UTC.") +
+    (reason ? " " + reason : "");
+}
+
 function streamSummary(s) {
   const summary = element("div", "", details({
     "Status": capitalize(s.state), "Last received": s.last_received_ms ? stamp(s.last_received_ms) + " UTC" : "—",
     "Window": s.interval_minutes + " min", "Retention": s.retention_hours + " h",
     "Open rows": number(s.current_rows), "Next close": hasNextClose(s) ? stamp(s.next_close_ms) + " UTC" : "—",
-    "Snapshots": number(s.snapshot_count), "Cache size": bytes(s.cache_bytes),
+    "Snapshots": number(s.snapshot_count), "Logical cache": bytes(s.cache_bytes),
   }));
+  if (s.integrity?.quarantined_windows) summary.append(element("p", "error", quarantineNote(s)));
   if (s.last_error) summary.append(element("p", "error", s.last_error));
-  if (s.state === "suspended") summary.append(element("p", "caution", "Recording resumes automatically when storage is available. Pause this stream to keep it stopped."));
+  if (s.state === "suspended") summary.append(element("p", "caution", "Recording resumes automatically when storage is available." +
+    (canManage() ? " Pause this stream to keep it stopped." : "")));
   if (canRecover(s)) {
     const state = s.recovery ? capitalize(s.recovery.state) : "Unknown";
     summary.append(element("p", s.gaps || incompleteCheck(s) ? "caution" : "hint", "Automatic backfill · " + state + " · " + coverageText(s)));
@@ -495,6 +548,7 @@ function timingPanel(initial, modal, summary) {
     [label + " to receipt", source + "_age_ms"],
     ["Receipt to queue", "local_queue_ms"],
   ];
+  if (initial.quality?.receipt_interval_ms) metrics.push(["Between receipts", "receipt_interval_ms"]);
   const columns = ["latest", "p50", "p95", "p99", "p999", "samples"];
   const cells = metrics.map(() => columns.map(() => element("span")));
   const chart = table(["Duration (ms)", "Latest", "p50", "p95", "p99", "p99.9", "Samples"],
@@ -513,19 +567,47 @@ function timingPanel(initial, modal, summary) {
       "Overall receive p99.9": latency(s.receive_p999_ms),
       ["Overall " + source + " age p99.9"]: age == null ? "—" : number(age) + " ms",
     }));
+    const q = s.quality;
+    if (!q) throw new Error("Timing data unavailable for this stream.");
+    const book = q.order_book;
+    if (book) {
+      totals.append(element("h3", "", "Order book checks"), details({
+        "Unsorted or duplicate prices": number(book.unordered),
+        "Missing side": number(book.missing_side),
+        "Locked books": number(book.locked),
+        "Crossed books": number(book.crossed),
+        "Repeated source times": number(book.source_repeats),
+        "Source time moved back": number(book.source_regressions),
+      }), element("p", "hint", "Counts cover the current timing window. Repeated timestamps can belong to different updates."));
+    }
     const storage = s.storage;
     if (storage) {
       totals.append(element("h3", "", "Storage and compression"), details({
         ...writeMetrics(storage),
-        "Open journal": storage.journal_format === "lz4" ? "LZ4" : storage.journal_format && capitalize(storage.journal_format),
+        ...(storage.journal_codec ? {
+          "Allocated on disk": bytes(storage.allocated_bytes),
+          "Allocation sample (UTC)": preciseStamp(storage.allocation_sample_ms),
+          "Journal sync interval": storage.journal_sync_ms ? number(storage.journal_sync_ms) + " ms" : "Periodic sync off",
+          "Compact snapshots": storage.compact_snapshots ? "Enabled" : "Disabled",
+        } : {}),
+        "Open journal": storage.journal_format ? storage.journal_format.toUpperCase() : "—",
         "Archive ratio": storage.compression_ratio == null ? "—" : storage.compression_ratio.toFixed(2) + "×",
         "Last flush": latency(storage.last_flush_ms),
         "Last seal": latency(storage.last_seal_ms),
         "Peak queue depth": number(storage.peak_queue_depth),
       }), element("p", "hint", "Totals reset when the writer starts. Archive ratio compares raw and gzip sizes for closed windows."));
     }
-    const q = s.quality;
-    if (!q) throw new Error("Timing data unavailable for this stream.");
+    const integrity = s.integrity;
+    if (integrity) {
+      totals.append(element("h3", "", "Snapshot integrity"), details({
+        "Successful checks": number(integrity.verified_windows),
+        "Last verified window (UTC)": preciseStamp(integrity.last_verified_start_ms),
+        "Check errors": number(integrity.check_errors),
+        "Quarantined windows": number(integrity.quarantined_windows),
+        ...(integrity.quarantined_windows ? {"In quarantine": bytes(storage?.quarantine_bytes)} : {}),
+      }), element("p", "hint", "Successful checks include repeat scans." + (integrity.quarantined_windows
+        ? " Inspect the preserved files in this stream’s .quarantine directory on the server." : "")));
+    }
     failure.hidden = true;
     readings.hidden = totals.hidden = false;
     const assessment = "Live timing · " + capitalize(q.assessment.replaceAll("_", " "));
@@ -555,7 +637,8 @@ function timingPanel(initial, modal, summary) {
     if (t.min_samples != null) targets.push("Minimum " + counted(t.min_samples, "sample"));
     if (t.idle_ms != null) targets.push("Idle after " + number(t.idle_ms) + " ms");
     limits.textContent = targets.length ? "Targets · " + targets.join(" · ") : "";
-    note.textContent = (q.assessment === "no_timestamp"
+    note.textContent = (q.max_receipt_interval_ms == null ? "" : "The longest interval between receipts was " +
+      number(q.max_receipt_interval_ms) + " ms. A long interval alone cannot confirm data loss. ") + (q.assessment === "no_timestamp"
       ? "Only the local processing delay can be measured without exchange timestamps."
       : "Exchange and server clock differences affect delays. " + label + " age includes any polling delay." +
         (q.last_event_ms == null ? " Separate stages require an exchange event time." : "")) +
@@ -619,6 +702,7 @@ function streamDetail(s) {
   $("#detail-title").textContent = streamName(s);
   const summary = element("div", "", streamSummary(s));
   target.replaceChildren(summary, timingPanel(s, modal, summary));
+  if (!canManage()) return modal.showModal();
   const actions = element("div", "end");
   if (s.current_rows || s.snapshot_count || !paused) {
     actions.append(button("Clear cache", run(() => change("Clear stream cache?", "Delete all cached records for " + streamName(s) + "?", "Clear cache", "/cache/" + encodeURIComponent(s.id), "DELETE")), "danger"));
@@ -761,6 +845,7 @@ async function loadPairs() {
   }
 }
 function subscription(s) {
+  if (!canManage()) return;
   $("#settings").reset();
   for (const field of ["exchange", "market", "pair"]) $("#" + field).disabled = !!s;
   $("#subscription-title").textContent = s ? "Edit stream" : "New stream";
@@ -830,12 +915,14 @@ function renderSnapshots() {
   $("#download").disabled = !snapshots.length;
   $("#coverage").hidden = !selected;
   if (!selected) {
-    $("#files").replaceChildren(empty("No streams", "Create a stream to see available snapshots."));
+    $("#files").replaceChildren(empty("No streams", canManage() ? "Create a stream to see available snapshots."
+      : "An administrator can add streams to this server."));
     return;
   }
   const s = source();
   const next = hasNextClose(s) ? " · Next close " + stamp(s.next_close_ms) + " UTC" : "";
   $("#coverage").textContent = counted(snapshots.length, "snapshot") + " · " + s.interval_minutes + " min · " + s.retention_hours + " h retention · NDJSON.gz" + next;
+  if (s.integrity?.quarantined_windows) $("#coverage").append(element("span", "coverage-note failed", quarantineNote(s)));
   if (hasSequence(s)) {
     $("#coverage").append(element("span", "coverage-note",
       "Binance backfill runs automatically. A window may still be partial with zero missing IDs."));
@@ -1080,11 +1167,12 @@ async function download(s, from, to, single) {
 }
 
 function change(title, warning, action, path, method = "POST", data) {
+  if (!canManage()) return;
   const modal = $("#confirm");
   $("#question").textContent = title;
   $("#warning").textContent = warning;
   $("#accept").textContent = action;
-  $("#accept").className = ["Resume", "Pause", "Restart"].includes(action) ? "primary" : "danger";
+  $("#accept").className = ["Resume", "Pause", "Restart", "Create token"].includes(action) ? "primary" : "danger";
   modal.showModal();
   const form = modal.querySelector("form");
   form.onsubmit = async event => {
@@ -1095,11 +1183,19 @@ function change(title, warning, action, path, method = "POST", data) {
     try {
       const result = await request(path, method, data);
       dismiss(modal);
-      if (path === "/token") {
-        session.token = result.token;
+      if (path === "/token" || (path === "/reader-token" && method === "POST")) {
+        const admin = path === "/token";
+        if (admin) session.token = result.token;
+        $("#rotated-title").textContent = admin ? "Admin token replaced" : "Reader token issued";
+        $("#rotated-message").textContent = admin
+          ? "This session uses the new token. Update your other admin clients."
+          : "Use this token for read-only clients. The server saved it in data/reader-token. This session still uses your admin token.";
+        reveal(false, $("#new-token"), $("#show-new"));
         $("#new-token").value = result.token;
         $("#copy").textContent = "Copy token";
         $("#rotated").showModal();
+      } else if (path === "/reader-token") {
+        showNotice("Reader token revoked.");
       } else if (path === "/service/stop") {
         disconnect();
         showNotice("Stop requested. Start the service on its host to reconnect.");
@@ -1122,17 +1218,25 @@ function change(title, warning, action, path, method = "POST", data) {
     }
   };
 }
-$("#rotate").onclick = () => change("Rotate access token?", "The service will replace its token file. Other clients will immediately lose access until updated.", "Rotate token", "/token");
+$("#rotate").onclick = () => change("Rotate admin token?", "Other admin clients will need the new token to reconnect.", "Rotate token", "/token");
+$("#issue-reader").onclick = () => session.hasReader
+  ? change("Rotate reader token?", "The previous reader token will stop working and its live connections will close. Admin access stays active.", "Rotate token", "/reader-token")
+  : change("Create reader token?", "This token lets clients read all streams and service status. It replaces any previous reader token.", "Create token", "/reader-token");
+$("#revoke-reader").onclick = () => change("Revoke reader token?", "Clients using this token will lose access and their live connections will close.", "Revoke", "/reader-token", "DELETE");
 $("#restart").onclick = () => change("Restart service?", "The API and data collection may be unavailable briefly. A gap in market data is possible.", "Restart", "/service/restart");
 $("#stop").onclick = () => change("Stop service?", "The API and data collection will stop. You will need access to the host to start the service again.", "Stop service", "/service/stop");
 $("#clear").onclick = () => change("Clear all cached data?", "Permanently delete cached records and snapshots for every stream. This action cannot be undone.", "Clear all", "/cache", "DELETE");
-$("#rotated").onclose = () => { $("#new-token").value = ""; };
+$("#rotated").onclose = () => {
+  $("#new-token").value = "";
+  $("#copy-help").hidden = true;
+};
+$("#show-new").onclick = () => reveal($("#new-token").type === "password", $("#new-token"), $("#show-new"));
 $("#copy").onclick = async () => {
   try {
     await navigator.clipboard.writeText($("#new-token").value);
+    $("#copy-help").hidden = true;
     $("#copy").textContent = "Copied";
   } catch {
-    $("#new-token").select();
-    $("#copy").textContent = "Copy the selection";
+    $("#copy-help").hidden = false;
   }
 };

@@ -1,5 +1,6 @@
 //! Bitget V3 public channels and V2 native execution history.
 use super::common::{Catalog, Client, Instruments, Pairs, Socket, check_amount, epoch_ms, pace};
+use super::ticker::{Channels, Output, SocketStream, Tick};
 use crate::{
     engine::Sink,
     model::{
@@ -181,7 +182,7 @@ struct Liquidation<'a> {
 }
 
 async fn deliver(
-    sink: &mut Sink,
+    output: &mut Output<'_>,
     config: &Subscription,
     wire: &str,
     frame: Frame<'_>,
@@ -190,6 +191,34 @@ async fn deliver(
 ) -> Result<()> {
     let data = frame.data.context("Missing Bitget stream payload")?.get();
     let event = epoch_ms(frame.ts.context("Missing Bitget publication time")?)?;
+    let sink = match output {
+        Output::Direct(sink) => sink,
+        Output::Ticker(publisher) => {
+            let [ticker]: [Ticker; 1] = serde_json::from_str(data)?;
+            // Bitget supplies a publication time only.
+            publisher.publish(Tick {
+                received,
+                received_ms,
+                source_ms: Some(event),
+                event_ms: None,
+                open_interest: MarketData::OpenInterest {
+                    open_interest: ticker.open_interest,
+                    quantity_unit: "base".into(),
+                },
+                mark_price: MarketData::MarkPrice {
+                    mark_price: ticker.mark_price,
+                    index_price: ticker.index_price.filter(|v| !v.is_empty()),
+                    funding_rate: ticker.funding_rate.filter(|v| !v.is_empty()),
+                    next_funding_ms: ticker
+                        .next_funding_time
+                        .filter(|v| !v.is_empty())
+                        .map(|v| epoch_ms(v.parse()?))
+                        .transpose()?,
+                },
+            });
+            return Ok(());
+        }
+    };
     match config.feed {
         Feed::Trades => {
             // Ignore any initial historical snapshot. Recovery uses the paged
@@ -225,38 +254,6 @@ async fn deliver(
                         asks: book.a,
                         quantity_unit: "base".into(),
                     },
-                },
-                received,
-            )
-            .await?;
-        }
-        Feed::OpenInterest | Feed::MarkPrice => {
-            let [ticker]: [Ticker; 1] = serde_json::from_str(data)?;
-            let data = if config.feed == Feed::OpenInterest {
-                MarketData::OpenInterest {
-                    open_interest: ticker.open_interest,
-                    quantity_unit: "base".into(),
-                }
-            } else {
-                MarketData::MarkPrice {
-                    mark_price: ticker.mark_price,
-                    index_price: ticker.index_price.filter(|v| !v.is_empty()),
-                    funding_rate: ticker.funding_rate.filter(|v| !v.is_empty()),
-                    next_funding_ms: ticker
-                        .next_funding_time
-                        .filter(|v| !v.is_empty())
-                        .map(|v| epoch_ms(v.parse()?))
-                        .transpose()?,
-                }
-            };
-            // The ticker supplies a publication time only.
-            sink.observe(
-                Observation {
-                    id: TradeId::Absent,
-                    source_ms: Some(event),
-                    event_ms: None,
-                    received_ms,
-                    data,
                 },
                 received,
             )
@@ -302,7 +299,7 @@ pub struct Bitget {
     spot: Catalog,
     futures: Catalog,
     next_request: Mutex<Instant>,
-    next_connection: Mutex<Instant>,
+    channels: Channels,
 }
 
 impl Bitget {
@@ -312,7 +309,7 @@ impl Bitget {
             spot: Catalog::default(),
             futures: Catalog::default(),
             next_request: Mutex::new(Instant::now()),
-            next_connection: Mutex::new(Instant::now()),
+            channels: Channels::default(),
         })
     }
 
@@ -423,6 +420,17 @@ impl Exchange for Bitget {
             "Unsupported Bitget subscription"
         );
         let wire = self.symbol(config).await?;
+        self.channels.stream::<Self>(config, wire, sink).await
+    }
+}
+
+impl SocketStream for Bitget {
+    async fn pump(
+        config: &Subscription,
+        wire: String,
+        next: &Mutex<Instant>,
+        mut output: Output<'_>,
+    ) -> Result<()> {
         let topic = match config.feed {
             Feed::Trades => "publicTrade",
             Feed::OrderBook => "books5",
@@ -440,7 +448,7 @@ impl Exchange for Bitget {
             symbol: (config.feed != Feed::Liquidations).then_some(wire.as_str()),
         };
         // The public connection budget is shared across all markets.
-        pace(&self.next_connection, Duration::from_millis(1100)).await;
+        pace(next, Duration::from_millis(1100)).await;
         let mut socket = Socket::connect(PUBLIC).await?;
         socket
             .send(json!({"op":"subscribe","args":[channel]}).to_string())
@@ -481,13 +489,13 @@ impl Exchange for Bitget {
             );
             if frame.event == Some("subscribe") {
                 subscribed = true;
-                sink.connected();
+                output.connected();
             } else {
                 ensure!(
                     subscribed && frame.event.is_none(),
                     "Unexpected Bitget message"
                 );
-                deliver(sink, config, &wire, frame, received, received_ms).await?;
+                deliver(&mut output, config, &wire, frame, received, received_ms).await?;
             }
         }
     }

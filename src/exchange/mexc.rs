@@ -6,6 +6,7 @@ mod spot;
 use super::common::{
     Catalog, Client, Instruments, Pairs, Socket, check_amount, decimal, epoch_ms, pace,
 };
+use super::ticker::{Channels, Output, SocketStream};
 use crate::{
     engine::Sink,
     model::{
@@ -34,7 +35,7 @@ pub struct Mexc {
     client: Client,
     spot: Catalog,
     futures: Catalog,
-    next_connect: Mutex<Instant>,
+    channels: Channels,
     next_rest: Mutex<Instant>,
 }
 
@@ -44,7 +45,7 @@ impl Mexc {
             client: Client::new()?,
             spot: Catalog::default(),
             futures: Catalog::default(),
-            next_connect: Mutex::new(Instant::now()),
+            channels: Channels::default(),
             next_rest: Mutex::new(Instant::now()),
         })
     }
@@ -156,6 +157,17 @@ impl Exchange for Mexc {
 
     async fn stream(&self, config: &Subscription, sink: &mut Sink) -> Result<()> {
         let wire = self.instrument(config).await?;
+        self.channels.stream::<Self>(config, wire, sink).await
+    }
+}
+
+impl SocketStream for Mexc {
+    async fn pump(
+        config: &Subscription,
+        wire: String,
+        next: &Mutex<Instant>,
+        mut output: Output<'_>,
+    ) -> Result<()> {
         let feed = config.feed;
         let (url, channel, request, ping) = match config.market {
             Market::Spot => {
@@ -188,7 +200,7 @@ impl Exchange for Mexc {
                 )
             }
         };
-        pace(&self.next_connect, Duration::from_millis(500)).await;
+        pace(next, Duration::from_millis(500)).await;
         let mut socket = Socket::connect(url).await?;
         socket.send(request.to_string()).await?;
         const PING: Duration = Duration::from_secs(15);
@@ -231,6 +243,9 @@ impl Exchange for Mexc {
                     );
                 }
                 (Market::Spot, Message::Binary(bytes)) if connected => {
+                    let Output::Direct(sink) = &mut output else {
+                        bail!("Unexpected MEXC Spot ticker")
+                    };
                     spot::publish(&bytes, &wire, &channel, feed, received, received_ms, sink)
                         .await?;
                     continue;
@@ -243,7 +258,7 @@ impl Exchange for Mexc {
                     }
                     if frame.channel.strip_prefix("push.") == Some(&channel) && connected {
                         frame
-                            .publish(&wire, feed, received, received_ms, sink)
+                            .publish(&wire, feed, received, received_ms, &mut output)
                             .await?;
                         continue;
                     }
@@ -256,7 +271,7 @@ impl Exchange for Mexc {
                 _ => bail!("Unexpected MEXC WebSocket frame"),
             }
             connected = true;
-            sink.connected();
+            output.connected();
         }
     }
 }

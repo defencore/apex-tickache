@@ -2,9 +2,12 @@
 //! After any I/O error the owner must discard the store and reopen from disk.
 
 mod activity;
+pub(crate) mod integrity;
 mod journal;
+mod packed;
 pub(crate) mod reconcile;
 pub(crate) mod repair;
+pub(crate) mod staged;
 
 use std::{
     collections::HashSet,
@@ -25,9 +28,11 @@ use crate::model::{
 
 const CURRENT: &str = "current";
 const RETIRED: &str = ".retired";
+pub(crate) const QUARANTINE: &str = ".quarantine";
 const JOURNAL: &str = "trades.atj";
 const LEGACY_JOURNAL: &str = "trades.jsonl";
 const BATCH: usize = 8 * 1024;
+const ACTIVE_RANGES: usize = 64;
 const ARCHIVE: &str = "trades.jsonl.gz";
 const META: &str = "snapshot.json";
 const MAX_ROW: usize = 64 * 1024;
@@ -39,7 +44,9 @@ pub fn snapshot_path(dir: &Path, start_ms: u64) -> PathBuf {
 // The metadata points at a specific file version. A download can never
 // silently switch to different bytes in the middle of an archive transfer.
 pub(crate) fn archive_path(dir: &Path, snapshot: &Snapshot) -> PathBuf {
-    if snapshot.recovered == 0 {
+    if snapshot.packed {
+        dir.join(snapshot.start_ms.to_string()).join(packed::FILE)
+    } else if snapshot.recovered == 0 {
         snapshot_path(dir, snapshot.start_ms)
     } else {
         dir.join(snapshot.start_ms.to_string())
@@ -66,14 +73,23 @@ impl Window {
         interval: u64,
         partial: bool,
         id: &TradeId,
+        zstd: bool,
     ) -> Result<Self> {
         let current = dir.join(CURRENT);
         fs::create_dir_all(&current)?;
-        let journal = journal::Writer::open(&current)?;
+        // A crash before the directory rename leaves the journal authoritative.
+        for old in [packed::FILE, META] {
+            let file = current.join(old);
+            if file.try_exists()? {
+                fs::remove_file(file)?;
+            }
+        }
+        let journal = journal::Writer::open(&current, zstd)?;
         let archive = File::create(current.join(ARCHIVE))?;
         Ok(Self {
             missing: Vec::new(),
             stats: Snapshot {
+                packed: false,
                 start_ms,
                 end_ms: start_ms + interval,
                 rows: 0,
@@ -140,7 +156,7 @@ impl Window {
             let next = id.number().context("Missing sequential ID")?;
             // The complete set can be reconstructed from the sealed archive.
             // Keep the newest ranges for time-sensitive recent-trades requests.
-            if self.missing.len() >= 64 {
+            if self.missing.len() >= ACTIVE_RANGES {
                 self.missing.remove(0);
             }
             self.missing.push((next - missing, next - 1));
@@ -166,21 +182,26 @@ impl Window {
         self.journal.sync()
     }
 
-    fn publish(mut self, dir: &Path, totals: &mut Totals) -> Result<Snapshot> {
+    fn publish(mut self, dir: &Path, totals: &mut Totals, compact: bool) -> Result<Snapshot> {
         self.sync()?;
         let archive = self.encoder.finish()?;
-        let (bytes, digest) = archive.finish()?;
+        let raw = self.stats.bytes;
+        self.stats.packed = compact && packed::eligible(&self.stats);
+        archive.publish(&mut self.stats)?;
+        let bytes = self.stats.bytes;
         totals.journal += self.journal.written;
         totals.archive += bytes;
-        totals.sealed_raw += self.stats.bytes;
+        totals.sealed_raw += raw;
         totals.sealed_gzip += bytes;
         totals.last_flush_ms = self.last_flush_ms.or(totals.last_flush_ms);
-        self.stats.bytes = bytes;
-        self.stats.sha256 = Some(digest);
         let current = dir.join(CURRENT);
-        let mut meta = File::create(current.join(META))?;
-        serde_json::to_writer(&mut meta, &self.stats)?;
-        meta.sync_all()?;
+        if self.stats.packed {
+            fs::rename(current.join(ARCHIVE), current.join(packed::FILE))?;
+        } else {
+            let mut meta = File::create(current.join(META))?;
+            serde_json::to_writer(&mut meta, &self.stats)?;
+            meta.sync_all()?;
+        }
         File::open(&current)?.sync_all()?;
         let target = dir.join(self.stats.start_ms.to_string());
         fs::rename(current, &target)?;
@@ -209,7 +230,50 @@ impl Recent {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Settings {
+    compact: bool,
+    zstd: bool,
+    sync_ms: u64,
+}
+
+impl Settings {
+    pub(crate) fn read() -> Result<Self> {
+        let setting = |key, default: &str| -> Result<String> {
+            match std::env::var(key) {
+                Ok(value) => Ok(value),
+                Err(std::env::VarError::NotPresent) => Ok(default.to_owned()),
+                Err(e) => Err(e.into()),
+            }
+        };
+        let compact = match setting("TICKACHE_COMPACT_SNAPSHOTS", "0")?.as_str() {
+            "0" => false,
+            "1" => true,
+            _ => anyhow::bail!("TICKACHE_COMPACT_SNAPSHOTS expects 0 or 1"),
+        };
+        let zstd = match setting("TICKACHE_JOURNAL_CODEC", "lz4")?.as_str() {
+            "lz4" => false,
+            "zstd" => true,
+            _ => anyhow::bail!("TICKACHE_JOURNAL_CODEC expects lz4 or zstd"),
+        };
+        let sync_ms = setting("TICKACHE_JOURNAL_SYNC_MS", "5000")?
+            .parse::<u64>()
+            .context("Invalid TICKACHE_JOURNAL_SYNC_MS")?;
+        ensure!(
+            sync_ms == 0 || (1000..=3600000).contains(&sync_ms),
+            "TICKACHE_JOURNAL_SYNC_MS expects 0 or 1000..=3600000"
+        );
+        Ok(Self {
+            compact,
+            zstd,
+            sync_ms,
+        })
+    }
+}
+
 pub struct Store {
+    stream: String,
+    pub(crate) integrity: integrity::Status,
     feed: Feed,
     policy: IdPolicy,
     dir: PathBuf,
@@ -227,6 +291,7 @@ pub struct Store {
     pending_partial: bool,
     line: Vec<u8>,
     totals: Totals,
+    settings: Settings,
 }
 
 impl Store {
@@ -255,26 +320,25 @@ impl Store {
         if retired.try_exists()? {
             fs::remove_dir_all(retired)?;
         }
-        let mut snapshots = Vec::new();
+        let mut integrity = integrity::Status::restore(dir)?;
+        // Resolve names before a quarantine rename can modify the directory.
+        let mut starts = Vec::new();
         for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let Ok(start_ms) = entry.file_name().to_string_lossy().parse::<u64>() else {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            if let Ok(start) = name.parse::<u64>()
+                && name == start.to_string()
+            {
+                starts.push(start);
+            }
+        }
+        starts.sort_unstable();
+        let mut snapshots = Vec::with_capacity(starts.len());
+        for start_ms in starts {
+            let Some(snapshot) = integrity.load(dir, start_ms, interval, policy)? else {
                 continue;
             };
-            let path = entry.path();
-            let snapshot: Snapshot = serde_json::from_slice(&fs::read(path.join(META))?)
-                .with_context(|| format!("invalid metadata at {}", path.display()))?;
-            ensure!(
-                snapshot.start_ms == start_ms
-                    && start_ms.is_multiple_of(interval)
-                    && snapshot.end_ms.checked_sub(start_ms) == Some(interval)
-                    && snapshot.rows > 0
-                    && snapshot.valid_index()
-                    && snapshot.recovered <= snapshot.rows
-                    && snapshot.bytes == fs::metadata(archive_path(dir, &snapshot))?.len(),
-                "inconsistent snapshot at {}",
-                path.display()
-            );
+            let path = dir.join(start_ms.to_string());
             // Crash after the publication rename, before journal cleanup.
             for name in [JOURNAL, LEGACY_JOURNAL] {
                 if path.join(name).try_exists()? {
@@ -293,7 +357,10 @@ impl Store {
                         .strip_prefix("trades.")
                         .and_then(|v| v.strip_suffix(".jsonl.gz"))
                         .is_some_and(|v| v.parse::<u64>().is_ok());
-                    if (name == ARCHIVE || revision || name.starts_with(".repair-"))
+                    if (name == ARCHIVE
+                        || revision
+                        || name.starts_with(".repair-")
+                        || staged::obsolete(&name, snapshot.recovered))
                         && file.path() != live
                     {
                         fs::remove_file(file.path())?;
@@ -302,8 +369,9 @@ impl Store {
             }
             snapshots.push(snapshot);
         }
-        snapshots.sort_unstable_by_key(|s| s.start_ms);
         let mut store = Self {
+            stream: config.id(),
+            integrity,
             feed: config.feed,
             policy,
             dir: dir.to_owned(),
@@ -325,25 +393,12 @@ impl Store {
             pending_partial: false,
             line: Vec::with_capacity(256),
             totals: Totals::default(),
+            settings: Settings::read()?,
         };
         store.recover()?;
         store.tick(now_ms)?;
         if history {
-            if store.active.is_none()
-                && let Some(last) = store.snapshots.last_mut()
-            {
-                // Older archives predate last_trade_ms. Read the tail only
-                // when no journal or native cursor survived the restart.
-                if last.last_trade_ms.is_none() {
-                    let mut end = None;
-                    repair::scan_trades(dir, last, |_, trade, _| {
-                        end = Some(trade.trade_ms);
-                        store.recent.as_mut().unwrap().insert(trade.key());
-                        Ok(())
-                    })?;
-                    last.last_trade_ms = end;
-                }
-            }
+            store.restore_legacy_tail()?;
             if store.active.is_some() || !store.snapshots.is_empty() {
                 store.interrupt();
                 if let Some(key) = &store.resume {
@@ -452,6 +507,7 @@ impl Store {
                 self.interval,
                 replay || start < self.opened_ms || self.pending_partial,
                 row.id(),
+                self.settings.zstd,
             )?);
             self.floor_ms = start;
         }
@@ -492,7 +548,7 @@ impl Store {
     fn seal(&mut self) -> Result<()> {
         if let Some(window) = self.active.take() {
             let started = Instant::now();
-            let snapshot = window.publish(&self.dir, &mut self.totals)?;
+            let snapshot = window.publish(&self.dir, &mut self.totals, self.settings.compact)?;
             self.totals.last_seal_ms = Some(started.elapsed().as_micros() as f64 / 1_000.0);
             self.floor_ms = snapshot.end_ms;
             self.snapshots.push(snapshot);
@@ -521,8 +577,8 @@ impl Store {
 
     // Only the writer can select the directory. A response may span a
     // rotation, cache clear or expiry while the exchange is serving it.
-    pub fn stage_history(&self, start: u64, gap: &Interruption, bytes: &[u8]) -> Result<()> {
-        let folder = if let Some(window) = self.active.as_ref()
+    pub fn stage_history(&mut self, start: u64, gap: &Interruption, bytes: &[u8]) -> Result<()> {
+        let folder = if let Some(window) = self.active.as_mut()
             && window.stats.start_ms == start
             && window.stats.interruptions.contains(gap)
         {
@@ -572,6 +628,7 @@ impl Store {
             self.floor_ms = start;
         } else if let Some(window) = &mut self.active {
             window.flush_batch()?;
+            window.journal.periodic_sync(self.settings.sync_ms)?;
         }
         // Keep the interval overlapping the retention cutoff so no in-range rows are lost.
         let cutoff = now_ms.saturating_sub(self.retention);
@@ -619,6 +676,7 @@ impl Store {
             self.retire(&self.dir.join(snapshot.start_ms.to_string()))?;
         }
         self.snapshots.clear();
+        self.integrity.clear_generation();
         self.resume = None;
         self.last_id = None;
         if let Some(recent) = &mut self.recent {
@@ -676,7 +734,7 @@ impl Store {
             return Ok(false); // expired during the REST request
         };
         let old = &self.snapshots[index];
-        if prepared.base_recovered != old.recovered || new.recovered < old.recovered {
+        if old.packed || prepared.base_recovered != old.recovered || new.recovered < old.recovered {
             return Ok(false);
         }
         let added = new.recovered - old.recovered;
@@ -720,6 +778,9 @@ impl Store {
         }
         crate::files::replace(&folder.join(META), &serde_json::to_vec(new)?)?;
         self.snapshots[index] = new.clone();
+        if self.policy == IdPolicy::Sequential && prepared.base_recovered == 0 {
+            staged::remove(&folder);
+        }
         if added > 0
             && let Err(error) = fs::remove_file(prior)
         {

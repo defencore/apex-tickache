@@ -7,12 +7,16 @@ use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
 use std::{
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, ErrorKind, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 // ATJ1 | raw size | stored size | CRC32 of rows | CRC32 of preceding header bytes
 // The four integers are little-endian u32. Equal sizes indicate raw data.
 const MAGIC: &[u8; 4] = b"ATJ1";
+// The codec is per block so a restart can change it without rewriting
+// an open journal. ATJ1 is LZ4, ATJ2 is a bounded Zstandard frame.
+const ZSTD: &[u8; 4] = b"ATJ2";
 const HEADER: usize = 20;
 // An interruption marker can wrap one full-size row.
 const MAX_BLOCK: usize = MAX_ROW + 1024;
@@ -35,10 +39,14 @@ pub(super) struct Writer {
     pub written: u64,
     pub recovered: u64,
     frame: Vec<u8>,
+    compressor: Option<zstd::bulk::Compressor<'static>>,
+    unsynced_dir: Option<PathBuf>,
+    pub(super) synced: u64,
+    last_sync: Instant,
 }
 
 impl Writer {
-    pub fn open(dir: &Path) -> Result<Self> {
+    pub fn open(dir: &Path, zstd: bool) -> Result<Self> {
         let name = name(dir)?;
         let file = OpenOptions::new()
             .create(true)
@@ -50,6 +58,14 @@ impl Writer {
             written: 0,
             recovered: 0,
             frame: Vec::new(),
+            compressor: if name == JOURNAL && zstd {
+                Some(zstd::bulk::Compressor::new(1)?)
+            } else {
+                None
+            },
+            unsynced_dir: Some(dir.to_owned()),
+            synced: 0,
+            last_sync: Instant::now(),
         })
     }
 
@@ -61,17 +77,29 @@ impl Writer {
         let bytes = if self.name == LEGACY_JOURNAL {
             rows
         } else {
-            let capacity = HEADER + get_maximum_output_size(rows.len());
+            let capacity = HEADER
+                + if self.compressor.is_some() {
+                    zstd::zstd_safe::compress_bound(rows.len())
+                } else {
+                    get_maximum_output_size(rows.len())
+                };
             if self.frame.len() < capacity {
                 self.frame.resize(capacity, 0);
             }
             let (header, payload) = self.frame.split_at_mut(HEADER);
-            let compressed = compress_into(rows, payload).context("compress journal block")?;
+            let (magic, compressed) = if let Some(codec) = &mut self.compressor {
+                (ZSTD, codec.compress_to_buffer(rows, payload)?)
+            } else {
+                (
+                    MAGIC,
+                    compress_into(rows, payload).context("compress journal block")?,
+                )
+            };
             let stored = compressed.min(rows.len());
             if compressed >= rows.len() {
                 payload[..stored].copy_from_slice(rows);
             }
-            header[..4].copy_from_slice(MAGIC);
+            header[..4].copy_from_slice(magic);
             header[4..8].copy_from_slice(&(rows.len() as u32).to_le_bytes());
             header[8..12].copy_from_slice(&(stored as u32).to_le_bytes());
             header[12..16].copy_from_slice(&crc32fast::hash(rows).to_le_bytes());
@@ -84,8 +112,29 @@ impl Writer {
         Ok(())
     }
 
-    pub fn sync(&self) -> Result<()> {
+    pub fn periodic_sync(&mut self, interval_ms: u64) -> Result<()> {
+        if interval_ms > 0
+            && self.written != self.synced
+            && self.last_sync.elapsed() >= Duration::from_millis(interval_ms)
+        {
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    pub fn sync(&mut self) -> Result<()> {
         self.file.sync_all()?;
+        // The journal entry and the current/ folder need durable names too.
+        if let Some(dir) = &self.unsynced_dir {
+            #[cfg(unix)]
+            {
+                File::open(dir)?.sync_all()?;
+                File::open(dir.parent().context("Missing stream folder")?)?.sync_all()?;
+            }
+            self.unsynced_dir = None;
+        }
+        self.synced = self.written;
+        self.last_sync = Instant::now();
         Ok(())
     }
 }
@@ -114,6 +163,7 @@ pub(super) fn recover(dir: &Path, mut accept: impl FnMut(&[u8]) -> Result<()>) -
     let mut valid = 0;
     let mut payload = Vec::new();
     let mut decoded = Vec::new();
+    let mut decoder = None;
     while valid < len {
         if name == LEGACY_JOURNAL {
             payload.clear();
@@ -136,7 +186,7 @@ pub(super) fn recover(dir: &Path, mut accept: impl FnMut(&[u8]) -> Result<()>) -
         reader.read_exact(&mut header[..available])?;
         let prefix = available.min(MAGIC.len());
         ensure!(
-            header[..prefix] == MAGIC[..prefix],
+            header[..prefix] == MAGIC[..prefix] || header[..prefix] == ZSTD[..prefix],
             "unknown journal format at byte {valid}"
         );
         if available < HEADER {
@@ -167,10 +217,18 @@ pub(super) fn recover(dir: &Path, mut accept: impl FnMut(&[u8]) -> Result<()>) -
             if decoded.len() < raw {
                 decoded.resize(raw, 0);
             }
-            ensure!(
-                decompress_into(&payload[..stored], &mut decoded[..raw])? == raw,
-                "invalid decoded size at byte {valid}"
-            );
+            let count = if &header[..4] == ZSTD {
+                if decoder.is_none() {
+                    decoder = Some(zstd::bulk::Decompressor::new()?);
+                }
+                decoder
+                    .as_mut()
+                    .unwrap()
+                    .decompress_to_buffer(&payload[..stored], &mut decoded[..raw])?
+            } else {
+                decompress_into(&payload[..stored], &mut decoded[..raw])?
+            };
+            ensure!(count == raw, "invalid decoded size at byte {valid}");
             &decoded[..raw]
         };
         ensure!(
@@ -188,4 +246,59 @@ pub(super) fn recover(dir: &Path, mut accept: impl FnMut(&[u8]) -> Result<()>) -
         reader.get_ref().set_len(valid)?;
     }
     Ok(valid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exchange::recorded_trades;
+    use std::fs;
+
+    #[test]
+    fn mixed_codecs_recover_without_rewriting_earlier_blocks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(JOURNAL);
+        let rows = recorded_trades();
+        let mut expected = Vec::new();
+        for (index, group) in rows.chunks(16).enumerate() {
+            let zstd = index % 2 == 0;
+            let mut writer = Writer::open(dir.path(), zstd)?;
+            let start = expected.len();
+            for row in group {
+                serde_json::to_writer(&mut expected, row)?;
+                expected.push(b'\n');
+            }
+            let offset = fs::metadata(&path)?.len() as usize;
+            writer.append(&expected[start..])?;
+            writer.last_sync -= Duration::from_secs(1);
+            writer.periodic_sync(0)?;
+            assert_eq!(writer.synced, 0);
+            writer.periodic_sync(1000)?;
+            assert_eq!(writer.synced, writer.written);
+            assert!(writer.synced > 0);
+            let data = fs::read(&path)?;
+            assert_eq!(&data[offset..offset + 4], if zstd { ZSTD } else { MAGIC });
+            let mut decoded = vec![];
+            assert_eq!(
+                recover(dir.path(), |line| {
+                    decoded.extend_from_slice(line);
+                    Ok(())
+                })?,
+                data.len() as u64
+            );
+            assert_eq!(decoded, expected);
+        }
+        // A torn final header can be discarded. A damaged complete block cannot.
+        let len = fs::metadata(&path)?.len();
+        let mut file = OpenOptions::new().append(true).open(&path)?;
+        file.write_all(&ZSTD[..3])?;
+        assert_eq!(recover(dir.path(), |_| Ok(()))?, len);
+        assert_eq!(fs::metadata(&path)?.len(), len);
+        let mut bytes = fs::read(&path)?;
+        bytes[HEADER] ^= 1;
+        fs::write(&path, &bytes)?;
+        assert!(recover(dir.path(), |_| Ok(())).is_err());
+        assert_eq!(fs::read(path)?, bytes);
+        Ok(())
+    }
 }

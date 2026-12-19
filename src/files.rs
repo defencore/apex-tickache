@@ -2,9 +2,10 @@
 //! writer for a data directory, enforced across processes by a file lock.
 use anyhow::{Context, Result, ensure};
 use rand::{TryRngCore, rngs::OsRng};
+use serde::Serialize;
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::{Mutex, RwLock},
 };
@@ -31,6 +32,11 @@ pub fn lock(dir: &Path) -> Result<File> {
 }
 
 pub fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
+    replace_file(path, bytes)?;
+    sync_parent(path)
+}
+
+fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
     if tmp.try_exists()? {
         fs::remove_file(&tmp)?;
@@ -46,67 +52,164 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     f.write_all(bytes)?;
     f.sync_all()?;
     fs::rename(tmp, path)?;
+    Ok(())
+}
+
+fn sync_parent(path: &Path) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     File::open(path.parent().context("Missing data directory")?)?.sync_all()?;
     Ok(())
 }
 
-pub struct Token {
-    path: PathBuf,
-    value: RwLock<(String, CancellationToken)>,
-    rotation: Mutex<()>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Admin,
+    Reader,
 }
 
-impl Token {
-    pub fn load(dir: &Path) -> Result<Self> {
-        let path = dir.join("token");
-        let value = if path.try_exists()? {
-            ensure!(
-                fs::symlink_metadata(&path)?.is_file(),
-                "Token must be a regular file"
-            );
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-            }
-            let s = fs::read_to_string(&path)?.trim().to_owned();
-            ensure!(
-                s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()),
-                "Invalid token file. Expected 64 hex characters"
-            );
-            s
-        } else {
-            Self::generate(&path)?
-        };
-        Ok(Self {
-            path,
-            value: RwLock::new((value, CancellationToken::new())),
-            rotation: Mutex::new(()),
-        })
+impl Role {
+    fn file_name(self) -> &'static str {
+        match self {
+            Self::Admin => "token",
+            Self::Reader => "reader-token",
+        }
     }
-    fn generate(path: &Path) -> Result<String> {
+}
+
+struct Credential {
+    secret: String,
+    revoked: CancellationToken,
+}
+
+impl Credential {
+    fn new(secret: String) -> Self {
+        Self {
+            secret,
+            revoked: CancellationToken::new(),
+        }
+    }
+
+    fn read(path: &Path) -> Result<Option<Self>> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(metadata.is_file(), "Token must be a regular file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+        let secret = fs::read_to_string(path)?.trim().to_owned();
+        ensure!(
+            secret.len() == 64 && secret.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid token file. Expected 64 hex characters"
+        );
+        Ok(Some(Self::new(secret)))
+    }
+
+    fn generate() -> Result<String> {
         let mut bytes = [0u8; 32];
         OsRng
             .try_fill_bytes(&mut bytes)
             .map_err(|e| anyhow::anyhow!("OS randomness unavailable: {e}"))?;
-        let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        replace(path, format!("{token}\n").as_bytes())?;
-        Ok(token)
+        Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
     }
-    pub fn rotate(&self) -> Result<String> {
-        // Keep the lock seen by request handlers out of the fsync path.
+
+    fn matches(&self, supplied: &str) -> bool {
+        self.secret.as_bytes().ct_eq(supplied.as_bytes()).into()
+    }
+}
+
+struct Credentials {
+    admin: Credential,
+    reader: Option<Credential>,
+}
+
+pub struct Tokens {
+    dir: PathBuf,
+    credentials: RwLock<Credentials>,
+    rotation: Mutex<()>,
+}
+
+impl Tokens {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let path = dir.join(Role::Admin.file_name());
+        let admin = match Credential::read(&path)? {
+            Some(existing) => existing,
+            None => {
+                let secret = Credential::generate()?;
+                replace(&path, format!("{secret}\n").as_bytes())?;
+                Credential::new(secret)
+            }
+        };
+        let reader = Credential::read(&dir.join(Role::Reader.file_name()))?;
+        ensure!(
+            reader.as_ref().is_none_or(|c| !c.matches(&admin.secret)),
+            "Admin and reader tokens must be distinct"
+        );
+        Ok(Self {
+            dir: dir.to_owned(),
+            credentials: RwLock::new(Credentials { admin, reader }),
+            rotation: Mutex::new(()),
+        })
+    }
+
+    pub fn rotate(&self, role: Role) -> Result<String> {
         let _guard = self.rotation.lock().unwrap();
-        let token = Self::generate(&self.path)?;
-        let mut current = self.value.write().unwrap();
-        current.1.cancel();
-        *current = (token.clone(), CancellationToken::new());
-        Ok(token)
+        let path = self.dir.join(role.file_name());
+        let secret = Credential::generate()?;
+        replace_file(&path, format!("{secret}\n").as_bytes())?;
+        // Match the visible file before syncing the directory. A late fsync
+        // failure must never leave the previous credential active in memory.
+        let credential = Credential::new(secret.clone());
+        let old = {
+            let mut current = self.credentials.write().unwrap();
+            match role {
+                Role::Admin => Some(std::mem::replace(&mut current.admin, credential)),
+                Role::Reader => current.reader.replace(credential),
+            }
+        };
+        if let Some(old) = old {
+            old.revoked.cancel();
+        }
+        sync_parent(&path)?;
+        Ok(secret)
     }
-    // Bind long-lived readers to the exact token they authenticated with.
-    pub fn authorize(&self, supplied: &str) -> Option<CancellationToken> {
-        let current = self.value.read().unwrap();
-        bool::from(current.0.as_bytes().ct_eq(supplied.as_bytes())).then(|| current.1.clone())
+
+    pub fn revoke_reader(&self) -> Result<()> {
+        let _guard = self.rotation.lock().unwrap();
+        let path = self.dir.join(Role::Reader.file_name());
+        if let Err(error) = fs::remove_file(&path)
+            && error.kind() != ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
+        let old = self.credentials.write().unwrap().reader.take();
+        if let Some(old) = old {
+            old.revoked.cancel();
+        }
+        sync_parent(&path)
+    }
+
+    pub fn reader_enabled(&self) -> bool {
+        self.credentials.read().unwrap().reader.is_some()
+    }
+
+    // Bind long-lived readers to the exact credential they authenticated with.
+    pub fn authorize(&self, supplied: &str) -> Option<(Role, CancellationToken)> {
+        let current = self.credentials.read().unwrap();
+        if current.admin.matches(supplied) {
+            return Some((Role::Admin, current.admin.revoked.clone()));
+        }
+        let reader = current.reader.as_ref()?;
+        reader
+            .matches(supplied)
+            .then(|| (Role::Reader, reader.revoked.clone()))
     }
 }
 
@@ -114,16 +217,45 @@ impl Token {
 mod tests {
     use super::*;
     #[test]
+    fn reader_mode_and_credential_separation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tokens = Tokens::load(dir.path())?;
+        let secret = tokens.rotate(Role::Reader)?;
+        let (role, session) = tokens.authorize(&secret).unwrap();
+        assert_eq!(role, Role::Reader);
+        tokens.rotate(Role::Admin)?;
+        assert!(!session.is_cancelled());
+        let reader = dir.path().join("reader-token");
+        let admin = dir.path().join("token");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            assert_eq!(fs::metadata(&reader)?.permissions().mode() & 0o777, 0o600);
+            fs::set_permissions(&reader, fs::Permissions::from_mode(0o644))?;
+            assert!(Tokens::load(dir.path())?.reader_enabled());
+            assert_eq!(fs::metadata(&reader)?.permissions().mode() & 0o777, 0o600);
+            fs::remove_file(&reader)?;
+            symlink(&admin, &reader)?;
+            assert!(Tokens::load(dir.path()).is_err());
+            fs::remove_file(&reader)?;
+        }
+        fs::copy(&admin, &reader)?;
+        assert!(Tokens::load(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn single_owner_and_private_token() -> Result<()> {
         let root = tempfile::tempdir()?;
         let dir = root.path().join("state");
         let guard = lock(&dir)?;
         assert!(lock(&dir).is_err());
-        let token = Token::load(&dir)?;
-        let secret = token.rotate()?;
-        let session = token.authorize(&secret).unwrap();
-        assert!(Token::load(&dir)?.authorize(&secret).is_some());
-        token.rotate()?;
+        let token = Tokens::load(&dir)?;
+        let secret = token.rotate(Role::Admin)?;
+        let (role, session) = token.authorize(&secret).unwrap();
+        assert_eq!(role, Role::Admin);
+        assert!(Tokens::load(&dir)?.authorize(&secret).is_some());
+        token.rotate(Role::Admin)?;
         assert!(session.is_cancelled());
         assert!(token.authorize(&secret).is_none());
         #[cfg(unix)]

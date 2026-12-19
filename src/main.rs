@@ -61,7 +61,7 @@ async fn run(root: PathBuf, bind: SocketAddr) -> Result<Action> {
         .context("Cannot bind API listener")?;
     let bound = listener.local_addr()?;
     let origins = origins(bound)?;
-    let token = Arc::new(files::Token::load(&root)?);
+    let tokens = Arc::new(files::Tokens::load(&root)?);
     let adapters = exchange::adapters()?;
     let stop = tokio_util::sync::CancellationToken::new();
     let host = metrics::monitor(root.clone());
@@ -72,7 +72,7 @@ async fn run(root: PathBuf, bind: SocketAddr) -> Result<Action> {
     let router = api::router(
         App {
             engine: engine.clone(),
-            token,
+            tokens,
             control,
             host,
             started: Instant::now(),

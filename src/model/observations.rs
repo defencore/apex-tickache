@@ -37,7 +37,7 @@ pub struct Observation {
     pub data: MarketData,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "feed", rename_all = "snake_case")]
 pub enum MarketData {
     OrderBook {

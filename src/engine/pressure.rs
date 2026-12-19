@@ -65,6 +65,7 @@ impl Engine {
         mut host: watch::Receiver<Host>,
         stop: CancellationToken,
     ) -> Result<Arc<Self>> {
+        crate::storage::Settings::read()?;
         let pressure = Pressure {
             max_cache_bytes: limit("TICKACHE_MAX_CACHE_BYTES")?,
             min_free_bytes: limit("TICKACHE_MIN_FREE_BYTES")?,

@@ -1,3 +1,4 @@
+mod allocation;
 pub(crate) mod live;
 mod pressure;
 mod worker;

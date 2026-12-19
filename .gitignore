@@ -12,8 +12,11 @@
 **/subscriptions.tmp
 **/token
 **/token.tmp
+**/reader-token
+**/reader-token.tmp
 **/streams/
 *.atj
+*.atc
 *.jsonl
 *.jsonl.gz
 *.log

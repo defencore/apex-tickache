@@ -1,4 +1,5 @@
-use super::{decimal, epoch_ms, signed_size};
+use super::super::ticker::{Publisher, Tick};
+use super::{Instant, decimal, epoch_ms, signed_size};
 use crate::model::{Feed, Market, MarketData, Observation, Subscription, TradeId};
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
@@ -80,35 +81,6 @@ pub(super) fn decode(
                 },
             )])
         }
-        Feed::OpenInterest | Feed::MarkPrice => serde_json::from_str::<Vec<Ticker<'_>>>(result)?
-            .into_iter()
-            .map(|ticker| {
-                ensure!(ticker.contract == pair, "Unexpected Gate ticker");
-                let data = if config.feed == Feed::OpenInterest {
-                    // Match Gate's contract_stats.open_interest (both sides).
-                    MarketData::OpenInterest {
-                        open_interest: ticker.total_size,
-                        quantity_unit: "contracts".into(),
-                    }
-                } else {
-                    MarketData::MarkPrice {
-                        mark_price: ticker.mark_price,
-                        index_price: ticker.index_price.filter(|s| !s.is_empty()),
-                        funding_rate: ticker
-                            .funding_rate
-                            .filter(|s| !s.is_empty())
-                            .map(decimal)
-                            .transpose()?,
-                        next_funding_ms: ticker
-                            .funding_next_apply
-                            .filter(|&t| t != 0)
-                            .map(epoch_ms)
-                            .transpose()?,
-                    }
-                };
-                Ok(sample(TradeId::Absent, epoch_ms(ticker.t)?, data))
-            })
-            .collect(),
         Feed::Liquidations => serde_json::from_str::<Vec<Liquidation<'_>>>(result)?
             .into_iter()
             .map(|row| {
@@ -132,4 +104,43 @@ pub(super) fn decode(
             .collect(),
         _ => bail!("Unsupported Gate observation"),
     }
+}
+
+pub(super) fn tickers(
+    publisher: &Publisher,
+    result: &str,
+    pair: &str,
+    event_ms: u64,
+    received: Instant,
+    received_ms: u64,
+) -> Result<()> {
+    for ticker in serde_json::from_str::<Vec<Ticker<'_>>>(result)? {
+        ensure!(ticker.contract == pair, "Unexpected Gate ticker");
+        publisher.publish(Tick {
+            received,
+            received_ms,
+            source_ms: Some(epoch_ms(ticker.t)?),
+            event_ms: Some(event_ms),
+            open_interest: MarketData::OpenInterest {
+                // Match Gate's contract_stats.open_interest (both sides).
+                open_interest: ticker.total_size,
+                quantity_unit: "contracts".into(),
+            },
+            mark_price: MarketData::MarkPrice {
+                mark_price: ticker.mark_price,
+                index_price: ticker.index_price.filter(|s| !s.is_empty()),
+                funding_rate: ticker
+                    .funding_rate
+                    .filter(|s| !s.is_empty())
+                    .map(decimal)
+                    .transpose()?,
+                next_funding_ms: ticker
+                    .funding_next_apply
+                    .filter(|&t| t != 0)
+                    .map(epoch_ms)
+                    .transpose()?,
+            },
+        });
+    }
+    Ok(())
 }

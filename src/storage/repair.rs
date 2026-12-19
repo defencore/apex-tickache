@@ -16,7 +16,7 @@ use std::{
 // Validate the original member while the recovery scan already reads it.
 // A metadata-only update can also index a legacy archive without rewriting it.
 struct MemberReader {
-    file: File,
+    file: io::Take<File>,
     hash: Sha256,
 }
 
@@ -44,11 +44,11 @@ pub(super) fn scan_trades(
     );
     let file = File::open(archive_path(dir, snapshot))?;
     ensure!(
-        file.metadata()?.len() == snapshot.bytes,
+        snapshot.valid_archive_size(file.metadata()?.len()),
         "Archive size mismatch"
     );
     let member = MemberReader {
-        file,
+        file: file.take(snapshot.bytes),
         hash: Sha256::new(),
     };
     let mut reader = BufReader::new(GzDecoder::new(BufReader::new(member)));

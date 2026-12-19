@@ -4,7 +4,7 @@
 use super::{Command, Stats};
 use crate::{
     model::{Exchange, Feed, Market, Snapshot, Subscription, Trade},
-    storage::repair,
+    storage::{repair, staged},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -20,7 +20,7 @@ use tokio::{
 };
 
 const PAGE: u64 = 1000;
-const BATCH: usize = 4000;
+const BATCH: usize = staged::MAX_FILLS;
 // Bound parallel CPU and disk work even when many sockets reconnect together.
 pub(super) static DISK: Semaphore = Semaphore::const_new(1);
 
@@ -63,6 +63,7 @@ struct Progress {
     // Fetch short-lived history immediately, even if the window stays open
     // for hours. Any holes beyond this limit are revisited after publication.
     staged: Vec<Trade>,
+    generation: Option<u64>,
 }
 
 impl Progress {
@@ -152,7 +153,10 @@ impl Service {
             return None;
         }
         let active = cache.active_gaps.as_ref();
-        work.retain(|start, _| {
+        work.retain(|start, progress| {
+            if progress.ready() {
+                progress.retry_at = None;
+            }
             active.is_some_and(|(id, _)| id == start)
                 || cache
                     .snapshots
@@ -213,6 +217,82 @@ impl Service {
         Ok(rows)
     }
 
+    async fn restore(&self, start: u64, progress: &mut Progress) -> Result<()> {
+        let (reply, done) = oneshot::channel();
+        self.tx
+            .send(Command::LoadNumeric(start, reply))
+            .await
+            .context("Writer closed")?;
+        let (generation, source) = done.await??;
+        if let Some(source) = source {
+            let config = self.config.clone();
+            progress.staged = tokio::task::spawn_blocking(move || source.read(&config)).await??;
+            if let Some(last) = progress.staged.last() {
+                progress.next = last.id.number().unwrap().saturating_add(1);
+            }
+        }
+        progress.generation = Some(generation);
+        Ok(())
+    }
+
+    async fn process(&self, job: Job, start: u64, progress: &mut Progress) -> Result<bool> {
+        if progress.generation.is_none() {
+            self.restore(start, progress).await?;
+            // Recompute the next page from the durable cursor. A restored
+            // window may have closed while the file was being decoded.
+            if !progress.staged.is_empty() {
+                return Ok(false);
+            }
+        }
+        let (first, last, gaps) = match job {
+            Job::Stage {
+                first, last, gaps, ..
+            } => (first, last, gaps),
+            Job::Closed(snapshot) => return self.closed(snapshot, progress).await,
+        };
+
+        let mut rows = self.page(first, last).await?;
+        // Grouped tail requests can also return already observed IDs.
+        rows.retain(|trade| {
+            trade
+                .id
+                .number()
+                .is_some_and(|id| next_gap(&gaps, id).is_some_and(|(start, _)| start <= id))
+        });
+        if rows.is_empty() {
+            progress.empty_through = next_gap(&gaps, last).map(|(_, end)| end);
+            anyhow::bail!("No matching trades in public history yet");
+        }
+
+        self.stage(start, rows, progress).await?;
+        progress.next = last.saturating_add(1);
+        Ok(true)
+    }
+
+    async fn stage(&self, start: u64, rows: Vec<Trade>, progress: &mut Progress) -> Result<()> {
+        // Keep the previous sidecar authoritative until the writer acknowledges
+        // its atomic replacement. Reload that version after any failed write.
+        let mut staged = std::mem::take(&mut progress.staged);
+        staged.extend(rows);
+        let generation = progress
+            .generation
+            .take()
+            .context("Missing recovery generation")?;
+        let config = self.config.clone();
+        let (batch, rows) =
+            tokio::task::spawn_blocking(move || staged::encode(&config, generation, start, staged))
+                .await??;
+        let (reply, done) = oneshot::channel();
+        self.tx
+            .send(Command::StageNumeric(batch, reply))
+            .await
+            .context("Writer closed")?;
+        done.await??;
+        progress.generation = Some(generation);
+        progress.staged = rows;
+        Ok(())
+    }
+
     async fn closed(&self, snapshot: Snapshot, progress: &mut Progress) -> Result<bool> {
         let mut recovered = std::mem::take(&mut progress.staged);
         if recovered.is_empty() {
@@ -265,6 +345,8 @@ impl Service {
                 anyhow::bail!("Missing IDs are unavailable in the exchange's public history");
             }
         } else {
+            // A failed revision must be retried from the durable stage.
+            progress.generation = None;
             progress.next = 0;
         }
         let dir = self.dir.clone();
@@ -309,7 +391,14 @@ pub(super) async fn run(
             return;
         }
         let Some(job) = service.choose(&mut work) else {
-            sleep(Duration::from_millis(500)).await;
+            // Wake immediately when the writer detects a new gap. No polling
+            // is needed for idle streams or a staged page waiting for a seal.
+            let retry = work.values().filter_map(|p| p.retry_at).min();
+            tokio::select! {
+                _ = service.stats.wake.notified() => (),
+                _ = service.tx.closed() => return,
+                _ = sleep(retry.map_or(Duration::ZERO, |t| t.saturating_duration_since(Instant::now()))), if retry.is_some() => (),
+            }
             continue;
         };
         set_status(&service.stats, "fetching", None);
@@ -319,27 +408,7 @@ pub(super) async fn run(
         };
         let progress = work.entry(start).or_default();
         progress.empty_through = None;
-        let result = match job {
-            Job::Stage {
-                first, last, gaps, ..
-            } => service.page(first, last).await.and_then(|mut rows| {
-                // Grouped tail requests can also return already observed IDs.
-                rows.retain(|trade| {
-                    trade
-                        .id
-                        .number()
-                        .is_some_and(|id| next_gap(&gaps, id).is_some_and(|(start, _)| start <= id))
-                });
-                if rows.is_empty() {
-                    progress.empty_through = next_gap(&gaps, last).map(|(_, end)| end);
-                    anyhow::bail!("No matching trades in public history yet");
-                }
-                progress.staged.extend(rows);
-                progress.next = last.saturating_add(1);
-                Ok(true)
-            }),
-            Job::Closed(snapshot) => service.closed(snapshot, progress).await,
-        };
+        let result = service.process(job, start, progress).await;
         match result {
             Err(error) => {
                 let message = format!("{error:#}");
@@ -354,6 +423,106 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use super::super::write_loop;
+    use crate::{
+        exchange::{adapters, recorded_trades},
+        model::{IdPolicy, Record},
+        storage::Store,
+    };
+
+    fn writer(
+        dir: &std::path::Path,
+        config: &Subscription,
+        now: u64,
+    ) -> Result<(Service, std::thread::JoinHandle<Result<()>>)> {
+        let store = Store::open(dir, config, now, IdPolicy::Sequential)?;
+        let stats = Arc::new(Stats::new(&store));
+        let (tx, rx) = mpsc::channel(16);
+        let service = Service {
+            dir: dir.to_path_buf(),
+            config: config.clone(),
+            adapter: adapters()?.remove("binance").unwrap(),
+            tx,
+            stats: stats.clone(),
+        };
+        Ok((
+            service,
+            std::thread::spawn(move || write_loop(store, rx, &stats)),
+        ))
+    }
+
+    #[tokio::test]
+    async fn gap_wakes_without_tick_and_recovery_survives_two_restarts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = Subscription {
+            exchange: "binance".into(),
+            market: Market::Futures,
+            symbol: "SOLUSDT".into(),
+            feed: Feed::Trades,
+            interval_minutes: 1,
+            retention_hours: 1,
+        };
+        let fills = recorded_trades();
+        let now = fills[0].received_ms;
+        let start = now / cfg.interval_ms() * cfg.interval_ms();
+        let (service, handle) = writer(dir.path(), &cfg, now)?;
+        for row in [&fills[0], &fills[3]] {
+            service
+                .tx
+                .send(Command::Row(Record::Trade(row.clone())))
+                .await
+                .unwrap();
+        }
+        // No timer runs in this writer. A new gap must notify immediately.
+        tokio::time::timeout(Duration::from_secs(2), service.stats.wake.notified()).await?;
+        assert_eq!(service.stats.cache.lock().unwrap().current_gaps, 2);
+        let mut progress = Progress::default();
+        service.restore(start, &mut progress).await?;
+        for row in &fills[1..3] {
+            let mut row = row.clone();
+            row.recovered = true;
+            service.stage(start, vec![row], &mut progress).await?;
+        }
+        drop(service);
+        handle.join().unwrap()?;
+
+        let (service, handle) = writer(dir.path(), &cfg, now)?;
+        let mut progress = Progress::default();
+        service.restore(start, &mut progress).await?;
+        assert_eq!(progress.staged.len(), 2);
+        assert_eq!(progress.next, fills[3].id.number().unwrap());
+        service
+            .tx
+            .send(Command::Tick(start + cfg.interval_ms()))
+            .await
+            .unwrap();
+        drop(service);
+        handle.join().unwrap()?;
+
+        // The second startup must use the sealed sidecar without REST access.
+        let (service, handle) = writer(dir.path(), &cfg, start + cfg.interval_ms())?;
+        let mut progress = Progress::default();
+        service.restore(start, &mut progress).await?;
+        assert_eq!(progress.staged.len(), 2);
+        let snapshot = service.stats.cache.lock().unwrap().snapshots[0].clone();
+        assert!(service.closed(snapshot, &mut progress).await?);
+        let revised = service.stats.cache.lock().unwrap().snapshots[0].clone();
+        assert_eq!((revised.rows, revised.recovered, revised.gaps), (4, 2, 0));
+        let mut ids = Vec::new();
+        let file = std::fs::File::open(crate::storage::archive_path(dir.path(), &revised))?;
+        let decoded = flate2::read::GzDecoder::new(file);
+        for row in serde_json::Deserializer::from_reader(decoded).into_iter::<Trade>() {
+            ids.push(row?.id);
+        }
+        assert_eq!(
+            ids,
+            fills[..4].iter().map(|r| r.id.clone()).collect::<Vec<_>>()
+        );
+        drop(service);
+        handle.join().unwrap()?;
+        Ok(())
+    }
 
     #[test]
     fn fresh_gaps_bypass_empty_pages_but_respect_transport_backoff() {

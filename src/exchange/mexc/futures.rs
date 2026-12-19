@@ -1,8 +1,9 @@
 //! USDT linear contracts. The native deal ID is shared by push.deal and
 //! /contract/deals, but IDs can jump even in a complete capture.
+use super::super::ticker::Tick;
 use super::{
-    Feed, Instant, Instruments, Market, MarketData, Observation, Pairs, Print, Result, Sink, Trade,
-    TradeId, decimal, epoch_ms,
+    Feed, Instant, Instruments, Market, MarketData, Observation, Output, Pairs, Print, Result,
+    Trade, TradeId, decimal, epoch_ms,
 };
 use anyhow::{Context, ensure};
 use serde::{Deserialize, de::IgnoredAny};
@@ -137,7 +138,7 @@ impl Frame<'_> {
         feed: Feed,
         received: Instant,
         received_ms: u64,
-        sink: &mut Sink,
+        output: &mut Output<'_>,
     ) -> Result<()> {
         ensure!(
             self.symbol == Some(wire),
@@ -145,6 +146,30 @@ impl Frame<'_> {
         );
         let sent = epoch_ms(self.ts)?;
         let data = self.data.context("Missing MEXC perpetual data")?.get();
+        let sink = match output {
+            Output::Direct(sink) => sink,
+            Output::Ticker(publisher) => {
+                let ticker: Ticker<'_> = serde_json::from_str(data)?;
+                ensure!(ticker.symbol == wire, "Unexpected MEXC ticker symbol");
+                publisher.publish(Tick {
+                    received,
+                    received_ms,
+                    source_ms: Some(epoch_ms(ticker.timestamp)?),
+                    event_ms: Some(sent),
+                    open_interest: MarketData::OpenInterest {
+                        open_interest: decimal(ticker.hold_vol.get())?,
+                        quantity_unit: "contracts".into(),
+                    },
+                    mark_price: MarketData::MarkPrice {
+                        mark_price: decimal(ticker.fair_price.get())?,
+                        index_price: ticker.index_price.map(|v| decimal(v.get())).transpose()?,
+                        funding_rate: ticker.funding_rate.map(|v| decimal(v.get())).transpose()?,
+                        next_funding_ms: None,
+                    },
+                });
+                return Ok(());
+            }
+        };
         if feed == Feed::Trades {
             let rows: Vec<Deal<'_>> = serde_json::from_str(data)?;
             // The socket and REST both return each batch newest first.
@@ -154,47 +179,19 @@ impl Frame<'_> {
             }
             return Ok(());
         }
-        let (id, source, data) = if feed == Feed::OrderBook {
-            let book: Book<'_> = serde_json::from_str(data)?;
-            let source = book.cts.filter(|t| *t != 0).map(epoch_ms).transpose()?;
-            (
-                TradeId::Text(book.version.to_string()),
-                source,
-                MarketData::OrderBook {
+        let book: Book<'_> = serde_json::from_str(data)?;
+        let source = book.cts.filter(|t| *t != 0).map(epoch_ms).transpose()?;
+        sink.observe(
+            Observation {
+                id: TradeId::Text(book.version.to_string()),
+                source_ms: Some(source.unwrap_or(sent)),
+                event_ms: source.map(|_| sent),
+                received_ms,
+                data: MarketData::OrderBook {
                     bids: levels(book.bids)?,
                     asks: levels(book.asks)?,
                     quantity_unit: "contracts".into(),
                 },
-            )
-        } else {
-            let ticker: Ticker<'_> = serde_json::from_str(data)?;
-            ensure!(ticker.symbol == wire, "Unexpected MEXC ticker symbol");
-            let observation = if feed == Feed::OpenInterest {
-                MarketData::OpenInterest {
-                    open_interest: decimal(ticker.hold_vol.get())?,
-                    quantity_unit: "contracts".into(),
-                }
-            } else {
-                MarketData::MarkPrice {
-                    mark_price: decimal(ticker.fair_price.get())?,
-                    index_price: ticker.index_price.map(|v| decimal(v.get())).transpose()?,
-                    funding_rate: ticker.funding_rate.map(|v| decimal(v.get())).transpose()?,
-                    next_funding_ms: None,
-                }
-            };
-            (
-                TradeId::Absent,
-                Some(epoch_ms(ticker.timestamp)?),
-                observation,
-            )
-        };
-        sink.observe(
-            Observation {
-                id,
-                source_ms: Some(source.unwrap_or(sent)),
-                event_ms: source.map(|_| sent),
-                received_ms,
-                data,
             },
             received,
         )

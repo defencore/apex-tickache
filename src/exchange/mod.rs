@@ -9,6 +9,7 @@ mod hyperliquid;
 mod kucoin;
 mod mexc;
 mod okx;
+mod ticker;
 
 use crate::engine::Adapters;
 use anyhow::Result;

@@ -25,7 +25,7 @@ function curlCommand({path, method, body, filename, live, sha256}, token) {
 const apiGuide = (() => {
   const groups = [
     ["Explore", [
-      ["status", "GET", "Service status", "/status", "Check CPU, memory, storage and stream health. All timestamps are Unix milliseconds in UTC. Latencies are in milliseconds, including fractional values for local delays."],
+      ["status", "GET", "Service status", "/status", "Check your role, CPU, memory, disk allocation, stream health and snapshot integrity. All timestamps are Unix milliseconds in UTC. Latencies are in milliseconds, including fractional values for local delays."],
       ["venues", "GET", "Exchanges", "/exchanges", "Use market_feeds to find valid feeds for each exchange and market. The feeds list combines all markets on each exchange."],
       ["pairs", "GET", "Trading pairs", "/pairs", "List active symbols in a market. Use a symbol from the response when subscribing."],
       ["streams", "GET", "List streams", "/subscriptions", "Find saved streams, including paused ones. Use id to access snapshots. Check recovery_mode and recovery.state for automatic trade recovery."],
@@ -46,7 +46,9 @@ const apiGuide = (() => {
     ]],
     ["Administration", [
       ["clearAll", "DELETE", "Clear all caches", "/cache", "Permanently delete the open and closed data of every stream. Enabled streams start collecting again."],
-      ["rotate", "POST", "Rotate token", "/token", "Revoke the current token for all clients. The response contains the new token. Reconnect the dashboard and update other clients."],
+      ["rotate", "POST", "Rotate admin token", "/token", "Replace the admin token. The response contains the new token. Reconnect the dashboard and update other admin clients."],
+      ["reader", "POST", "Issue reader token", "/reader-token", "Create or replace the single read-only token in data/reader-token. The response contains the new token. Only GET and HEAD requests are allowed. Rotation disconnects live clients using the previous reader token."],
+      ["revoke", "DELETE", "Revoke reader token", "/reader-token", "Remove the read-only token and close live streams using it. Admin access stays active."],
       ["restart", "POST", "Restart service", "/service/restart", "Reload the running service and reconnect all feeds. This can leave a gap in data collection."],
       ["stop", "POST", "Stop service", "/service/stop", "Stop collection and the API. You will need access to the server host to start it again."],
     ]],
@@ -72,18 +74,30 @@ const apiGuide = (() => {
   let selectionKey = "";
   const sendLabel = send.textContent;
 
-  for (const [label, entries] of groups) {
-    menu.append(element("h3", "", label));
-    const group = element("optgroup");
-    group.label = label;
-    picker.append(group);
-    for (const [key, method, title, path, description] of entries) {
-      const item = button(title, () => select(key));
-      item.prepend(element("span", "verb " + method.toLowerCase(), method));
-      menu.append(item);
-      group.append(new Option(method + " · " + title, key));
-      operations.set(key, {method, title, path, description, item});
+  let menuRole;
+  function buildMenu() {
+    menuRole = session.role;
+    operations.clear();
+    menu.replaceChildren();
+    picker.replaceChildren();
+    for (const [label, entries] of groups) {
+      const group = element("optgroup");
+      group.label = label;
+      for (const [key, method, title, path, description] of entries) {
+        if (method !== "GET" && !canManage()) continue;
+        if (path === "/reader-token" && menuRole !== "admin") continue;
+        if (!group.children.length) {
+          menu.append(element("h3", "", label));
+          picker.append(group);
+        }
+        const item = button(title, () => select(key));
+        item.prepend(element("span", "verb " + method.toLowerCase(), method));
+        menu.append(item);
+        group.append(new Option(method + " · " + title, key));
+        operations.set(key, {method, title, path, description, item});
+      }
     }
+    if (!operations.has(operation)) operation = "status";
   }
   picker.onchange = () => select(picker.value);
 
@@ -107,7 +121,7 @@ const apiGuide = (() => {
     copy.disabled = !current;
     $("#api-privacy").textContent = include.checked
       ? "The preview hides the token. Your clipboard and shell history may retain the copied token."
-      : 'Set TICKACHE_TOKEN in your shell first. On the server, run TICKACHE_TOKEN=$(cat data/token) from the project directory.';
+      : "On the server, run TICKACHE_TOKEN=$(cat data/" + (canManage() ? "token" : "reader-token") + ") from the project directory.";
   }
   include.onchange = renderCurl;
 
@@ -238,7 +252,8 @@ const apiGuide = (() => {
   function streamFields({method, path}, revision) {
     selectionKey = streamKey();
     if (!streams.length) {
-      return setRequest(null, "No saved streams. Use Streams → New stream to start collecting data.");
+      return setRequest(null, canManage() ? "No saved streams. Use Streams → New stream to start collecting data."
+        : "No saved streams. An administrator can add streams to this server.");
     }
     const stream = control(inputs, "Stream", "stream");
     for (const s of streams) stream.add(new Option(streamName(s), s.id));
@@ -480,10 +495,12 @@ const apiGuide = (() => {
     setRequest(null);
   }
   function open() {
+    if (menuRole !== session.role) buildMenu();
     $("#api-base").textContent = apiUrl("");
     select(operation);
   }
   function sync() {
+    if (menuRole !== session.role) return open();
     if (selectionKey && selectionKey !== streamKey()) select(operation);
   }
   return {open, sync, reset, cancel};

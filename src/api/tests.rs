@@ -36,7 +36,7 @@ impl Client {
         let (control, actions) = mpsc::channel(1);
         let app = App {
             engine: engine.clone(),
-            token: Arc::new(Token::load(dir).unwrap()),
+            tokens: Arc::new(Tokens::load(dir).unwrap()),
             host: metrics::monitor(dir.to_owned()),
             started: Instant::now(),
             control,
@@ -82,6 +82,13 @@ impl Client {
 
     async fn get(&self, path: &str) -> Value {
         json_body(self.call(Method::GET, path, None, 200).await).await
+    }
+
+    async fn issue(&self, path: &str) -> String {
+        let response = self.call(Method::POST, path, None, 200).await;
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = json_body(response).await;
+        body["token"].as_str().unwrap().into()
     }
 
     async fn subscribe(&self, data: Value, expected: u16) {
@@ -165,7 +172,7 @@ async fn rotation_revokes_previous_token_and_persists_the_replacement() {
     let new_token = data["token"].as_str().unwrap();
     assert_ne!(new_token, client.token);
     assert!(
-        Token::load(dir.path())
+        Tokens::load(dir.path())
             .unwrap()
             .authorize(new_token)
             .is_some()
@@ -183,6 +190,120 @@ async fn rotation_revokes_previous_token_and_persists_the_replacement() {
     assert_eq!(client.actions.try_recv().unwrap(), Action::Restart);
     client.call(Method::POST, "/service/stop", None, 202).await;
     assert_eq!(client.actions.try_recv().unwrap(), Action::Stop);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn reader_is_optional_persistent_and_cannot_mutate_any_route() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("reader-token");
+    let client = Client::open(dir.path()).await;
+    let initial = client.get("/status").await;
+    assert_eq!(initial["role"], "admin");
+    assert_eq!(initial["reader_token_enabled"], false);
+    assert!(!path.exists());
+
+    let reader = client.issue("/reader-token").await;
+    assert_ne!(reader, client.token);
+    assert_eq!(fs::read_to_string(&path).unwrap().trim(), reader);
+    client.close().await;
+
+    let mut client = Client::open(dir.path()).await;
+    let admin = std::mem::replace(&mut client.token, reader);
+    let status = client.get("/status").await;
+    assert_eq!(status["role"], "reader");
+    assert_eq!(status["reader_token_enabled"], true);
+    assert_eq!(
+        client.get("/subscriptions").await["subscriptions"],
+        json!([])
+    );
+    let head = client.call(Method::HEAD, "/status", None, 200).await;
+    assert!(bytes(head).await.is_empty());
+    for (method, route) in [
+        (Method::POST, "/token"),
+        (Method::POST, "/reader-token"),
+        (Method::DELETE, "/reader-token"),
+        (Method::POST, "/service/stop"),
+        (Method::POST, "/service/restart"),
+        (Method::POST, "/subscriptions"),
+        (Method::DELETE, "/subscriptions/unknown?forget=true"),
+        (Method::DELETE, "/cache/unknown"),
+        (Method::DELETE, "/cache"),
+    ] {
+        let response = client.call(method, route, None, 403).await;
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(!response.headers().contains_key(header::WWW_AUTHENTICATE));
+    }
+    assert!(client.actions.try_recv().is_err());
+    let reader = std::mem::replace(&mut client.token, admin);
+    for _ in 0..2 {
+        client
+            .call(Method::DELETE, "/reader-token", None, 204)
+            .await;
+    }
+    assert!(!path.exists());
+    assert_eq!(client.get("/status").await["reader_token_enabled"], false);
+    client.close().await;
+    let mut client = Client::open(dir.path()).await;
+    client.token = reader;
+    client.call(Method::GET, "/status", None, 401).await;
+    client.close().await;
+}
+
+#[tokio::test]
+async fn reader_rotation_and_revocation_close_only_the_matching_live_streams() {
+    use futures_util::StreamExt;
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("subscriptions.json"),
+        json!([{"config":subscription(),"enabled":false}]).to_string(),
+    )
+    .unwrap();
+    let mut client = Client::open(dir.path()).await;
+    let path = format!("/subscriptions/{ID}/live");
+    let reader = client.issue("/reader-token").await;
+    let admin = client.issue("/token").await;
+    client.token = admin.clone();
+    let mut admin_stream = client
+        .call(Method::GET, &path, None, 200)
+        .await
+        .into_body()
+        .into_data_stream();
+
+    let mut current = reader;
+    for revoke in [false, true] {
+        client.token = current.clone();
+        client.get(&format!("/subscriptions/{ID}/snapshots")).await;
+        let mut stream = client
+            .call(Method::GET, &path, None, 200)
+            .await
+            .into_body()
+            .into_data_stream();
+        let ready: Value = serde_json::from_slice(&stream.next().await.unwrap().unwrap()).unwrap();
+        assert_eq!(ready["type"], "ready");
+        client.token = admin.clone();
+        let previous = current.clone();
+        if revoke {
+            client
+                .call(Method::DELETE, "/reader-token", None, 204)
+                .await;
+        } else {
+            current = client.issue("/reader-token").await;
+            assert_ne!(current, previous);
+        }
+        assert!(
+            timeout(Duration::from_secs(1), stream.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        client.token = previous;
+        client.call(Method::GET, &path, None, 401).await;
+    }
+    // Even a pending ready event would be dropped if the admin were revoked.
+    let ready: Value =
+        serde_json::from_slice(&admin_stream.next().await.unwrap().unwrap()).unwrap();
+    assert_eq!(ready["type"], "ready");
     client.close().await;
 }
 

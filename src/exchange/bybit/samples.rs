@@ -1,11 +1,12 @@
 //! Independent V5 REST snapshots. No previous book or ticker state is needed
 //! to interpret an observation, including the first sample after a reconnect.
-use super::{Bybit, category, decode, deserialize_ms, epoch_ms};
+use super::super::ticker::{Output, Tick};
+use super::{Bybit, Rest, category, decode, deserialize_ms, epoch_ms};
 use crate::{
     engine::Sink,
     model::{Feed, MarketData, Observation, Subscription, TradeId, now_ms},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::time::{Duration, Instant};
 use tokio::time::sleep_until;
@@ -63,7 +64,12 @@ fn order_book(bytes: &[u8], wire: &str, received_ms: u64) -> Result<Observation>
     })
 }
 
-fn ticker(bytes: &[u8], wire: &str, feed: Feed, received_ms: u64) -> Result<Observation> {
+pub(in crate::exchange) fn ticker(
+    bytes: &[u8],
+    wire: &str,
+    received: Instant,
+    received_ms: u64,
+) -> Result<Tick> {
     let (response, server_time) = decode::<Tickers>(bytes)?;
     ensure!(
         response.category == "linear" && response.list.len() == 1,
@@ -75,13 +81,18 @@ fn ticker(bytes: &[u8], wire: &str, feed: Feed, received_ms: u64) -> Result<Obse
         .next()
         .context("Missing Bybit ticker")?;
     ensure!(row.symbol == wire, "Unexpected Bybit ticker symbol");
-    let data = match feed {
-        Feed::OpenInterest => MarketData::OpenInterest {
+    Ok(Tick {
+        received,
+        received_ms,
+        // REST tickers have a server response timestamp, no per-field update time.
+        source_ms: server_time,
+        event_ms: None,
+        open_interest: MarketData::OpenInterest {
             // Bybit openInterest represents both sides, in the base coin for linear contracts.
             open_interest: row.open_interest,
             quantity_unit: "base".into(),
         },
-        Feed::MarkPrice => MarketData::MarkPrice {
+        mark_price: MarketData::MarkPrice {
             mark_price: row.mark_price,
             index_price: row.index_price.filter(|v| !v.is_empty()),
             funding_rate: row.funding_rate.filter(|v| !v.is_empty()),
@@ -92,15 +103,6 @@ fn ticker(bytes: &[u8], wire: &str, feed: Feed, received_ms: u64) -> Result<Obse
                 .transpose()
                 .context("Invalid Bybit next funding time")?,
         },
-        _ => bail!("Unsupported Bybit ticker projection"),
-    };
-    Ok(Observation {
-        id: TradeId::Absent,
-        // REST tickers have a server response timestamp, no per-field update time.
-        source_ms: server_time,
-        event_ms: None,
-        received_ms,
-        data,
     })
 }
 
@@ -119,25 +121,39 @@ impl Bybit {
         if is_book {
             url.query_pairs_mut()
                 .append_pair("limit", &DEPTH.to_string());
+            return poll(&self.rest, &url, wire, Output::Direct(sink)).await;
         }
-        let mut first = true;
-        loop {
-            let next = Instant::now() + Duration::from_secs(1);
-            let body = self.request(&url).await?;
-            let received = Instant::now();
-            let received_ms = now_ms();
-            ensure!(body.len() <= 64 * 1024, "Oversized Bybit snapshot");
-            let row = if is_book {
-                order_book(&body, wire, received_ms)?
-            } else {
-                ticker(&body, wire, config.feed, received_ms)?
-            };
-            if first {
-                sink.connected();
-                first = false;
+        self.tickers
+            .follow(config, wire, sink, |publisher| {
+                let rest = self.rest.clone();
+                let wire = wire.to_owned();
+                async move { poll(&rest, &url, &wire, Output::Ticker(publisher)).await }
+            })
+            .await
+    }
+}
+
+async fn poll(rest: &Rest, url: &reqwest::Url, wire: &str, mut output: Output<'_>) -> Result<()> {
+    let mut first = true;
+    loop {
+        let next = Instant::now() + Duration::from_secs(1);
+        let body = rest.request(url).await?;
+        let received = Instant::now();
+        let received_ms = now_ms();
+        ensure!(body.len() <= 64 * 1024, "Oversized Bybit snapshot");
+        match &mut output {
+            Output::Direct(sink) => {
+                let row = order_book(&body, wire, received_ms)?;
+                if first {
+                    sink.connected();
+                    first = false;
+                }
+                sink.observe(row, received).await?;
             }
-            sink.observe(row, received).await?;
-            sleep_until(next.into()).await;
+            Output::Ticker(publisher) => {
+                publisher.publish(ticker(&body, wire, received, received_ms)?)
+            }
         }
+        sleep_until(next.into()).await;
     }
 }

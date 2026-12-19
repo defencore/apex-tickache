@@ -1,7 +1,9 @@
 //! Recent per-record timings. Fills in a REST page share a receipt timestamp
 //! but have individual trade timestamps and queue latencies.
 
+mod book;
 use crate::model::Feed;
+pub(crate) use book::BookCheck;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{collections::VecDeque, sync::Mutex, time::Duration};
@@ -17,7 +19,8 @@ struct Sample {
     received_ms: u64,
     source_ms: Option<u64>,
     event_ms: Option<u64>,
-    local: Duration,
+    local_us: u64,
+    book: BookCheck,
 }
 
 pub struct Quality {
@@ -86,12 +89,14 @@ impl Quality {
         source_ms: Option<u64>,
         event_ms: Option<u64>,
         local: Duration,
+        book: BookCheck,
     ) {
         let row = Sample {
             received_ms,
             source_ms,
             event_ms,
-            local,
+            local_us: local.as_micros().min(u128::from(u64::MAX)) as u64,
+            book,
         };
         let mut rows = self.rows.lock().unwrap();
         if rows.len() == CAPACITY {
@@ -126,15 +131,31 @@ impl Quality {
         let now_ms = clock();
         let last = rows.last().copied();
         let since_update_ms = last.map(|r| difference(now_ms, r.received_ms));
-        rows.retain(|r| now_ms.saturating_sub(r.received_ms) < WINDOW_MS);
-
+        // Keep the previous receipt even when the pause before a new sample
+        // crossed the window boundary. Sparse feeds and batches legitimately
+        // have large or zero intervals. They do not imply lost updates.
+        let mut receipt_intervals = Vec::with_capacity(rows.len().saturating_sub(1));
+        let mut book = (feed == Feed::OrderBook).then(book::Report::default);
         let mut ages = Vec::with_capacity(rows.len());
         let mut processing = Vec::new();
         let mut delivery = Vec::new();
         let mut queue = Vec::with_capacity(rows.len());
         let mut negative_deltas = 0_usize;
-        for row in &rows {
-            queue.push(row.local);
+        let mut clock_skew = false;
+        for (index, row) in rows.iter().enumerate() {
+            if now_ms.saturating_sub(row.received_ms) >= WINDOW_MS {
+                continue;
+            }
+            let prior = index.checked_sub(1).map(|i| &rows[i]);
+            clock_skew |= row.received_ms > now_ms;
+            if let Some(prev) = prior {
+                clock_skew |= row.received_ms < prev.received_ms;
+                receipt_intervals.push(difference(row.received_ms, prev.received_ms));
+            }
+            if let Some(report) = &mut book {
+                report.observe(row, prior);
+            }
+            queue.push(row.local_us);
             if let Some(source) = row.source_ms {
                 let age = difference(row.received_ms, source);
                 ages.push(age);
@@ -152,15 +173,14 @@ impl Quality {
             }
         }
 
+        let max_receipt_interval = receipt_intervals.iter().max().copied();
         let trade = feed.is_trade();
         let minimum = if trade { MIN_SAMPLES } else { 5 };
         let last_source = last.and_then(|row| row.source_ms);
         let ages = Summary::from_values(ages);
-        let queue = Summary::from_values(queue).map(|duration| {
-            super::milliseconds(duration.as_micros().min(u128::from(u64::MAX)) as u64)
-        });
+        let queue = Summary::from_values(queue).map(super::milliseconds);
         let limit_ms = if polling { 2000 } else { 500 };
-        let clock_skew = negative_deltas > 0 || rows.iter().any(|r| r.received_ms > now_ms);
+        clock_skew |= negative_deltas > 0;
         let stale = last.is_some_and(|r| now_ms.saturating_sub(r.received_ms) >= IDLE_MS);
         let slow_age = ages.p95.is_some_and(|ms| ms > limit_ms);
         let slow_queue = queue.p999.is_some_and(|ms| ms >= QUEUE_TARGET_MS as f64);
@@ -186,7 +206,7 @@ impl Quality {
                 "idle",
                 "No update received for at least 30 seconds. The market may be quiet.",
             ),
-            "live" if rows.len() < minimum => (
+            "live" if queue.samples < minimum => (
                 "insufficient",
                 if trade {
                     "Waiting for at least 20 trades in the last 60 seconds."
@@ -217,12 +237,12 @@ impl Quality {
             ),
             _ => ("insufficient", "The stream state is unknown."),
         };
-        json!({
+        let mut result = json!({
             "assessment": assessment,
             "reason": reason,
             "window_ms": WINDOW_MS,
             "capacity": CAPACITY,
-            "samples": rows.len(),
+            "samples": queue.samples,
             "server_ms": now_ms,
             (if trade { "since_trade_ms" } else { "since_source_ms" }): last_source.map(|ms| difference(now_ms, ms)),
             "last_received_ms": last.map(|r| r.received_ms),
@@ -235,13 +255,19 @@ impl Quality {
             "exchange_processing_ms": Summary::from_values(processing),
             "delivery_ms": Summary::from_values(delivery),
             "local_queue_ms": queue,
+            "receipt_interval_ms": Summary::from_values(receipt_intervals),
+            "max_receipt_interval_ms": max_receipt_interval,
             "thresholds": {
                 (if trade { "trade_age_p95_ms" } else { "source_age_p95_ms" }): limit_ms,
                 "local_queue_p999_ms": QUEUE_TARGET_MS,
                 "idle_ms": IDLE_MS,
                 "min_samples": minimum
             }
-        })
+        });
+        if let Some(report) = book {
+            result["order_book"] = json!(report);
+        }
+        result
     }
 }
 
@@ -262,7 +288,13 @@ mod tests {
         let trade = frame["data"]["T"].as_u64().unwrap();
         let event = frame["data"]["E"].as_u64().unwrap();
         let elapsed = start.elapsed();
-        quality.record(received, Some(trade), Some(event), elapsed);
+        quality.record(
+            received,
+            Some(trade),
+            Some(event),
+            elapsed,
+            BookCheck::default(),
+        );
         let report = quality.report("live", || received, false, Feed::Trades);
         assert_eq!(report["server_ms"], received);
         assert_eq!(report["since_trade_ms"], received - trade);
@@ -303,6 +335,7 @@ mod tests {
         let start = Instant::now();
         let trades = recorded_trades();
         let latest = trades.last().unwrap().received_ms;
+        let pause_ms = latest - trades[0].received_ms;
         let mut ages = Vec::new();
         for row in trades {
             quality.record(
@@ -310,6 +343,7 @@ mod tests {
                 Some(row.trade_ms),
                 row.event_ms,
                 start.elapsed(),
+                BookCheck::default(),
             );
             if row.received_ms == latest {
                 ages.push(latest - row.trade_ms);
@@ -323,11 +357,88 @@ mod tests {
             ages[ages.len() - 1 - ages.len() / 20]
         );
         assert_eq!(report["delivery_ms"]["samples"], 0);
+        assert!(report.get("order_book").is_none());
+        assert!(pause_ms > WINDOW_MS);
+        assert_eq!(report["max_receipt_interval_ms"], pause_ms);
+        assert_eq!(report["receipt_interval_ms"]["samples"], ages.len());
+        assert_eq!(report["receipt_interval_ms"]["latest"], 0);
         assert!(report["exchange_processing_ms"]["p50"].is_null());
         let idle = quality.report("live", || latest + WINDOW_MS, true, Feed::Trades);
         assert_eq!(idle["samples"], 0);
         assert_eq!(idle["assessment"], "idle");
         assert_eq!(idle["since_update_ms"], WINDOW_MS);
         assert_eq!(idle["last_received_ms"], latest);
+        assert!(idle["max_receipt_interval_ms"].is_null());
+        assert_eq!(idle["receipt_interval_ms"]["samples"], 0);
+    }
+
+    #[test]
+    fn captured_books_report_timestamp_replay_without_inventing_missing_ids() {
+        use crate::model::{MarketData, Observation};
+
+        #[derive(serde::Deserialize)]
+        struct Capture {
+            records: Vec<Observation>,
+        }
+        let captures: Vec<Capture> =
+            serde_json::from_str(include_str!("../../tests/data/market-records.json")).unwrap();
+        let mut checked = 0;
+        for capture in captures {
+            let first = &capture.records[0];
+            if !matches!(first.data, MarketData::OrderBook { .. }) {
+                continue;
+            }
+            let second = &capture.records[1];
+            let quality = Quality::default();
+            let push = |row: &Observation| {
+                let start = Instant::now();
+                row.validate(Feed::OrderBook).unwrap();
+                let book = BookCheck::inspect(&row.data);
+                quality.record(
+                    row.received_ms,
+                    row.source_ms,
+                    row.event_ms,
+                    start.elapsed(),
+                    book,
+                );
+            };
+            let report = || quality.report("live", || second.received_ms, false, Feed::OrderBook);
+            push(first);
+            push(second);
+            let regular = report();
+            assert_eq!(regular["samples"], 2);
+            assert_eq!(regular["receipt_interval_ms"]["samples"], 1);
+            assert_eq!(
+                regular["receipt_interval_ms"]["latest"],
+                second.received_ms - first.received_ms
+            );
+            for field in [
+                "locked",
+                "crossed",
+                "unordered",
+                "missing_side",
+                "source_repeats",
+                "source_regressions",
+            ] {
+                assert_eq!(regular["order_book"][field], 0);
+            }
+
+            // Replay two original observations in reverse order, including
+            // one repeat. Spot books here have no exchange timestamp.
+            push(second);
+            push(first);
+            let replay = report();
+            assert_eq!(replay["samples"], 4);
+            assert_eq!(replay["clock_skew"], true);
+            assert_eq!(
+                replay["receipt_interval_ms"]["latest"],
+                difference(first.received_ms, second.received_ms)
+            );
+            let dated = u64::from(first.source_ms.is_some());
+            assert_eq!(replay["order_book"]["source_repeats"], dated);
+            assert_eq!(replay["order_book"]["source_regressions"], dated);
+            checked += 1;
+        }
+        assert_eq!(checked, 2);
     }
 }

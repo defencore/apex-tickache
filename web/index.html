@@ -24,7 +24,7 @@
         <button data-view="schemas">Data schemas</button>
       </nav>
       <div class="row connection">
-        <span class="dot" id="server">Disconnected</span>
+        <div class="server-info"><span class="dot" id="server">Disconnected</span><span class="sub" id="scope" hidden></span></div>
         <button class="link" id="disconnect" hidden>Disconnect</button>
       </div>
     </div>
@@ -49,7 +49,7 @@
       </form>
       <details>
         <summary>Connection help</summary>
-        <p>Find the token in the service’s <code>data/token</code> file. It stays in this tab until you disconnect or reload.</p>
+        <p>Connect with an admin token from <code>data/token</code> or a read-only token from <code>data/reader-token</code>. The dashboard keeps it in this tab until you disconnect or reload.</p>
         <p>Enter the HTTPS address of the server running Tickache. Choose <strong>Use localhost</strong> if it runs on this computer and allow local network access if prompted.</p>
         <p>For cross-origin access, add <code id="origin"></code> to <code>TICKACHE_ORIGINS</code> on the server.</p>
       </details>
@@ -64,6 +64,7 @@
       </div>
       <p role="alert" class="error" id="problem" hidden></p>
       <p role="alert" class="error" id="storage-alert" hidden></p>
+      <p role="alert" class="error" id="integrity-alert" hidden></p>
       <section id="streams" aria-label="Streams">
         <div class="between toolbar">
           <input id="filter" type="search" aria-label="Filter streams" placeholder="Filter streams" autocomplete="off">
@@ -91,11 +92,21 @@
         <div class="panel monitoring" id="storage" hidden>
           <h2>Storage</h2>
           <div id="storage-metrics"></div>
-          <p class="hint">Totals count data written since each stream’s writer started. Archive writes include replayed data.</p>
+          <p class="hint">The cache limit uses logical size. Disk allocation is sampled separately and includes metadata, temporary files and quarantined data. Write totals reset when a writer starts.</p>
         </div>
-        <div class="panel controls">
+        <div class="panel controls" id="tokens" hidden>
+          <h2>Access tokens</h2>
+          <div class="action"><p>Manage the service and all streams.</p><button id="rotate">Rotate admin token</button></div>
+          <div class="action" id="reader-actions" hidden>
+            <p id="reader-description"></p>
+            <div class="row">
+              <button id="issue-reader">Create reader token</button>
+              <button class="danger" id="revoke-reader" hidden>Revoke</button>
+            </div>
+          </div>
+        </div>
+        <div class="panel controls" id="service-controls" hidden>
           <h2>Service controls</h2>
-          <div class="action"><p>Replace the token for all clients.</p><button id="rotate">Rotate token</button></div>
           <div class="action"><p>Reload the service and reconnect streams.</p><button id="restart">Restart service</button></div>
           <div class="action"><p>Stop collection and the API. Start again on the host.</p><button class="danger" id="stop">Stop service</button></div>
           <div class="action"><p>Delete current and closed snapshots for all streams.</p><button class="danger" id="clear">Clear all data</button></div>
@@ -150,12 +161,12 @@
             <summary>How to connect</summary>
             <ol>
               <li>Use the base URL above. On the server itself, the default is <code>http://127.0.0.1:8787/api/v1</code>. From another machine, use the server’s HTTPS address.</li>
-              <li>Read the token from <code>data/token</code> on the server. Send it in the <code>Authorization: Bearer</code> header. The token grants full access. Keep it out of URLs.</li>
+              <li>Send a token in the <code>Authorization: Bearer</code> header. Use <code>data/reader-token</code> for live data, downloads and monitoring. Admins use <code>data/token</code> and can issue a reader token in <strong>Service → Access tokens</strong>. Keep tokens out of URLs.</li>
               <li>Choose a request below. Use <strong>Send request</strong> to test a read here, or <strong>Copy curl</strong> and paste the command into Bash or zsh. The dashboard uses your connected session automatically.</li>
               <li>Choose <strong>Live records</strong> to follow new events. Supply the last processed cursor to resume. Use the snapshot list to check for closed or revised windows.</li>
               <li>For a snapshot, start with <strong>List streams</strong>, select a stream in <strong>List snapshots</strong>, then use the window’s <code>start_ms</code> to preview or download it. Only closed windows are available.</li>
             </ol>
-            <p>For browser clients on another origin, add that origin to <code>TICKACHE_ORIGINS</code>. A 401 means the token is missing or invalid. Reconnect with the current token after a rotation.</p>
+            <p>For browser clients on another origin, add that origin to <code>TICKACHE_ORIGINS</code>. A 401 means the token is missing or invalid. Reconnect with the current token after a rotation. A 403 means the action requires admin access.</p>
           </details>
         </div>
         <div class="api-layout">
@@ -246,10 +257,14 @@
     </form>
   </dialog>
   <dialog id="rotated" aria-labelledby="rotated-title">
-    <h2 id="rotated-title">Access token replaced</h2>
-    <p>This session uses the new token. Update your other clients before closing this window.</p>
+    <h2 id="rotated-title"></h2>
+    <p id="rotated-message"></p>
     <label for="new-token">New access token</label>
-    <input id="new-token" readonly spellcheck="false" autocomplete="off">
+    <div class="field">
+      <input id="new-token" type="password" readonly spellcheck="false" autocomplete="off">
+      <button type="button" class="link" id="show-new" aria-label="Show token" aria-pressed="false">Show</button>
+    </div>
+    <p id="copy-help" role="status" class="hint" hidden>Clipboard access is unavailable. Choose Show and copy the token manually.</p>
     <div class="end"><button id="copy">Copy token</button><button class="primary" data-close>Done</button></div>
   </dialog>
 </body>

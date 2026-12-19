@@ -26,7 +26,7 @@ cargo build --release --locked
 ./target/release/apex-tickache
 ```
 
-Open [the local console](http://127.0.0.1:8787/) and paste the value printed by `cat data/token` in a second terminal. The first launch generates a random 256-bit bearer token. Its file has mode 0600 on Unix. Keep the entire data directory private. The console holds the token in memory until disconnect or reload.
+Open [the local console](http://127.0.0.1:8787/) and paste the value printed by `cat data/token` in a second terminal. The first launch generates a random 256-bit administrator token. Use a [reader token](#read-only-access) for downstream tools. Its file has mode 0600 on Unix. Keep the entire data directory private. The console holds the token in memory until disconnect or reload.
 
 In **Streams → New stream**, choose **Binance**, **USD-M Futures**, **SOLUSDT**, **Trades**, **15 minutes**, and **48 hours**. Open **Snapshots** to inspect or download closed windows. Select **Manage** in **Streams** for health, latency and queue details.
 
@@ -112,14 +112,14 @@ After connecting to the dashboard, open **API** in the top navigation. Expand **
 - **Create or resume** builds a subscription from the selected exchange’s active pairs and supported feeds. Commands that change the service are copy-only. They take effect when executed in a terminal.
 - **List snapshots** accepts optional UTC dates and a time basis. **Preview records** and **Download file** use actual closed windows from the selected stream. Use **Refresh windows** to see new snapshots after a boundary. Downloads use curl to write a gzip file in the current directory.
 
-[OpenAPI 3.1](docs/openapi.yaml) describes the routes and schemas. All routes under `/api/v1` require the same full-control credential. The dashboard files and `GET /healthz` are public. In a second shell from the repository root, run the following example.
+[OpenAPI 3.1](docs/openapi.yaml) describes the routes and schemas. All routes under `/api/v1` require a bearer token. The examples below use an administrator credential for setup. The dashboard files and `GET /healthz` are public. In a second shell from the repository root, run the following example.
 
 ```sh
 API=http://127.0.0.1:8787/api/v1
 ID=binance-futures-SOLUSDT-trades
 tickache_api() {
   curl --fail-with-body --silent --show-error \
-    --header "Authorization: Bearer $(cat data/token)" "$@"
+    --header @- "$@" < <(printf 'Authorization: Bearer %s\n' "$(cat data/token)")
 }
 
 tickache_api "$API/exchanges"
@@ -173,11 +173,31 @@ tickache_api --output SOLUSDT.ndjson.gz "$API/subscriptions/$ID/download" &&
 | `GET /subscriptions/{id}/snapshots/{start_ms}` | Download a single gzip file |
 | `GET /subscriptions/{id}/download` | Stream matching snapshots as successive gzip members |
 | `DELETE /cache/{id}` or `DELETE /cache` | Delete current and sealed data for one or all streams. Enabled streams resume when storage limits allow |
-| `POST /token` | Return a new token, replace the file and revoke the previous credential |
+| `POST /token` | Rotate the administrator token and close its live readers |
+| `POST /reader-token` | Create or rotate one read-only token for downstream tools |
+| `DELETE /reader-token` | Revoke the reader token and close its live readers |
 | `POST /service/restart` | Drain, reload persistent state and recreate the server runtime in the same process |
 | `POST /service/stop` | Flush and exit successfully. Start the process externally to bring it back |
 
 Use a positive interval in whole minutes dividing 1,440, and a retention of 1–720 whole hours covering at least one window. The service caps the requested history at 10,000 snapshots per stream and 32 saved streams. An identical active subscription is idempotent. Pause to change retention. Clear stored data before changing the interval. Lowering retention can immediately expire data.
+
+### Read-only access
+
+The administrator credential in `data/token` controls the recorder. To provision a consumer, open **Service → Access tokens** and choose **Create reader token**, or run the following in Bash or zsh after defining the helper above. The example discards the secret in the HTTP response. The recorder writes it to `data/reader-token` with mode 0600 on Unix.
+
+```sh
+tickache_api --request POST --output /dev/null "$API/reader-token"
+tickache_read() {
+  printf 'Authorization: Bearer %s\n' "$(cat data/reader-token)" |
+    curl --fail-with-body --silent --show-error --header @- "$@"
+}
+tickache_read "$API/status"
+tickache_read --no-buffer "$API/subscriptions/$ID/live?limit=5"
+```
+
+Use `tickache_read` for the data retrieval examples below. A reader can use GET and HEAD across all streams, including service metrics, live data and downloads. Writes return HTTP 403. Missing, invalid or revoked credentials return HTTP 401. Check `role` and `reader_token_enabled` in `GET /status`.
+
+The reader credential is optional and disabled on first start. A second POST replaces it for **every** reader. To revoke it, use `tickache_api --request DELETE "$API/reader-token"`. Rotating either credential closes live connections authenticated with that credential. The other role keeps its current token. Keep both files private and send the reader credential to consumers through a secret manager.
 
 ### Time units
 
@@ -285,7 +305,7 @@ Open **Streams → Manage** for progress and **Snapshots → Coverage** for each
 | MEXC Spot trades | `none` | REST history lacks the matching WebSocket trade ID. |
 | OKX aggregates and all observation feeds | `none` | Public individual fills cannot reconstruct the original groups or observations. |
 
-**Binance** checks skipped IDs during collection and on startup. The worker can prefetch up to 4,000 missing rows in memory per active window. Closed archives are checked and repaired in bounded batches. The worker retries unavailable ranges with backoff while the stream remains enabled and the archive is retained. Exchange exclusions and rate limits can leave gaps.
+**Binance** checks skipped IDs during collection and on startup. A new gap wakes the recovery worker immediately. It can prefetch up to 4,000 missing rows per active window. The writer syncs the journal containing the gap and atomically publishes a checksummed LZ4 recovery file. After a restart the worker validates that file against its stream and window, then merges only IDs still missing. The public history for individual USD-M Futures trades is short, so a fetch can still arrive too late. Closed archives are checked and repaired in bounded batches. The worker retries unavailable ranges with backoff while the stream remains enabled and the archive is retained. Exchange exclusions and rate limits can leave gaps.
 
 **Paged and recent recovery** use the last accepted trade before a disconnect or service restart and the first new trade after it. The recovery worker checks history immediately and saves the response next to the journal until the window closes. It compares native `(trade_ms, id)` keys in the affected and preceding archives and preserves the original order of simultaneous fills. A deliberate pause starts a new capture period for these streams. An initial subscription has no earlier boundary and never downloads pre-subscription history.
 
@@ -372,15 +392,39 @@ curl -i -X OPTIONS http://127.0.0.1:8787/api/v1/status \
 
 The async runtime uses two worker threads. Each saved subscription has an independent disk writer and a bounded queue of 2,048 messages. A full queue slows the producer. Process CPU counts 100% per occupied logical core. Host CPU is measured across cores.
 
+On Bitget, Gate.io, MEXC and Bybit, Mark Price and Open Interest on the same instrument share a ticker source. The first reader starts the connection or polling loop and the last reader releases it. Each subscriber receives the original timestamps and has an independent 32-update buffer. A reader that falls behind reconnects and reports the interruption. Pausing one stream leaves the other running.
+
 Each adapter checks socket or HTTP timeouts. The supervisor reconnects with exponential backoff and jitter up to about a minute. An exchange outage appears as `retrying` in status. Local health checks monitor the runtime, control plane and writer heartbeats. Under systemd, a local stall or failed writer withholds watchdog notifications so the manager can restart the process. Investigate repeated failures, especially disk exhaustion, before restarting again.
 
 ### Writes and recovery
 
-The writer batches records up to 8 KiB or roughly one second. Larger records form their own batch. Each batch feeds the gzip archive and a recovery journal in `current/trades.atj`. Each journal block has checksums and uses LZ4 when it reduces the size. At a window boundary the writer syncs the files, publishes the directory atomically and removes the journal. Downloads remain gzip-compressed JSON Lines.
+The writer batches records up to 8 KiB or roughly one second. Larger records form their own batch. Each batch feeds the gzip archive and a recovery journal in `current/trades.atj`. Each journal block carries its own codec and checksums. The writer stores the original bytes when compression would increase the size. At a window boundary the writer syncs the files, publishes the directory atomically and removes the journal. Downloads remain gzip-compressed JSON Lines.
 
 In a local release build, replaying 8,829 recorded Binance Futures SOLUSDT aggregate trades across five 15-minute windows reduced journal output from 1,723,937 to 459,330 bytes. The gzip files were byte-identical at 250,699 bytes total. Combined journal and archive output fell 64%. These are logical file sizes for one capture. Physical disk writes depend on the filesystem, and savings vary with feed type and activity.
 
-A graceful stop syncs the journal. A crash can lose queued or unsynced records. On restart the writer replays complete blocks and trims an incomplete final block. A checksum failure, malformed complete record or inconsistent archive stops startup for inspection. Existing `current/trades.jsonl` journals stay in their original format until the window closes. **Before downgrading**, pause the streams and let the current windows close. Verify that no `current/trades.atj` files remain before starting an older binary.
+A graceful stop syncs the journal. A crash can lose queued or unsynced records. On restart the writer replays complete blocks and trims an incomplete final block. A checksum failure or malformed complete record in an **active** journal stops startup for inspection. Existing `current/trades.jsonl` journals keep their original format until the window closes.
+
+| Environment variable | Default | Effect |
+| --- | --- | --- |
+| `TICKACHE_JOURNAL_SYNC_MS` | `5000` | Sync dirty journals on writer ticks after this interval. Accepts 1000–3600000 ms, or 0 to disable periodic sync. Publication, staging and shutdown still force sync. |
+| `TICKACHE_JOURNAL_CODEC` | `lz4` | Use `lz4` for low CPU overhead or `zstd` for Zstandard level 1. One open journal can contain both block types across a restart. |
+| `TICKACHE_COMPACT_SNAPSHOTS` | `0` | Set to `1` to pack eligible new windows into one file and save small-file allocation overhead. |
+
+Writer ticks run roughly once per second. The sync interval is a target. A stalled disk or a backlog can delay it. A live event remains provisional until its window is published and reconciled.
+
+A compact `snapshot.atc` contains the original gzip member followed by a bounded JSON index, a CRC32 of that index, its length and the `ATC1` signature. Windows with missing IDs or pending history checks keep separate archives and metadata for atomic revisions. The service reads both layouts automatically. Existing closed archives keep their layout. Public download lengths, SHA-256 values and ETags cover the gzip member alone. Use the API to export data. A raw `.atc` file includes internal metadata after the member.
+
+In one Mac comparison, the same 3,507 real SOLUSDT aggregate trades filled 30 one-minute windows. Standard storage used 60 files and 288 KiB of file allocation. Compact storage used 30 files and 168 KiB, a 41.7% saving on that volume. All 30 gzip downloads were byte-identical. Logical file sizes increased by 12 bytes per packed window. Filesystem block size, feed intensity and window length affect the result.
+
+**Before downgrading**, disable compact output and Zstandard, export any data you need and wait for incompatible archives and staged recovery files to expire. Pause and let open windows close. Older binaries cannot read `.atc` files or ATJ2 journal frames. Keep a backup if the data must survive a downgrade.
+
+### Integrity and quarantine
+
+The writer validates the index and file size of each closed window at startup. A background task checks SHA-256 or the gzip CRC for older archives without a digest. It begins with the newest window and sweeps backwards, checking one window per stream about every five seconds. Checks share a read budget of roughly 16 MiB/s across all streams. Consumers should verify each download before committing it because checks are asynchronous.
+
+When the service finds a damaged closed window, it withdraws that window and isolates the folder under `streams/<id>/.quarantine/`. Check `integrity.quarantined_windows`, `last_quarantined_start_ms`, `last_reason`, `verified_windows`, `last_verified_start_ms` and `check_errors` for each stream. A failed check due to a temporary I/O error is retried on a later pass. A window can disappear from the manifest, so consumers should reconcile their saved copies and coverage. Numeric gap counts alone cannot establish complete history.
+
+**Quarantined files survive retention and cache clears.** Keep the evidence until you have inspected the damage and recovered any required copies. Monitor free disk space, especially on a small volume.
 
 ### Storage limits
 
@@ -404,7 +448,13 @@ Open **Streams → Manage → Performance and data quality** or inspect each str
 | `compression_ratio` | Total uncompressed bytes divided by gzip bytes for windows sealed since the writer opened |
 | `last_flush_ms`, `last_seal_ms` | Latest batch write and snapshot publication durations |
 | `peak_queue_depth` | Largest queue depth observed by the writer |
-| `journal_format` | `lz4`, `legacy` or null when no window is open |
+| `journal_format` | Active write format, either `lz4`, `zstd`, `legacy` or null without an open window |
+| `journal_sync_ms`, `journal_codec`, `compact_snapshots` | Current writer settings |
+| `journal_synced_bytes` | Bytes written and synced in the active journal since opening it. Excludes replayed bytes and resets on rotation |
+| `allocated_bytes`, `quarantine_bytes` | Filesystem allocation of stream files on Unix, including metadata and staging. The quarantine amount is part of the total. Directory blocks are excluded. |
+| `allocation_sample_ms` | UTC completion time of the last background size scan. Values can be null while unavailable. Scans run about once a minute. |
+
+The cache limit continues to use logical bytes. Set `TICKACHE_MIN_FREE_BYTES` for a volume-level reserve that also accounts for quarantine, other files and filesystem overhead.
 
 ### Interpreting live delay
 
@@ -422,6 +472,8 @@ Open **Streams → Manage → Performance and data quality**. The panel refreshe
 **Healthy** requires at least 20 trades or 5 other market updates, a receipt in the last 30 seconds, source-to-receipt p95 at most 500 ms on WebSockets or 2,000 ms for REST polling, and local p99.9 below 2 ms. These are operational defaults. Use your own maximum acceptable trade age when deciding whether a feed fits a strategy. **Idle** can also mean a quiet market. Negative differences trigger **Clock skew**. Keep the server clock synchronized. Timestamps alone cannot isolate one-way network latency.
 
 For market records, the API uses `last_source_ms`, `since_source_ms`, `source_age_ms` and `source_age_p999_ms` in place of their trade equivalents. **No timestamp** means only local receipt and queue measurements are available. Source age can reflect exchange publication cadence and snapshot age even on a fast connection.
+
+The `receipt_interval_ms` distribution and `max_receipt_interval_ms` show the spacing of consecutive receipts, including batches with zero spacing. A long interval can reflect a quiet market. For order books, `quality.order_book` counts unordered levels, locked or crossed best prices, missing sides, repeated source timestamps and source time regressions. The service retains the original levels. These diagnostics do not assume consecutive exchange update IDs or synthesize missing data.
 
 **The 2 ms p99.9 target measures local admission latency.** Timing begins when a complete WebSocket message or REST response body is available and ends when the decoded row enters the writer queue, including any queue wait. A REST page shares one starting timestamp. `receive_p999_ms` covers accepted rows since startup, in milliseconds with up to three decimal places. `trade_age_p999_ms` estimates receipt time minus exchange trade time and includes polling, network delay and clock skew. Keep the server clock synchronized. Neither metric measures durable publication time.
 
@@ -444,6 +496,8 @@ cargo test --release --locked --bin apex-tickache -- --ignored --test-threads=1
 ```
 
 Offline tests use [recorded production data](tests/data/README.md). Network tests use temporary data directories and need access to the public endpoints. The service tests also bind private loopback listeners. The `live_public_` checks subscribe to every advertised feed on both markets and wait for a UTC minute boundary. Liquidation archives are checked only when events arrive. Replace `live_public_` with a single test name such as `live_public_gate` to isolate one exchange.
+
+A 62-second release check on macOS used 12 BTCUSDT streams across Binance and Bybit, four live readers and 12 verified archive downloads. With compact snapshots and LZ4 journals, 3,811 records reached the queues at a local p99.9 of 0.068 ms. Peak sampled process memory was 29.3 MiB and the largest observed queue depth was 73 out of 2,048. This run measured local admission under that particular workload.
 
 Benchmark on the intended VPS with representative subscriptions, concurrent downloads and full snapshot rotations. A brief local check cannot establish a production percentile.
 

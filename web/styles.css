@@ -70,6 +70,8 @@ nav button { height: 64px; border-radius: 0; border-bottom: 2px solid transparen
 nav button:hover, nav button[aria-current] { background: transparent; color: var(--accent); }
 nav button[aria-current] { border-color: currentColor; font-weight: 600; }
 .connection { margin-left: auto; min-width: 0; gap: 18px; font-size: 13px; }
+.server-info { min-width: 0; }
+#scope { display: block; font-size: 12px; padding-left: 14px; }
 .connection .link, #gateway .link, #browse { font-size: 13px; }
 .dot { color: var(--muted); gap: 7px; overflow-wrap: anywhere; }
 .dot::before { content: ""; background: currentColor; width: 7px; height: 7px; border-radius: 50%; flex: none; }
@@ -118,6 +120,8 @@ tbody tr:hover { background: #f9fbfd; }
 .action { padding: 14px 22px; gap: 22px; border-top: 1px solid var(--line); }
 .action p { font-size: 14px; }
 .action button { min-width: 142px; }
+#reader-actions .row { flex-wrap: wrap; justify-content: flex-end; }
+#revoke-reader { min-width: auto; }
 dl { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 0 32px; font-size: 14px; }
 dl div { padding: 10px 0; border-top: 1px solid var(--line); display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 dt { color: var(--muted); }
@@ -203,6 +207,7 @@ pre { font: 13px/1.6 var(--mono); padding: 14px; background: var(--bg); overflow
   .two { gap: 10px; }
   #settings .two:has(#exchange) { grid-template-columns: 1fr; }
   .action { flex-direction: column; align-items: stretch; }
+  #reader-actions button { flex: 1 1 auto; }
   .end button { padding-inline: 10px; }
 }
 
