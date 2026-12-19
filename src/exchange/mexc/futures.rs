@@ -1,0 +1,203 @@
+//! USDT linear contracts. The native deal ID is shared by push.deal and
+//! /contract/deals, but IDs can jump even in a complete capture.
+use super::{
+    Feed, Instant, Instruments, Market, MarketData, Observation, Pairs, Print, Result, Sink, Trade,
+    TradeId, decimal, epoch_ms,
+};
+use anyhow::{Context, ensure};
+use serde::{Deserialize, de::IgnoredAny};
+use serde_json::value::RawValue;
+
+#[derive(Deserialize)]
+struct Response<T> {
+    success: bool,
+    code: u32,
+    data: T,
+}
+
+fn response<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T> {
+    let r: Response<T> = serde_json::from_slice(body)?;
+    ensure!(
+        r.success && r.code == 0,
+        "MEXC perpetual market request failed"
+    );
+    Ok(r.data)
+}
+
+pub(super) fn pairs(body: &[u8]) -> Result<Instruments> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Contract {
+        symbol: String,
+        base_coin: String,
+        quote_coin: String,
+        settle_coin: String,
+        future_type: u8,
+        state: u8,
+        is_hidden: bool,
+        api_allowed: bool,
+    }
+    let mut pairs = Pairs::default();
+    for c in response::<Vec<Contract>>(body)? {
+        if c.future_type == 1
+            && c.state == 0
+            && !c.is_hidden
+            && c.api_allowed
+            && c.quote_coin == "USDT"
+            && c.settle_coin == "USDT"
+        {
+            pairs.add(&c.base_coin, &c.quote_coin, &c.symbol);
+        }
+    }
+    Ok(pairs.finish())
+}
+
+#[derive(Deserialize)]
+struct Deal<'a> {
+    i: String,
+    #[serde(borrow)]
+    p: &'a RawValue,
+    v: &'a RawValue,
+    #[serde(rename = "T")]
+    side: i32,
+    t: u64,
+}
+
+impl Deal<'_> {
+    fn trade(self, received_ms: u64, sent: Option<u64>) -> Result<Trade> {
+        let raw = Print {
+            id: self.i,
+            price: decimal(self.p.get())?,
+            quantity: decimal(self.v.get())?,
+            side: self.side,
+            time: self.t,
+        };
+        raw.trade(Market::Futures, received_ms, sent, sent.is_none())
+    }
+}
+
+pub(super) fn history(body: &[u8], received_ms: u64) -> Result<Vec<Trade>> {
+    ensure!(body.len() <= 128 << 10, "Oversized MEXC trade history");
+    let rows = response::<Vec<Deal<'_>>>(body)?;
+    ensure!(
+        rows.len() <= 100 && rows.windows(2).all(|w| w[0].t >= w[1].t),
+        "Invalid MEXC recent trade page"
+    );
+    rows.into_iter()
+        .map(|d| d.trade(received_ms, None))
+        .collect()
+}
+
+#[derive(Deserialize)]
+pub(super) struct Frame<'a> {
+    pub channel: &'a str,
+    symbol: Option<&'a str>,
+    ts: u64,
+    #[serde(borrow)]
+    data: Option<&'a RawValue>,
+}
+
+type Level<'a> = (&'a RawValue, &'a RawValue, IgnoredAny);
+#[derive(Deserialize)]
+struct Book<'a> {
+    #[serde(borrow)]
+    bids: Vec<Level<'a>>,
+    asks: Vec<Level<'a>>,
+    version: u64,
+    cts: Option<u64>,
+}
+
+fn levels(rows: Vec<Level<'_>>) -> Result<Vec<[String; 2]>> {
+    ensure!(rows.len() <= 5, "Oversized MEXC perpetual order book");
+    rows.into_iter()
+        .map(|(price, quantity, _)| Ok([decimal(price.get())?, decimal(quantity.get())?]))
+        .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Ticker<'a> {
+    symbol: &'a str,
+    timestamp: u64,
+    #[serde(borrow)]
+    hold_vol: &'a RawValue,
+    fair_price: &'a RawValue,
+    index_price: Option<&'a RawValue>,
+    funding_rate: Option<&'a RawValue>,
+}
+
+impl Frame<'_> {
+    pub fn confirmed(&self) -> bool {
+        self.data.is_some_and(|data| data.get() == r#""success""#)
+    }
+
+    pub async fn publish(
+        self,
+        wire: &str,
+        feed: Feed,
+        received: Instant,
+        received_ms: u64,
+        sink: &mut Sink,
+    ) -> Result<()> {
+        ensure!(
+            self.symbol == Some(wire),
+            "Unexpected MEXC perpetual symbol"
+        );
+        let sent = epoch_ms(self.ts)?;
+        let data = self.data.context("Missing MEXC perpetual data")?.get();
+        if feed == Feed::Trades {
+            let rows: Vec<Deal<'_>> = serde_json::from_str(data)?;
+            // The socket and REST both return each batch newest first.
+            for row in rows.into_iter().rev() {
+                sink.push(row.trade(received_ms, Some(sent))?, received)
+                    .await?;
+            }
+            return Ok(());
+        }
+        let (id, source, data) = if feed == Feed::OrderBook {
+            let book: Book<'_> = serde_json::from_str(data)?;
+            let source = book.cts.filter(|t| *t != 0).map(epoch_ms).transpose()?;
+            (
+                TradeId::Text(book.version.to_string()),
+                source,
+                MarketData::OrderBook {
+                    bids: levels(book.bids)?,
+                    asks: levels(book.asks)?,
+                    quantity_unit: "contracts".into(),
+                },
+            )
+        } else {
+            let ticker: Ticker<'_> = serde_json::from_str(data)?;
+            ensure!(ticker.symbol == wire, "Unexpected MEXC ticker symbol");
+            let observation = if feed == Feed::OpenInterest {
+                MarketData::OpenInterest {
+                    open_interest: decimal(ticker.hold_vol.get())?,
+                    quantity_unit: "contracts".into(),
+                }
+            } else {
+                MarketData::MarkPrice {
+                    mark_price: decimal(ticker.fair_price.get())?,
+                    index_price: ticker.index_price.map(|v| decimal(v.get())).transpose()?,
+                    funding_rate: ticker.funding_rate.map(|v| decimal(v.get())).transpose()?,
+                    next_funding_ms: None,
+                }
+            };
+            (
+                TradeId::Absent,
+                Some(epoch_ms(ticker.timestamp)?),
+                observation,
+            )
+        };
+        sink.observe(
+            Observation {
+                id,
+                source_ms: Some(source.unwrap_or(sent)),
+                event_ms: source.map(|_| sent),
+                received_ms,
+                data,
+            },
+            received,
+        )
+        .await
+    }
+}

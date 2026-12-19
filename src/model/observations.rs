@@ -71,9 +71,13 @@ pub enum MarketData {
     },
 }
 
-fn unit(value: &str) -> Result<()> {
+fn unit(feed: Feed, value: &str) -> Result<()> {
     ensure!(
-        matches!(value, "base" | "contracts"),
+        matches!(value, "base" | "contracts")
+            || matches!(
+                (feed, value),
+                (Feed::Liquidations, "quote") | (Feed::OpenInterest, "unspecified")
+            ),
         "Invalid quantity unit"
     );
     Ok(())
@@ -102,7 +106,7 @@ impl Observation {
                     check_amount(price)?;
                     check_amount(quantity)?;
                 }
-                unit(quantity_unit)
+                unit(feed, quantity_unit)
             }
             (
                 MarketData::Liquidations {
@@ -123,7 +127,7 @@ impl Observation {
                 ensure!(
                     matches!(
                         price_type.as_str(),
-                        "order" | "bankruptcy" | "liquidation_mark"
+                        "order" | "bankruptcy" | "liquidation_mark" | "liquidation"
                     ),
                     "Unknown liquidation price type"
                 );
@@ -132,7 +136,7 @@ impl Observation {
                 for value in average_price.iter().chain(filled_quantity) {
                     check_amount(value)?;
                 }
-                unit(quantity_unit)
+                unit(feed, quantity_unit)
             }
             (
                 MarketData::OpenInterest {
@@ -142,7 +146,7 @@ impl Observation {
                 Feed::OpenInterest,
             ) => {
                 check_amount(open_interest)?;
-                unit(quantity_unit)
+                unit(feed, quantity_unit)
             }
             (
                 MarketData::MarkPrice {

@@ -147,7 +147,7 @@ async fn fetch(
     if gap.before.trade_ms > gap.after.trade_ms {
         return Ok(History::new(gap));
     }
-    if adapter.history_mode(cfg.feed) == HistoryMode::Paged {
+    if adapter.history_mode(cfg.market, cfg.feed) == HistoryMode::Paged {
         return paged(adapter, cfg, gap).await;
     }
     // The public page may trail the socket very briefly. A missing boundary

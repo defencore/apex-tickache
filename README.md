@@ -1,6 +1,6 @@
 # APEX Tickache
 
-A Rust service for caching trades, order books, liquidation reports, open interest and mark prices from Binance, Bybit, OKX and Hyperliquid on a small VPS. One binary serves a REST API and a browser dashboard. The [hosted dashboard](https://apex.tickache.defencore.com/) connects directly to the API address you select. All market data comes from live public endpoints. No exchange credentials are needed.
+A Rust service for caching trades, order books, liquidation reports, open interest and mark prices from [ten exchanges](#exchanges-and-feeds) on a small VPS. One binary serves a REST API and a browser dashboard. The [hosted dashboard](https://apex.tickache.defencore.com/) connects directly to the API address you select. All market data comes from live public endpoints. No exchange credentials are needed.
 
 ## How it works
 
@@ -12,7 +12,7 @@ To edit the diagram, open [service-flow.drawio.png](docs/service-flow.drawio.png
 
 For a **15-minute SOLUSDT stream**, a record received at 12:14:59.999 UTC belongs to the 12:00–12:15 window. At 12:15:00 the next window starts. The writer finishes and syncs the previous archive before publishing it. With 48-hour retention, clients can retrieve up to 192 closed windows.
 
-- **Recovery.** The stream supervisor reconnects interrupted feeds. Background workers request missing Binance IDs and check interrupted Bybit, OKX and Hyperliquid trade streams against exchange history. The writer can [publish a repaired snapshot](#automatic-trade-recovery) after the window closes.
+- **Recovery.** The stream supervisor reconnects interrupted feeds. Background workers request missing Binance IDs and check interrupted trade streams against compatible public history where available. The writer can [publish a repaired snapshot](#automatic-trade-recovery) after the window closes.
 - **Monitoring.** The [timing report](#interpreting-live-delay) separates exchange data age from local queue delay. On Linux, the optional systemd watchdog can restart the service if the runtime or a writer stalls.
 
 ## Run locally
@@ -38,13 +38,25 @@ Every adapter lists active Spot pairs and perpetual contracts. Set `market` to `
 | `bybit` | Linear perpetuals | V5 WebSocket `publicTrade` | Unavailable |
 | `okx` | Perpetual swaps | Business WebSocket `trades-all` | Public WebSocket `trades` |
 | `hyperliquid` | Default perpetual DEX | Mainnet WebSocket `trades` | Unavailable |
+| `bitget` | USDT perpetuals | V3 WebSocket `publicTrade` | Unavailable |
+| `bingx` | USDT perpetuals | WebSocket `trade` | Unavailable |
+| `gate` (Gate.io) | USDT perpetuals | V4 WebSocket `spot.trades` and `futures.trades` | Unavailable |
+| `htx` | USDT perpetuals | WebSocket `trade.detail` | Unavailable |
+| `kucoin` | USDT perpetuals | WebSocket `/market/match` and `/contractMarket/execution` | Unavailable |
+| `mexc` | USDT perpetuals | Spot Protobuf `aggre.deals` and Futures JSON `deal` over WebSocket | Unavailable |
 
 The service refreshes each market catalog on demand after five minutes. It accepts `btc-usdt`, `btc/usdt` and `btc_usdt` as `BTCUSDT`. Each adapter maps that canonical name back to its native instrument. Only supported ASCII pairs with an unambiguous mapping are offered. The service keeps quote currencies distinct. A symbol ending in USDC does not become USDT.
+
+Use `BTCUSDT` for KuCoin's `BTC-USDT` Spot pair and `XBTUSDTM` perpetual. For Gate.io, `/pairs` and `/subscriptions` accept `gate`, `gate.io` or `gateio` as the exchange. The API returns `gate` and uses it in stream IDs such as `gate-futures-BTCUSDT-trades`.
 
 - **Binance** polls individual USDⓈ-M fills about once per second. It requests overlapping pages, retries possibly truncated pages with up to 1,000 rows and deduplicates by ID. Up to four enabled raw Futures streams share a five-request-per-second budget. Insurance fund and ADL trades are excluded upstream. A burst or outage longer than the recent-trade page can leave gaps. Binance Spot and aggregate feeds use WebSockets.
 - **Bybit** uses Spot and linear market catalogs, including pagination for linear instruments. It uses the native symbol from each catalog to subscribe. Individual trade IDs can be long strings or UUIDs.
 - **OKX** maps `BTC-USDT` and `BTC-USDT-SWAP` to `BTCUSDT` under separate markets. Swap quantities are counts of contracts. Use OKX instrument specifications for any conversion to base or quote currency.
 - **Hyperliquid** labels the default BTC perpetual `BTCUSD`. USD is a contract naming convention. Spot symbols use the actual token names from `spotMeta`, such as `HYPEUSDC` and `UBTCUSDC`. The adapter maps them to exchange coin names and indices. Other perpetual DEXs are outside this adapter. Order books share a REST budget. Each other enabled stream uses one socket. The service caps Hyperliquid at ten enabled streams and spaces connection attempts by at least 2.1 seconds. Other programs sharing the public IP consume the same upstream budget.
+- **KuCoin** obtains a temporary public WebSocket token automatically.
+- **MEXC** Spot sends 50 ms batches. The adapter stores each trade with its own match ID.
+
+When starting several streams at once, allow for the minimum interval between WebSocket connection attempts on each exchange. This is 250 ms for Gate.io, 350 ms for BingX and HTX, 500 ms for KuCoin and MEXC, and 1,100 ms for Bitget.
 
 A WebSocket reconnect can miss trades. The service marks known interruptions and never invents missing fills. An aggregate may contain multiple executions. Choose `trades` for an archive of individual executions.
 
@@ -54,16 +66,24 @@ Exchange references include [Binance Spot](https://github.com/binance/binance-sp
 
 Select **Streams → New stream → Feed**. Add a separate subscription for each pair and feed. Every stream has independent UTC windows and retention. A 15-minute window groups all samples received in that period into one file. The sampling cadence depends on the feed.
 
-| API feed | Markets | Binance | Bybit | OKX | Hyperliquid |
-| --- | --- | --- | --- | --- | --- |
-| `order_book` | Spot and Futures | Partial depth, 1 s Spot and 500 ms Futures | REST, about 1 s | `books5` on change | REST `l2Book`, about 1 s |
-| `liquidations` | Futures | `forceOrder` | `allLiquidation` | `liquidation-orders` | Unavailable |
-| `open_interest` | Futures | REST, about 5 s | REST ticker, about 1 s | `open-interest` | `activeAssetCtx` |
-| `mark_price` | Futures | `markPrice@1s` | REST ticker, about 1 s | `mark-price` | `activeAssetCtx` |
+Order books cover both Spot and Futures. Liquidations, open interest and mark prices are Futures only. Sources use WebSockets unless marked REST.
 
-Order books contain **up to five best levels per side**. Each sample stands alone. Changes between samples and deeper levels cannot be reconstructed. Bybit and Hyperliquid polling is paced across streams. The Hyperliquid adapter issues at most eight book requests per second in total. Binance allows up to twelve concurrent open interest streams in this service.
+| Exchange | `order_book` | `liquidations` | `open_interest` | `mark_price` |
+| --- | --- | --- | --- | --- |
+| Binance | Partial depth, 1 s Spot and 500 ms Futures | `forceOrder` | REST, about 5 s | `markPrice@1s` |
+| Bybit | REST, about 1 s | `allLiquidation` | REST ticker, about 1 s | REST ticker, about 1 s |
+| OKX | `books5` on change | `liquidation-orders` | `open-interest` | `mark-price` |
+| Hyperliquid | REST `l2Book`, about 1 s | Unavailable | `activeAssetCtx` | `activeAssetCtx` |
+| Bitget | `books5` | `liquidation` | `ticker` | `ticker` |
+| BingX | `depth5` | Unavailable | REST, about 5 s | `markPrice` |
+| Gate.io | `order_book` | `public_liquidates` | `tickers` | `tickers` |
+| HTX | Spot `mbp.refresh.5`, Futures `depth.step6` | `liquidation_orders` | REST, about 5 s | Latest close of `mark_price.1min` |
+| KuCoin | `level2Depth5` | Unavailable | REST, about 5 s | `mark.index.price` |
+| MEXC | Spot `limit.depth`, Futures `depth.full` | Unavailable | `ticker` hold volume | `ticker` fair price |
 
-Liquidations appear only when the exchange reports an event. Empty windows produce no archive. Binance reports at most the largest liquidation order per symbol per second. OKX publishes a subset of reports. This data cannot establish a complete count. The dashboard shows **Waiting** during quiet periods. Order books, liquidations, mark prices and open interest are observations. The service never invents historical observations between samples.
+Order books contain **up to five best levels per side**. Each sample stands alone. Changes between samples and deeper levels cannot be reconstructed. Bybit and Hyperliquid polling is paced across streams. The Hyperliquid adapter issues at most eight book requests per second in total. The service caps concurrent open interest streams at 12 for Binance, 5 for BingX and 16 for KuCoin. BingX shares one open interest request per second across streams.
+
+Liquidations appear only when the exchange reports an event. Empty windows produce no archive. Binance reports at most the largest liquidation order per symbol per second. Bitget reports at most one event per symbol and position side per second. OKX publishes a subset of reports. This data cannot establish a complete count. The dashboard shows **Waiting** during quiet periods. Order books, liquidations, mark prices and open interest are observations. The service never invents historical observations between samples.
 
 For source details see [Binance liquidation snapshots](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/market), [Bybit liquidations](https://bybit-exchange.github.io/docs/v5/websocket/public/all-liquidation), [Bybit books](https://bybit-exchange.github.io/docs/v5/market/orderbook), [OKX liquidation orders](https://www.okx.com/docs-v5/en/#public-data-websocket-liquidation-orders-channel) and [Hyperliquid book snapshots](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint).
 
@@ -90,6 +110,8 @@ tickache_api "$API/exchanges"
 tickache_api "$API/pairs?exchange=bybit&market=spot"
 tickache_api "$API/pairs?exchange=okx&market=futures"
 tickache_api "$API/pairs?exchange=hyperliquid&market=futures"
+tickache_api "$API/pairs?exchange=gate&market=spot"
+tickache_api "$API/pairs?exchange=kucoin&market=futures"
 tickache_api "$API/pairs?exchange=binance&market=futures"
 tickache_api --json '{
   "exchange": "binance",
@@ -161,9 +183,11 @@ Both list and bulk download accept optional Unix milliseconds `?from_ms=...&to_m
 Trade manifests retain `schema_version: 1` with a `trades` preview array. Other manifests use `schema_version: 2` and a `records` preview array. Each new row includes `feed`, `id`, `source_ms`, `event_ms`, and `received_ms`. Unknown IDs and timestamps are null. The source time is the venue's data timestamp or the message timestamp when that is the only time supplied. Bybit REST tickers use the response timestamp. Binance Spot partial books and Hyperliquid asset contexts provide no source time. Separate publication time appears in `event_ms` when available.
 
 - `order_book` has `bids` and `asks` arrays of decimal-string pairs `[price, quantity]`, best first. Native update IDs can repeat or jump. A repeated snapshot is a new observation.
-- `liquidations` uses `side` for the liquidation order direction. Bybit's closed-position side is inverted. The `price_type` field distinguishes Binance order price, Bybit bankruptcy price and OKX liquidation mark. Binance preserves original `quantity`, optional `average_price` and `filled_quantity`. Bybit reports the executed quantity.
-- `open_interest` contains the exchange's decimal-string position size. For books, liquidation reports and open interest, read `quantity_unit` before comparing markets. OKX swaps use contracts. Other feeds use base units.
+- `liquidations` uses `side` for the liquidation order direction. The adapter inverts the closed-position side on Bybit and Bitget. The `price_type` is `order` for Binance and Gate.io, `bankruptcy` for Bybit and HTX, `liquidation_mark` for OKX and `liquidation` for Bitget. Binance preserves original `quantity`, optional `average_price` and `filled_quantity`. Bybit reports the executed quantity.
+- `open_interest` contains the exchange's decimal-string position size. Gate.io preserves the ticker's `total_size` across both sides. BingX supplies no unit, so the record carries `quantity_unit: "unspecified"`.
 - `mark_price` can include `index_price`, `funding_rate` as a decimal fraction and the future `next_funding_ms` where supplied. Hyperliquid uses its oracle price for `index_price`.
+
+Read `quantity_unit` before comparing books, liquidation reports or open interest. Spot books use `base`. OKX, Gate.io, HTX, KuCoin and MEXC Futures use `contracts`, which can be fractional on Gate.io. Bitget liquidation amounts use `quote` (USDT). Other sizes use `base` unless marked `unspecified`. Use the instrument's contract multiplier for conversions.
 
 ### Automatic trade recovery
 
@@ -172,14 +196,18 @@ Open **Streams → Manage** for progress and **Snapshots → Coverage** for each
 | Feed | Mode | Source and limits |
 | --- | --- | --- |
 | Binance trades and aggregates | `sequential` | Gaps between increasing IDs. Spot trades and aggregates on both markets support lookup by ID. USDⓈ-M individual trades have a recent tail of up to 1,000 public fills. |
-| OKX individual trades | `paged` | Older fills from [trade history](https://www.okx.com/docs-v5/en/#order-book-trading-market-data-get-trades-history), starting at the first ID after the interruption. Up to 40 pages of 100 fills per check. |
+| OKX, Bitget and Gate.io individual trades | `paged` | Up to 40 pages of 100 older fills per check via OKX [trade history](https://www.okx.com/docs-v5/en/#order-book-trading-market-data-get-trades-history), Bitget `fills-history` or Gate.io `trades`. Gate.io also checks the cursor ID on each page. |
 | Bybit individual trades | `recent` | [Recent executions](https://bybit-exchange.github.io/docs/v5/market/recent-trade) up to 60 Spot or 1,000 linear fills. |
 | Hyperliquid individual trades | `recent` | [Recent trades](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint) and the initial WebSocket replay, joined on matching fills when they overlap. |
+| HTX individual trades | `recent` | Up to 100 recent batches (4,000 fills maximum) plus any matching WebSocket replay. |
+| KuCoin individual trades and MEXC Futures trades | `recent` | Up to 100 recent fills per market and symbol. |
+| BingX trades | `none` | REST and WebSocket records can disagree on Spot price or quantity precision and Futures execution time. |
+| MEXC Spot trades | `none` | REST history lacks the matching WebSocket trade ID. |
 | OKX aggregates and all observation feeds | `none` | Public individual fills cannot reconstruct the original groups or observations. |
 
 **Binance** checks skipped IDs during collection and on startup. The worker can prefetch up to 4,000 missing rows in memory per active window. Closed archives are checked and repaired in bounded batches. The worker retries unavailable ranges with backoff while the stream remains enabled and the archive is retained. Exchange exclusions and rate limits can leave gaps.
 
-**Bybit, OKX and Hyperliquid** record the last accepted trade before a disconnect or service restart and the first new trade after it. The recovery worker checks history immediately and saves the response next to the journal until the window closes. It compares native `(trade_ms, id)` keys in the affected and preceding archives and preserves the original order of simultaneous fills. A deliberate pause starts a new capture period for these streams. An initial subscription has no earlier boundary and never downloads pre-subscription history.
+**Paged and recent recovery** use the last accepted trade before a disconnect or service restart and the first new trade after it. The recovery worker checks history immediately and saves the response next to the journal until the window closes. It compares native `(trade_ms, id)` keys in the affected and preceding archives and preserves the original order of simultaneous fills. A deliberate pause starts a new capture period for these streams. An initial subscription has no earlier boundary and never downloads pre-subscription history.
 
 - `pending_checks` counts interruptions awaiting publication. The field is absent when there are none. Numeric `gaps` remains zero on exchanges without a contiguous ID sequence.
 - `reconciliation` describes the worst completed check in a window or across retained windows. **Verified** means both boundaries were covered with no missing rows. **Recovered** means the interval was covered and rows were restored. **Partial** means some trades were restored from incomplete history. **Unrecoverable** means history was incomplete and yielded no new trades. Without a completed check, coverage is **Unknown**. These results apply only to detected interruptions. An unnoticed loss in a connected stream cannot be ruled out.
@@ -190,9 +218,9 @@ Open **Streams → Manage** for progress and **Snapshots → Coverage** for each
 
 To inspect real records, choose **Snapshots → Preview** on any closed window. API clients can obtain the same first ten rows using `GET /api/v1/subscriptions/{id}/snapshots/{start_ms}/preview`.
 
-Prices and quantities retain decimal strings. OKX swaps include `quantity_unit: "contracts"`. The optional `quote_quantity` and `is_rpi_trade` fields reflect upstream data. `trade_ms` is the exchange execution time, `event_ms` the publication time when available, and `received_ms` the local capture time. The aggregate fields `first_id` and `last_id` identify the underlying fill range when available. OKX aggregates include `trade_count` and identify the last fill in `id`. Binance uses a separate aggregate ID.
+Prices and quantities retain decimal strings. OKX, Gate.io, HTX, KuCoin and MEXC Futures trades include `quantity_unit: "contracts"`. Trade quantities without a unit are in the base asset. The optional `quote_quantity` and `is_rpi_trade` fields reflect upstream data. `trade_ms` is the exchange execution time, `event_ms` the publication time when available, and `received_ms` the local capture time. The aggregate fields `first_id` and `last_id` identify the underlying fill range when available. OKX aggregates include `trade_count` and identify the last fill in `id`. Binance uses a separate aggregate ID.
 
-- `id` is a JSON integer for Binance and Hyperliquid, and a string for Bybit and OKX. Preserve strings exactly and use a 64-bit integer decoder for numeric IDs. Existing Binance snapshots and journals retain their format.
+- Trade `id` is a JSON integer for Binance and Hyperliquid and a string for every other exchange. Preserve strings exactly, including numeric-looking IDs, and use a 64-bit integer decoder for numeric IDs. HTX Spot uses `tradeId` and Bitget uses the execution ID `i`.
 - For Binance, the service tracks increasing IDs. For the other exchanges the writer checks a bounded history of up to 4,096 recent keys per stream using the pair `(trade_ms, id)`. It rebuilds that history from the open journal after a restart. Long replays or a restart after sealing can exceed this protection. Deduplicate across downloads using the stream identity, timestamp and native ID. Hyperliquid IDs are hashes and can decrease from one trade to the next.
 - Snapshot metadata includes the UTC boundaries, compressed bytes, row count, IDs of the first and last stored rows, remaining gaps, recovered row count and partial flag.
 
@@ -292,6 +320,9 @@ cargo test --locked
 node --check web/app.js
 node --check web/api.js
 
+# Live integration checks for Bitget, BingX, Gate.io, HTX, KuCoin and MEXC
+cargo test --release --locked --test service live_public_ -- --ignored --test-threads=6
+
 # Live exchange checks, including UTC rotation, previews and gzip downloads
 cargo test --release --locked --test service -- --include-ignored --test-threads=3
 
@@ -299,10 +330,14 @@ cargo test --release --locked --test service -- --include-ignored --test-threads
 cargo test --release --locked --bin apex-tickache -- --ignored --test-threads=1
 ```
 
-Offline tests use [recorded production data](tests/data/README.md). Network tests use temporary data directories and need access to the public endpoints. The service tests also bind private loopback listeners. Benchmark on the intended VPS with representative subscriptions, concurrent downloads and full snapshot rotations. A brief local check cannot establish a production percentile.
+Offline tests use [recorded production data](tests/data/README.md). Network tests use temporary data directories and need access to the public endpoints. The service tests also bind private loopback listeners. The `live_public_` checks subscribe to every advertised feed on both markets and wait for a UTC minute boundary. Liquidation archives are checked only when events arrive. Replace `live_public_` with a single test name such as `live_public_gate` to isolate one exchange.
+
+Benchmark on the intended VPS with representative subscriptions, concurrent downloads and full snapshot rotations. A brief local check cannot establish a production percentile.
 
 ### Add an exchange
 
 Implement `model::Exchange` in `src/exchange/` and register it in `exchange::adapters` in `src/exchange/mod.rs`. Return canonical symbols from `pairs`, retaining the mapping to exchange-specific symbols inside the adapter. The shared `common` module provides bounded HTTP requests, catalog caching, socket transport and connection pacing. In `stream`, validate the subscription, call `Sink::connected`, then pass normalized trades to `Sink::push` or other market records to `Sink::observe` with the original local receive instant. Return errors to trigger supervision.
 
-Declare feed capabilities with `feeds`. Implement `polls` for REST sources. The default `supports` method applies the market restrictions in `Feed::available_on`. Use `exchange_limit` for shared connection budgets and `stream_limit` for per-market, per-feed limits. The default ID policy treats IDs as opaque. Opt into `IdPolicy::Sequential` only for contiguous, increasing numeric IDs. For opaque IDs, implement `history_mode` and `history` only if the venue can return the same native trades in newest-first order. Use `common::epoch_ms` or `common::deserialize_ms` on every exchange timestamp. Add exchange labels and market-specific notes in `web/app.js`, then add a production feed check in `tests/service.rs`.
+Declare feed capabilities with `feeds`. Implement `polls` for REST sources. The default `supports` method applies the market restrictions in `Feed::available_on`. Use `exchange_limit` for shared connection budgets and `stream_limit` for per-market, per-feed limits. The default ID policy treats IDs as opaque. Opt into `IdPolicy::Sequential` only for contiguous, increasing numeric IDs. For opaque IDs, implement `history_mode(market, feed)` and `history` only where the venue can return the same native trades in newest-first order.
+
+Use `common::Pairs` to exclude ambiguous names, `common::decimal` to expand scientific notation losslessly and `common::epoch_ms` or `common::deserialize_ms` on every exchange timestamp. Add exchange labels and market-specific notes in `web/app.js`, then add a production feed check in `tests/service.rs`.

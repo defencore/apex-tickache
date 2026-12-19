@@ -250,18 +250,33 @@ async fn validates_options_and_request_limits_before_creating_streams() {
     let dir = tempdir().unwrap();
     let client = Client::open(dir.path()).await;
     let catalog = client.get("/exchanges").await;
-    assert_eq!(
-        catalog["exchanges"],
-        json!(["binance", "bybit", "hyperliquid", "okx"])
-    );
-    for venue in ["binance", "bybit", "hyperliquid", "okx"] {
+    for name in ["Gate.io", "gateio", "GATE"] {
+        assert_eq!(exchange_key(name), "gate");
+    }
+    let venues = [
+        "binance",
+        "bingx",
+        "bitget",
+        "bybit",
+        "gate",
+        "htx",
+        "hyperliquid",
+        "kucoin",
+        "mexc",
+        "okx",
+    ];
+    assert_eq!(catalog["exchanges"], json!(venues));
+    for venue in venues {
         let mut spot = vec!["trades", "order_book"];
         if matches!(venue, "binance" | "okx") {
             spot.insert(1, "agg_trades");
         }
         assert_eq!(catalog["market_feeds"][venue]["spot"], json!(spot));
         let mut futures = spot;
-        if venue != "hyperliquid" {
+        if matches!(
+            venue,
+            "binance" | "bitget" | "bybit" | "gate" | "htx" | "okx"
+        ) {
             futures.push("liquidations");
         }
         futures.extend(["open_interest", "mark_price"]);
@@ -279,7 +294,10 @@ async fn validates_options_and_request_limits_before_creating_streams() {
     unsupported["exchange"] = json!("hyperliquid");
     unsupported["feed"] = json!("liquidations");
     client.subscribe(unsupported, 400).await;
-    for venue in ["bybit", "hyperliquid"] {
+    for venue in venues
+        .into_iter()
+        .filter(|v| !matches!(*v, "binance" | "okx"))
+    {
         let mut bad = subscription();
         bad["exchange"] = json!(venue);
         bad["feed"] = json!("agg_trades");

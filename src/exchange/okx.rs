@@ -339,7 +339,7 @@ impl Exchange for Okx {
         Ok(self.catalog(market).await?.keys().cloned().collect())
     }
 
-    fn history_mode(&self, feed: Feed) -> HistoryMode {
+    fn history_mode(&self, _market: Market, feed: Feed) -> HistoryMode {
         // History omits the taker order that determines aggregate boundaries.
         match feed {
             Feed::Trades => HistoryMode::Paged,

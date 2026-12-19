@@ -1,0 +1,262 @@
+//! MEXC Spot V3 uses binary protobuf messages. USDT perpetuals use JSON.
+//! Both markets send JSON subscription acknowledgements and heartbeats.
+mod futures;
+mod spot;
+
+use super::common::{
+    Catalog, Client, Instruments, Pairs, Socket, check_amount, decimal, epoch_ms, pace,
+};
+use crate::{
+    engine::Sink,
+    model::{
+        Exchange, Feed, HistoryMode, Market, MarketData, Observation, Subscription, Trade, TradeId,
+        now_ms,
+    },
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::Mutex,
+    time::{MissedTickBehavior, interval_at, sleep},
+};
+use tokio_tungstenite::tungstenite::Message;
+
+const SPOT: &str = "https://api.mexc.com/api/v3/exchangeInfo";
+const PERPS: &str = "https://api.mexc.com/api/v1/contract/detail";
+const DEALS: &str = "https://api.mexc.com/api/v1/contract/deals";
+
+pub struct Mexc {
+    client: Client,
+    spot: Catalog,
+    futures: Catalog,
+    next_connect: Mutex<Instant>,
+    next_rest: Mutex<Instant>,
+}
+
+impl Mexc {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            client: Client::new()?,
+            spot: Catalog::default(),
+            futures: Catalog::default(),
+            next_connect: Mutex::new(Instant::now()),
+            next_rest: Mutex::new(Instant::now()),
+        })
+    }
+
+    async fn get(&self, url: &str) -> Result<Vec<u8>> {
+        pace(&self.next_rest, Duration::from_millis(150)).await;
+        self.client.get(url).await
+    }
+
+    async fn catalog(&self, market: Market) -> Result<Arc<Instruments>> {
+        let (cache, url) = match market {
+            Market::Spot => (&self.spot, SPOT),
+            Market::Futures => (&self.futures, PERPS),
+        };
+        cache
+            .load(async {
+                let body = self.get(url).await?;
+                tokio::task::spawn_blocking(move || match market {
+                    Market::Spot => spot::pairs(&body),
+                    Market::Futures => futures::pairs(&body),
+                })
+                .await?
+            })
+            .await
+    }
+
+    async fn instrument(&self, config: &Subscription) -> Result<String> {
+        self.catalog(config.market)
+            .await?
+            .get(&config.symbol)
+            .cloned()
+            .context("MEXC instrument is no longer available")
+    }
+}
+
+struct Print {
+    id: String,
+    price: String,
+    quantity: String,
+    side: i32,
+    time: u64,
+}
+
+impl Print {
+    fn trade(
+        self,
+        market: Market,
+        received_ms: u64,
+        event_ms: Option<u64>,
+        recovered: bool,
+    ) -> Result<Trade> {
+        ensure!((1..=128).contains(&self.id.len()), "Invalid MEXC trade ID");
+        ensure!(matches!(self.side, 1 | 2), "Unknown MEXC taker side");
+        check_amount(&self.price)?;
+        check_amount(&self.quantity)?;
+        Ok(Trade {
+            id: TradeId::Text(self.id),
+            recovered,
+            quantity_unit: (market == Market::Futures).then(|| "contracts".to_owned()),
+            trade_count: None,
+            price: self.price,
+            quantity: self.quantity,
+            quote_quantity: None,
+            is_rpi_trade: None,
+            buyer_maker: self.side == 2,
+            trade_ms: epoch_ms(self.time)?,
+            event_ms,
+            received_ms,
+            first_id: None,
+            last_id: None,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl Exchange for Mexc {
+    fn feeds(&self) -> &'static [Feed] {
+        &[
+            Feed::Trades,
+            Feed::OrderBook,
+            Feed::OpenInterest,
+            Feed::MarkPrice,
+        ]
+    }
+
+    async fn pairs(&self, market: Market) -> Result<Vec<String>> {
+        Ok(self.catalog(market).await?.keys().cloned().collect())
+    }
+
+    fn history_mode(&self, market: Market, feed: Feed) -> HistoryMode {
+        // The REST spot trade page lacks the tradeId provided on the socket.
+        if (market, feed) == (Market::Futures, Feed::Trades) {
+            HistoryMode::Recent
+        } else {
+            HistoryMode::None
+        }
+    }
+
+    async fn history(&self, config: &Subscription, before: Option<&TradeId>) -> Result<Vec<Trade>> {
+        ensure!(
+            before.is_none()
+                && self.history_mode(config.market, config.feed) == HistoryMode::Recent,
+            "MEXC recovery requires recent perpetual trades"
+        );
+        let instrument = self.instrument(config).await?;
+        let body = self.get(&format!("{DEALS}/{instrument}?limit=100")).await?;
+        futures::history(&body, now_ms())
+    }
+
+    async fn stream(&self, config: &Subscription, sink: &mut Sink) -> Result<()> {
+        let wire = self.instrument(config).await?;
+        let feed = config.feed;
+        let (url, channel, request, ping) = match config.market {
+            Market::Spot => {
+                let topic = match feed {
+                    Feed::Trades => format!("spot@public.aggre.deals.v3.api.pb@50ms@{wire}"),
+                    Feed::OrderBook => format!("spot@public.limit.depth.v3.api.pb@{wire}@5"),
+                    _ => bail!("Unsupported MEXC Spot feed"),
+                };
+                let request = json!({"method":"SUBSCRIPTION","params":[topic]});
+                (
+                    "wss://wbs-api.mexc.com/ws",
+                    topic,
+                    request,
+                    r#"{"method":"PING"}"#,
+                )
+            }
+            Market::Futures => {
+                let (topic, param) = match feed {
+                    Feed::Trades => ("deal", json!({"symbol":wire})),
+                    Feed::OrderBook => ("depth.full", json!({"symbol":wire,"limit":5})),
+                    Feed::MarkPrice | Feed::OpenInterest => ("ticker", json!({"symbol":wire})),
+                    _ => bail!("Unsupported MEXC perpetual feed"),
+                };
+                let request = json!({"method":format!("sub.{topic}"),"param":param});
+                (
+                    "wss://contract.mexc.com/edge",
+                    topic.to_owned(),
+                    request,
+                    r#"{"method":"ping"}"#,
+                )
+            }
+        };
+        pace(&self.next_connect, Duration::from_millis(500)).await;
+        let mut socket = Socket::connect(url).await?;
+        socket.send(request.to_string()).await?;
+        const PING: Duration = Duration::from_secs(15);
+        const DEADLINE: Duration = Duration::from_secs(10);
+        let mut heartbeat = interval_at((Instant::now() + PING).into(), PING);
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let deadline = sleep(DEADLINE);
+        tokio::pin!(deadline);
+        let mut connected = false;
+        let mut waiting = false;
+        loop {
+            let (msg, received, received_ms) = tokio::select! {
+                biased;
+                _ = &mut deadline, if !connected || waiting => bail!("MEXC subscription or heartbeat timed out"),
+                _ = heartbeat.tick() => {
+                    socket.send(ping).await?;
+                    waiting = true;
+                    deadline.as_mut().reset((Instant::now()+DEADLINE).into());
+                    continue;
+                }
+                frame = socket.receive_raw() => frame?,
+            };
+            match (config.market, msg) {
+                (Market::Spot, Message::Text(text)) => {
+                    #[derive(Deserialize)]
+                    struct Reply<'a> {
+                        code: u32,
+                        msg: &'a str,
+                    }
+                    let reply: Reply<'_> = serde_json::from_str(&text)?;
+                    ensure!(reply.code == 0, "MEXC Spot request failed");
+                    if reply.msg == "PONG" {
+                        waiting = false;
+                        continue;
+                    }
+                    // A rejection can also have code zero.
+                    ensure!(
+                        reply.msg == channel,
+                        "MEXC did not confirm the Spot subscription"
+                    );
+                }
+                (Market::Spot, Message::Binary(bytes)) if connected => {
+                    spot::publish(&bytes, &wire, &channel, feed, received, received_ms, sink)
+                        .await?;
+                    continue;
+                }
+                (Market::Futures, Message::Text(text)) => {
+                    let frame: futures::Frame<'_> = serde_json::from_str(&text)?;
+                    if frame.channel == "pong" {
+                        waiting = false;
+                        continue;
+                    }
+                    if frame.channel.strip_prefix("push.") == Some(&channel) && connected {
+                        frame
+                            .publish(&wire, feed, received, received_ms, sink)
+                            .await?;
+                        continue;
+                    }
+                    ensure!(
+                        frame.channel.strip_prefix("rs.sub.") == Some(&channel)
+                            && frame.confirmed(),
+                        "MEXC did not confirm the perpetual subscription"
+                    );
+                }
+                _ => bail!("Unexpected MEXC WebSocket frame"),
+            }
+            connected = true;
+            sink.connected();
+        }
+    }
+}

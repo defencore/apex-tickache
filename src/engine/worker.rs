@@ -365,7 +365,7 @@ impl Worker {
     pub async fn open(dir: PathBuf, config: Subscription, adapter: &dyn Exchange) -> Result<Self> {
         let policy = config.feed.policy(adapter);
         let polling = adapter.polls(config.market, config.feed);
-        let history_mode = adapter.history_mode(config.feed);
+        let history_mode = adapter.history_mode(config.market, config.feed);
         let recovery_mode = match history_mode {
             HistoryMode::None if policy == IdPolicy::Sequential => "sequential",
             HistoryMode::None => "none",
@@ -444,7 +444,7 @@ impl Worker {
                 self.tx.clone(),
                 self.stats.clone(),
             )));
-        } else if adapter.history_mode(self.config.feed) != HistoryMode::None {
+        } else if adapter.history_mode(self.config.market, self.config.feed) != HistoryMode::None {
             self.recovery = Some(tokio::spawn(reconcile::run(
                 self.dir.clone(),
                 self.config.clone(),

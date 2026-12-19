@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: APEX Tickache
-  version: 1.1.0
+  version: 1.2.0
   description: |
     The service generates a bearer token in the data directory on first start.
     Send it in the Authorization header for all /api/v1 operations. Use HTTPS
@@ -71,20 +71,44 @@ paths:
                         spot: {$ref: '#/components/schemas/FeedList'}
                         futures: {$ref: '#/components/schemas/FeedList'}
               example:
-                exchanges: [binance, bybit, hyperliquid, okx]
+                exchanges: [binance, bingx, bitget, bybit, gate, htx, hyperliquid, kucoin, mexc, okx]
                 feeds:
                   binance: [trades, agg_trades, order_book, liquidations, open_interest, mark_price]
+                  bingx: [trades, order_book, open_interest, mark_price]
+                  bitget: [trades, order_book, liquidations, open_interest, mark_price]
                   bybit: [trades, order_book, liquidations, open_interest, mark_price]
+                  gate: [trades, order_book, liquidations, open_interest, mark_price]
+                  htx: [trades, order_book, liquidations, open_interest, mark_price]
                   hyperliquid: [trades, order_book, open_interest, mark_price]
+                  kucoin: [trades, order_book, open_interest, mark_price]
+                  mexc: [trades, order_book, open_interest, mark_price]
                   okx: [trades, agg_trades, order_book, liquidations, open_interest, mark_price]
                 market_feeds:
                   binance:
                     spot: [trades, agg_trades, order_book]
                     futures: [trades, agg_trades, order_book, liquidations, open_interest, mark_price]
+                  bingx:
+                    spot: [trades, order_book]
+                    futures: [trades, order_book, open_interest, mark_price]
+                  bitget:
+                    spot: [trades, order_book]
+                    futures: [trades, order_book, liquidations, open_interest, mark_price]
                   bybit:
                     spot: [trades, order_book]
                     futures: [trades, order_book, liquidations, open_interest, mark_price]
+                  gate:
+                    spot: [trades, order_book]
+                    futures: [trades, order_book, liquidations, open_interest, mark_price]
+                  htx:
+                    spot: [trades, order_book]
+                    futures: [trades, order_book, liquidations, open_interest, mark_price]
                   hyperliquid:
+                    spot: [trades, order_book]
+                    futures: [trades, order_book, open_interest, mark_price]
+                  kucoin:
+                    spot: [trades, order_book]
+                    futures: [trades, order_book, open_interest, mark_price]
+                  mexc:
                     spot: [trades, order_book]
                     futures: [trades, order_book, open_interest, mark_price]
                   okx:
@@ -96,7 +120,7 @@ paths:
       operationId: listPairs
       summary: Discover tradable symbols on an exchange market
       parameters:
-        - {in: query, name: exchange, required: true, schema: {$ref: '#/components/schemas/Exchange'}, example: binance}
+        - {in: query, name: exchange, required: true, schema: {$ref: '#/components/schemas/ExchangeInput'}, example: binance}
         - {in: query, name: market, required: true, schema: {$ref: '#/components/schemas/Market'}}
       responses:
         '200':
@@ -142,9 +166,10 @@ paths:
         Reposting an active configuration is idempotent. Pause before changing
         settings and clear cached data before changing the interval.
         Select a feed from market_feeds[exchange][market] in GET /api/v1/exchanges.
-        The service accepts up to 32 saved streams. Binance Futures allows four
-        enabled trades subscriptions and twelve enabled open_interest subscriptions.
-        Hyperliquid allows ten enabled subscriptions across both markets combined.
+        The service accepts up to 32 saved streams. Enabled open_interest
+        subscriptions are limited to 5 on BingX, 12 on Binance and 16 on KuCoin.
+        Binance Futures allows 4 enabled trades subscriptions. Hyperliquid
+        allows 10 enabled subscriptions across both markets combined.
       requestBody:
         required: true
         content:
@@ -424,9 +449,10 @@ components:
     NullableUInt: {type: [integer, 'null'], minimum: 0, maximum: 18446744073709551615}
     TradeId:
       description: |
-        Preserve the native ID as an unsigned 64-bit integer or an opaque
-        string. Bybit and OKX use string IDs. Hyperliquid IDs are nonsequential and
-        must be combined with the instrument and trade_ms to identify a fill.
+        Binance and Hyperliquid use unsigned 64-bit integers. All other
+        exchanges use opaque strings, including for numeric-looking IDs.
+        Identify a fill by stream, trade_ms and ID. Only Binance IDs are
+        treated as sequential.
       oneOf:
         - {$ref: '#/components/schemas/UInt'}
         - {type: string, minLength: 1}
@@ -450,10 +476,11 @@ components:
       enum: [sequential, paged, recent, none]
       description: |
         Binance trades and aggregate trades use sequential IDs to detect gaps.
-        OKX individual trades use paged history after an interruption.
-        Bybit and Hyperliquid individual trades use recent history only.
-        These checks match native fills by ID and trade time within a stream.
-        OKX aggregate trades and all non-trade feeds use none.
+        After an interruption, Bitget, Gate.io and OKX individual trades
+        use paged history. Bybit, HTX, Hyperliquid, KuCoin and MEXC Futures
+        individual trades use recent history only. These checks match native
+        fills by ID and trade time within a stream. BingX trades, MEXC Spot
+        trades, OKX aggregate trades and all non-trade feeds use none.
     PendingChecks:
       $ref: '#/components/schemas/UInt'
       default: 0
@@ -474,15 +501,23 @@ components:
     Symbol: {type: string, pattern: '^[A-Z0-9]{2,40}$'}
     Exchange:
       type: string
-      enum: [binance, bybit, hyperliquid, okx]
+      enum: [binance, bingx, bitget, bybit, gate, htx, hyperliquid, kucoin, mexc, okx]
+      description: Canonical exchange key used in responses and stream IDs. Gate.io uses gate.
+    ExchangeInput:
+      type: string
+      description: Exchange keys are case-insensitive. Gate.io also accepts gate.io and gateio.
+      oneOf:
+        - {$ref: '#/components/schemas/Exchange'}
+        - {enum: [gate.io, gateio]}
     Market:
       type: string
       enum: [spot, futures]
       description: |
-        All four exchanges support Spot and Futures. Futures covers Binance
-        USDⓈ-M perpetuals, Bybit linear perpetuals, OKX perpetual swaps, and
-        Hyperliquid default perpetuals. Hyperliquid perpetual symbols include
-        the USD suffix, for example BTCUSD.
+        All exchanges support Spot and Futures. Futures covers USDT perpetuals
+        on BingX, Bitget, Gate.io, HTX, KuCoin and MEXC, Binance USDⓈ-M
+        perpetuals, Bybit linear perpetuals, OKX perpetual swaps and Hyperliquid
+        default perpetuals. Use the canonical symbols returned by /api/v1/pairs,
+        for example BTCUSDT on KuCoin Futures and BTCUSD on Hyperliquid Futures.
     Feed:
       type: string
       enum: [trades, agg_trades, order_book, liquidations, open_interest, mark_price]
@@ -492,8 +527,9 @@ components:
         fills and may miss IDs during outages or bursts. Other individual
         trade feeds use WebSockets. Binance and OKX also support agg_trades.
         All exchanges offer order_book on Spot and Futures. Futures markets
-        also offer open_interest and mark_price. Binance, Bybit and OKX
-        provide liquidations on Futures.
+        also offer open_interest and mark_price. BingX, HTX and KuCoin poll
+        open interest about every five seconds. Binance, Bitget, Bybit,
+        Gate.io, HTX and OKX provide liquidations on Futures.
     FeedList:
       type: array
       minItems: 1
@@ -503,7 +539,7 @@ components:
       type: object
       required: [exchange, market, symbol, feed, interval_minutes, retention_hours]
       properties:
-        exchange: {$ref: '#/components/schemas/Exchange'}
+        exchange: {$ref: '#/components/schemas/ExchangeInput'}
         market: {$ref: '#/components/schemas/Market'}
         symbol:
           type: string
@@ -538,7 +574,7 @@ components:
               feed: {const: liquidations}
           then:
             properties:
-              exchange: {enum: [binance, bybit, okx]}
+              exchange: {enum: [binance, bitget, bybit, gate, gate.io, gateio, htx, okx]}
     ReceiveLatency:
       type: [number, 'null']
       minimum: 0
@@ -668,6 +704,7 @@ components:
           required: [id, state, last_error, last_received_ms, received, receive_p999_ms, queue_depth, current_rows, next_close_ms, snapshot_count, cache_bytes, gaps, recovered, recovery_mode, recovery, late_rows, reconnects]
           properties:
             id: {type: string, examples: [binance-futures-SOLUSDT-trades]}
+            exchange: {$ref: '#/components/schemas/Exchange'}
             symbol: {$ref: '#/components/schemas/Symbol'}
             state: {type: string, enum: [connecting, live, retrying, paused, failed]}
             last_error: {type: [string, 'null']}
@@ -781,8 +818,12 @@ components:
         reconciliation: {$ref: '#/components/schemas/Reconciliation'}
     QuantityUnit:
       type: string
-      enum: [base, contracts]
-      description: Quantities are in units of the base asset or in contracts as specified by the exchange.
+      enum: [base, quote, contracts, unspecified]
+      description: |
+        base and quote refer to the corresponding asset in the trading pair.
+        contracts counts native contracts and may require a contract multiplier
+        to convert to asset units. BingX open interest uses unspecified because
+        the source does not identify the unit.
     BookLevel:
       type: array
       description: A price followed by the quantity available at that price, both encoded as decimal strings.
@@ -816,9 +857,12 @@ components:
             feed: {const: order_book}
             bids: {type: array, maxItems: 5, items: {$ref: '#/components/schemas/BookLevel'}}
             asks: {type: array, maxItems: 5, items: {$ref: '#/components/schemas/BookLevel'}}
-            quantity_unit: {$ref: '#/components/schemas/QuantityUnit'}
+            quantity_unit: {$ref: '#/components/schemas/QuantityUnit', enum: [base, contracts]}
         - type: object
-          description: A liquidation reported by the exchange. Public feeds may omit orders during bursts.
+          description: |
+            A liquidation reported by the exchange. Public feeds may omit orders
+            during bursts. Bitget reports at most one liquidation per instrument
+            and position side each second.
           required: [side, price, price_type, quantity, quantity_unit]
           properties:
             feed: {const: liquidations}
@@ -829,12 +873,18 @@ components:
             price: {$ref: '#/components/schemas/Decimal'}
             price_type:
               type: string
-              enum: [order, bankruptcy, liquidation_mark]
-              description: Binance reports the order price, Bybit the bankruptcy price and OKX the mark price at liquidation.
+              enum: [order, bankruptcy, liquidation_mark, liquidation]
+              description: |
+                Binance and Gate.io report the order price. Bybit and HTX report
+                the bankruptcy price. OKX reports the mark price at liquidation.
+                Bitget reports the liquidation price.
             quantity:
               $ref: '#/components/schemas/Decimal'
-              description: Liquidation size reported by the venue. Binance supplies the original order quantity and Bybit supplies the executed quantity.
-            quantity_unit: {$ref: '#/components/schemas/QuantityUnit'}
+              description: |
+                Binance supplies the original order quantity and Bybit supplies
+                the executed quantity. Bitget supplies the amount in USDT.
+                Gate.io, HTX and OKX report contract counts.
+            quantity_unit: {$ref: '#/components/schemas/QuantityUnit', enum: [base, quote, contracts]}
             average_price: {$ref: '#/components/schemas/Decimal', description: Average execution price when supplied.}
             filled_quantity: {$ref: '#/components/schemas/Decimal', description: Cumulative filled quantity when supplied.}
         - type: object
@@ -842,7 +892,7 @@ components:
           properties:
             feed: {const: open_interest}
             open_interest: {$ref: '#/components/schemas/Decimal'}
-            quantity_unit: {$ref: '#/components/schemas/QuantityUnit'}
+            quantity_unit: {$ref: '#/components/schemas/QuantityUnit', enum: [base, contracts, unspecified]}
         - type: object
           required: [mark_price]
           properties:
@@ -868,7 +918,9 @@ components:
         quantity_unit:
           type: string
           const: contracts
-          description: OKX Futures quantities count contracts. This field is omitted for other instruments.
+          description: |
+            Gate.io, HTX, KuCoin, MEXC and OKX Futures quantities count
+            contracts. When omitted, quantity is in the base asset.
         trade_count:
           type: integer
           minimum: 1

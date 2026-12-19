@@ -212,7 +212,12 @@ fn verify_quality(stream: &Value) {
     let polling = stream["exchange"] == "binance"
         && stream["market"] == "futures"
         && stream["feed"] == "trades";
-    let has_event = stream["exchange"] == "bybit" || (stream["exchange"] == "binance" && !polling);
+    let has_event = match stream["exchange"].as_str().unwrap() {
+        "binance" => !polling,
+        "bingx" => stream["market"] == "spot",
+        "bitget" | "bybit" | "gate" | "htx" | "mexc" => true,
+        _ => false,
+    };
     let samples = report["samples"].as_u64().unwrap();
     assert!((1..=2048).contains(&samples));
     assert_eq!(report["capacity"], 2048);
@@ -290,8 +295,9 @@ fn verify_quality(stream: &Value) {
     assert!(stream["recovered"].is_u64());
     let mode = match (stream["exchange"].as_str(), stream["feed"].as_str()) {
         (Some("binance"), _) => "sequential",
-        (Some("okx"), Some("trades")) => "paged",
-        (Some("bybit" | "hyperliquid"), Some("trades")) => "recent",
+        (Some("bitget" | "gate" | "okx"), Some("trades")) => "paged",
+        (Some("bybit" | "htx" | "hyperliquid" | "kucoin"), Some("trades")) => "recent",
+        (Some("mexc"), Some("trades")) if stream["market"] == "futures" => "recent",
         _ => "none",
     };
     assert_eq!(stream["recovery_mode"], mode);
@@ -439,7 +445,11 @@ async fn verify_trade_window(
     flate2::read::GzDecoder::new(&bytes[..]).read_to_string(&mut lines)?;
     let mut prev = Value::Null;
     let previous_rows = seen.len();
-    let opaque = !stream.starts_with("binance-") && stream.ends_with("-trades");
+    let (venue, rest) = stream.split_once('-').unwrap();
+    let market = rest.split_once('-').unwrap().0;
+    let opaque = stream.ends_with("-trades")
+        && !matches!(venue, "binance" | "bingx")
+        && !(venue == "mexc" && market == "spot");
     verify_recovery(&metadata, opaque);
     let mut recovered = 0u64;
     for (index, line) in lines.lines().enumerate() {
@@ -461,7 +471,7 @@ async fn verify_trade_window(
                 assert!(id.as_str().is_some_and(|s| !s.is_empty()));
             }
         }
-        if stream.starts_with("okx-futures-") {
+        if in_contracts(venue, market) {
             assert_eq!(row["quantity_unit"], "contracts");
         }
         if stream.starts_with("okx-") && stream.ends_with("-agg_trades") {
@@ -617,15 +627,38 @@ async fn live_venues_hyperliquid() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "Restarts a private recorder with three live futures feeds and waits for UTC close"]
+#[ignore = "Restarts a private recorder with live history feeds and waits for UTC close"]
 async fn live_venues_recovery_after_restart() -> Result<()> {
     let mut service = Service::start().await?;
-    let ids = futures_util::future::try_join_all([
-        subscribe_market(&service, "bybit", "futures", "trades", &["BTCUSDT"]),
-        subscribe_market(&service, "okx", "futures", "trades", &["BTCUSDT"]),
-        subscribe_market(&service, "hyperliquid", "futures", "trades", &["BTCUSD"]),
-    ])
-    .await?;
+    let mut subscriptions = Vec::new();
+    for venue in [
+        "bitget",
+        "bybit",
+        "gate",
+        "htx",
+        "hyperliquid",
+        "kucoin",
+        "mexc",
+        "okx",
+    ] {
+        let futures = if venue == "hyperliquid" {
+            &["BTCUSD"]
+        } else {
+            &["BTCUSDT"]
+        };
+        subscriptions.push(subscribe_market(
+            &service, venue, "futures", "trades", futures,
+        ));
+        if matches!(venue, "bitget" | "gate" | "htx" | "kucoin") {
+            let spot = if venue == "htx" {
+                &["TRXUSDT"]
+            } else {
+                &["BTCUSDT"]
+            };
+            subscriptions.push(subscribe_market(&service, venue, "spot", "trades", spot));
+        }
+    }
+    let ids = futures_util::future::try_join_all(subscriptions).await?;
 
     // Each stream needs at least one accepted trade for a recovery boundary.
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -671,6 +704,10 @@ async fn live_venues_recovery_after_restart() -> Result<()> {
     for stream in status["subscriptions"].as_array().unwrap() {
         verify_quality(stream);
         let id = stream["id"].as_str().unwrap();
+        println!(
+            "{id} reconnect={} recovered={}",
+            stream["reconciliation"], stream["recovered"]
+        );
         assert!(ids.iter().any(|stream_id| stream_id == id));
         let manifest = service
             .get(&format!("subscriptions/{id}/snapshots"))
@@ -756,6 +793,10 @@ fn verify_observation_quality(stream: &Value) {
     }
 }
 
+fn in_contracts(venue: &str, market: &str) -> bool {
+    market == "futures" && matches!(venue, "gate" | "htx" | "kucoin" | "mexc" | "okx")
+}
+
 fn observation_payload(row: &Value, stream: &Value) {
     verify_time_units(row);
     let decimal = |v: &Value| {
@@ -763,10 +804,18 @@ fn observation_payload(row: &Value, stream: &Value) {
         assert!(s.parse::<f64>().is_ok_and(|x| x.is_finite() && x >= 0.0));
     };
     assert!(row.get("trade_ms").is_none());
-    if stream["feed"] != "order_book" || stream["exchange"] == "hyperliquid" {
-        assert_eq!(row.get("id"), Some(&Value::Null));
-    } else if stream["exchange"] != "okx" {
-        assert!(row["id"].is_u64());
+    let venue = stream["exchange"].as_str().unwrap();
+    let market = stream["market"].as_str().unwrap();
+    let feed = stream["feed"].as_str().unwrap();
+    match (venue, market, feed) {
+        ("binance" | "bybit", _, "order_book") => assert!(row["id"].is_u64()),
+        ("okx", _, "order_book") => assert!(row["id"].is_null() || row["id"].is_u64()),
+        ("hyperliquid", _, "order_book") | ("bingx", "futures", "order_book") => {
+            assert_eq!(row.get("id"), Some(&Value::Null))
+        }
+        ("kucoin" | "mexc", _, "order_book") if row["id"].is_null() => (),
+        (_, _, "order_book") => assert!(row["id"].as_str().is_some_and(|s| !s.is_empty())),
+        _ => assert_eq!(row.get("id"), Some(&Value::Null)),
     }
     if timestamp_unavailable(stream) {
         assert_eq!(row.get("source_ms"), Some(&Value::Null));
@@ -774,18 +823,28 @@ fn observation_payload(row: &Value, stream: &Value) {
     } else {
         assert!(row["source_ms"].as_u64().is_some_and(|t| t > 0));
     }
-    if stream["feed"] != "mark_price" {
-        let contracts = stream["exchange"] == "okx" && stream["market"] == "futures";
-        assert_eq!(
-            row["quantity_unit"],
-            if contracts { "contracts" } else { "base" }
-        );
+    if feed != "mark_price" {
+        let unit = match (venue, feed) {
+            ("bitget", "liquidations") => "quote",
+            ("bingx", "open_interest") => "unspecified",
+            _ if in_contracts(venue, market) => "contracts",
+            _ => "base",
+        };
+        assert_eq!(row["quantity_unit"], unit);
     }
-    match stream["feed"].as_str().unwrap() {
+    match feed {
         "order_book" => {
             for side in ["bids", "asks"] {
                 let levels = row[side].as_array().unwrap();
                 assert!((1..=5).contains(&levels.len()));
+                for pair in levels.windows(2) {
+                    let price = |level: &Value| level[0].as_str().unwrap().parse::<f64>().unwrap();
+                    let (a, b) = (price(&pair[0]), price(&pair[1]));
+                    assert!(
+                        if side == "bids" { a > b } else { a < b },
+                        "{venue} {market} {side}: {levels:?}"
+                    );
+                }
                 for level in levels {
                     assert_eq!(level.as_array().unwrap().len(), 2);
                     decimal(&level[0]);
@@ -799,7 +858,7 @@ fn observation_payload(row: &Value, stream: &Value) {
             assert!(matches!(row["side"].as_str(), Some("buy" | "sell")));
             assert!(matches!(
                 row["price_type"].as_str(),
-                Some("order" | "bankruptcy" | "liquidation_mark")
+                Some("order" | "bankruptcy" | "liquidation_mark" | "liquidation")
             ));
             decimal(&row["price"]);
             decimal(&row["quantity"]);
@@ -896,7 +955,12 @@ async fn live_market_data() -> Result<()> {
     }
     let ids = futures_util::future::try_join_all(subscriptions).await?;
     assert_eq!(ids.len(), 19);
-    let deadline = Instant::now() + Duration::from_secs(100);
+    check_streams(&service, &ids).await?;
+    service.stop().await
+}
+
+async fn check_streams(service: &Service, ids: &[String]) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(150);
     let streams = loop {
         let status = service.get("status").await?;
         let streams = status["subscriptions"].as_array().unwrap();
@@ -917,8 +981,9 @@ async fn live_market_data() -> Result<()> {
         }
         ensure!(
             Instant::now() < deadline,
-            "Only {} of 19 streams ready. Pending: {}",
+            "Only {} of {} streams ready. Pending: {}",
             streams.len() - pending.len(),
+            ids.len(),
             pending.join(", ")
         );
         sleep(Duration::from_secs(1)).await;
@@ -926,15 +991,69 @@ async fn live_market_data() -> Result<()> {
     let mut archives = 0;
     for stream in &streams {
         assert!(ids.iter().any(|id| stream["id"] == id.as_str()));
-        verify_observation_quality(stream);
-        if verify_observation_snapshot(&service, stream).await? {
+        if stream["feed"] == "trades" {
+            verify_quality(stream);
+            verify_snapshot(service, stream["id"].as_str().unwrap()).await?;
             archives += 1;
+        } else {
+            verify_observation_quality(stream);
+            if verify_observation_snapshot(service, stream).await? {
+                archives += 1;
+            }
         }
     }
-    assert!(archives >= 16);
-    println!(
-        "19 live market feeds, {archives} verified archives including {} liquidation archives",
-        archives - 16
-    );
+    let sparse = streams
+        .iter()
+        .filter(|s| s["feed"] == "liquidations")
+        .count();
+    assert!(archives >= ids.len() - sparse);
+    println!("{} live feeds, {archives} verified archives", ids.len());
+    Ok(())
+}
+
+// Each venue runs in isolation, so one unavailable API cannot mask the others.
+async fn check_public_feeds(exchange: &str) -> Result<()> {
+    let mut service = Service::start().await?;
+    let catalog = service.get("exchanges").await?;
+    let mut subscriptions = Vec::new();
+    for market in ["spot", "futures"] {
+        let symbols = if exchange == "htx" && market == "spot" {
+            &["TRXUSDT"]
+        } else {
+            &["BTCUSDT"]
+        };
+        for feed in catalog["market_feeds"][exchange][market]
+            .as_array()
+            .unwrap()
+        {
+            subscriptions.push(subscribe_market(
+                &service,
+                exchange,
+                market,
+                feed.as_str().unwrap(),
+                symbols,
+            ));
+        }
+    }
+    let ids = futures_util::future::try_join_all(subscriptions).await?;
+    ensure!(ids.len() >= 6, "Missing {exchange} feeds");
+    check_streams(&service, &ids).await?;
     service.stop().await
 }
+
+macro_rules! live_public_test {
+    ($name:ident, $exchange:literal) => {
+        #[tokio::test]
+        #[ignore = "Uses public exchange feeds and waits for a UTC minute boundary"]
+        async fn $name() -> Result<()> {
+            check_public_feeds($exchange).await
+        }
+    };
+}
+
+live_public_test!(live_public_bitget, "bitget");
+live_public_test!(live_public_bingx, "bingx");
+live_public_test!(live_public_gate, "gate");
+live_public_test!(live_public_htx, "htx");
+live_public_test!(live_public_kucoin, "kucoin");
+live_public_test!(live_public_mexc, "mexc");

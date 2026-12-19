@@ -3,7 +3,7 @@ use crate::{
     engine::{self, Change, Engine},
     files::Token,
     metrics::Host,
-    model::{Feed, Market, Snapshot, Subscription},
+    model::{Feed, Market, Snapshot, Subscription, exchange_key},
 };
 use axum::{
     Json, Router,
@@ -190,7 +190,10 @@ struct Catalog {
     market: Market,
 }
 async fn pairs(State(app): State<App>, Query(q): Query<Catalog>) -> Result<Json<Value>, ApiError> {
-    let symbols = app.engine.pairs(&q.exchange, q.market).await?;
+    let symbols = app
+        .engine
+        .pairs(&exchange_key(&q.exchange), q.market)
+        .await?;
     Ok(Json(json!({"symbols":symbols})))
 }
 async fn status(State(app): State<App>) -> Json<Value> {

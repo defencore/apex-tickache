@@ -364,7 +364,7 @@ impl Exchange for Bybit {
         Ok(self.catalog(market).await?.keys().cloned().collect())
     }
 
-    fn history_mode(&self, feed: Feed) -> HistoryMode {
+    fn history_mode(&self, _market: Market, feed: Feed) -> HistoryMode {
         match feed {
             Feed::Trades => HistoryMode::Recent,
             _ => HistoryMode::None,

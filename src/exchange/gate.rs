@@ -1,0 +1,437 @@
+//! Gate API v4. The decimal-size opt-in is essential on both transports:
+//! otherwise the venue truncates some futures quantities to whole contracts.
+mod observations;
+
+use super::common::{
+    Catalog, Client, Instruments, Pairs, Socket, check_amount, decimal, epoch_ms, pace,
+};
+use crate::{
+    engine::Sink,
+    model::{Exchange, Feed, HistoryMode, Market, Subscription, Trade, TradeId, now_ms},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::{json, value::RawValue};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{sync::Mutex, time::timeout};
+
+const API: &str = "https://api.gateio.ws/api/v4";
+const DECIMAL: &str = "x-gate-size-decimal";
+
+#[derive(Deserialize)]
+struct SpotPair {
+    id: String,
+    base: String,
+    quote: String,
+    trade_status: String,
+}
+#[derive(Deserialize)]
+struct Contract {
+    name: String,
+    status: String,
+    in_delisting: bool,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+fn instruments(body: &[u8], market: Market) -> Result<Instruments> {
+    let mut pairs = Pairs::default();
+    match market {
+        Market::Spot => {
+            for pair in serde_json::from_slice::<Vec<SpotPair>>(body)? {
+                if pair.trade_status == "tradable" {
+                    pairs.add(&pair.base, &pair.quote, &pair.id);
+                }
+            }
+        }
+        Market::Futures => {
+            for item in serde_json::from_slice::<Vec<Contract>>(body)? {
+                if item.status == "trading"
+                    && !item.in_delisting
+                    && item.kind == "direct"
+                    && let Some(base) = item.name.strip_suffix("_USDT")
+                {
+                    pairs.add(base, "USDT", &item.name);
+                }
+            }
+        }
+    }
+    Ok(pairs.finish())
+}
+
+// Gate Spot appends sub-ms digits to a millisecond string. Futures WS
+// uses integer milliseconds, while REST also sends fractional Unix seconds
+// in create_time_ms. Parse the original JSON digits to avoid rounding ties.
+fn trade_time(raw: &RawValue) -> Result<u64> {
+    let value = raw.get().trim_matches('"');
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    ensure!(
+        fraction.bytes().all(|c| c.is_ascii_digit()),
+        "Invalid Gate trade timestamp"
+    );
+    let integer = whole.parse::<u64>()?;
+    let ms = epoch_ms(integer)?;
+    if integer < 10_000_000_000 {
+        Ok(ms
+            + fraction
+                .bytes()
+                .take(3)
+                .zip([100, 10, 1])
+                .map(|(c, scale)| u64::from(c - b'0') * scale)
+                .sum::<u64>())
+    } else {
+        Ok(ms)
+    }
+}
+
+#[derive(Deserialize)]
+struct Fill<'a> {
+    #[serde(borrow)]
+    id: &'a RawValue,
+    #[serde(borrow)]
+    create_time_ms: &'a RawValue,
+    price: String,
+    currency_pair: Option<&'a str>,
+    side: Option<&'a str>,
+    amount: Option<String>,
+    contract: Option<&'a str>,
+    size: Option<String>,
+}
+
+impl Fill<'_> {
+    fn trade(
+        self,
+        market: Market,
+        pair: &str,
+        event_ms: Option<u64>,
+        received_ms: u64,
+    ) -> Result<Trade> {
+        let id = self.id.get().trim_matches('"');
+        ensure!(
+            !id.is_empty() && id.len() <= 20 && id.bytes().all(|c| c.is_ascii_digit()),
+            "Invalid Gate trade ID"
+        );
+        let (quantity, buyer_maker) = match market {
+            Market::Spot => {
+                ensure!(
+                    self.currency_pair == Some(pair),
+                    "Unexpected Gate currency pair"
+                );
+                let sell = match self.side {
+                    Some("buy") => false,
+                    Some("sell") => true,
+                    _ => bail!("Invalid Gate taker side"),
+                };
+                (self.amount.context("Missing Gate amount")?, sell)
+            }
+            Market::Futures => {
+                ensure!(self.contract == Some(pair), "Unexpected Gate contract");
+                signed_size(self.size.context("Missing Gate contract size")?)
+            }
+        };
+        check_amount(&quantity)?;
+        check_amount(&self.price)?;
+        Ok(Trade {
+            id: TradeId::Text(id.into()),
+            recovered: event_ms.is_none(),
+            quantity_unit: (market == Market::Futures).then(|| "contracts".into()),
+            trade_count: None,
+            price: self.price,
+            quantity,
+            quote_quantity: None,
+            is_rpi_trade: None,
+            buyer_maker,
+            trade_ms: trade_time(self.create_time_ms)?,
+            event_ms,
+            received_ms,
+            first_id: None,
+            last_id: None,
+        })
+    }
+}
+
+fn signed_size(mut size: String) -> (String, bool) {
+    let sell = size.starts_with('-');
+    if sell {
+        size.remove(0);
+    }
+    (size, sell)
+}
+
+#[derive(Deserialize)]
+struct Packet<'a> {
+    channel: &'a str,
+    event: &'a str,
+    time_ms: u64,
+    #[serde(borrow)]
+    result: Option<&'a RawValue>,
+    error: Option<&'a RawValue>,
+}
+
+pub struct Gate {
+    client: Client,
+    spot: Catalog,
+    futures: Catalog,
+    next_request: Mutex<Instant>,
+    next_connection: Mutex<Instant>,
+}
+
+impl Gate {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            client: Client::new()?,
+            spot: Catalog::default(),
+            futures: Catalog::default(),
+            next_request: Mutex::new(Instant::now()),
+            next_connection: Mutex::new(Instant::now()),
+        })
+    }
+
+    async fn get(&self, path: &str) -> Result<Vec<u8>> {
+        pace(&self.next_request, Duration::from_millis(125)).await;
+        self.client
+            .get_with_header(&format!("{API}/{path}"), DECIMAL, "1")
+            .await
+    }
+
+    async fn catalog(&self, market: Market) -> Result<Arc<Instruments>> {
+        let (cache, path) = match market {
+            Market::Spot => (&self.spot, "spot/currency_pairs"),
+            Market::Futures => (&self.futures, "futures/usdt/contracts"),
+        };
+        cache
+            .load(async {
+                let body = self.get(path).await?;
+                tokio::task::spawn_blocking(move || instruments(&body, market)).await?
+            })
+            .await
+    }
+
+    async fn pair(&self, config: &Subscription) -> Result<String> {
+        self.catalog(config.market)
+            .await?
+            .get(&config.symbol)
+            .cloned()
+            .context("Unknown Gate instrument")
+    }
+}
+
+#[async_trait::async_trait]
+impl Exchange for Gate {
+    fn feeds(&self) -> &'static [Feed] {
+        &[
+            Feed::Trades,
+            Feed::OrderBook,
+            Feed::Liquidations,
+            Feed::OpenInterest,
+            Feed::MarkPrice,
+        ]
+    }
+
+    async fn pairs(&self, market: Market) -> Result<Vec<String>> {
+        Ok(self.catalog(market).await?.keys().cloned().collect())
+    }
+
+    fn history_mode(&self, _market: Market, feed: Feed) -> HistoryMode {
+        if feed == Feed::Trades {
+            HistoryMode::Paged
+        } else {
+            HistoryMode::None
+        }
+    }
+
+    async fn history(&self, config: &Subscription, before: Option<&TradeId>) -> Result<Vec<Trade>> {
+        ensure!(
+            config.feed == Feed::Trades,
+            "Gate history requires a trade stream"
+        );
+        let pair = self.pair(config).await?;
+        let route = match config.market {
+            Market::Spot => "spot/trades?currency_pair",
+            Market::Futures => "futures/usdt/trades?contract",
+        };
+        // Request the cursor too. A lagging history replica or an ignored
+        // cursor must never turn incomplete history into verified coverage.
+        let path = match before {
+            Some(TradeId::Text(id)) => {
+                let upper = id
+                    .parse::<u64>()?
+                    .checked_add(1)
+                    .context("Invalid Gate cursor")?;
+                format!("{route}={pair}&limit=101&reverse=true&last_id={upper}")
+            }
+            Some(_) => bail!("Invalid Gate trade ID"),
+            None => format!("{route}={pair}&limit=100"),
+        };
+        let body = self.get(&path).await?;
+        let received = now_ms();
+        let fills: Vec<Fill<'_>> = serde_json::from_slice(&body)?;
+        ensure!(fills.len() <= 101, "Oversized Gate history page");
+        let mut previous = None;
+        let mut rows = Vec::with_capacity(fills.len());
+        for fill in fills {
+            let id = fill.id.get().trim_matches('"').parse::<u64>()?;
+            let row = fill.trade(config.market, &pair, None, received)?;
+            if let Some((last_id, last_ms)) = previous.replace((id, row.trade_ms)) {
+                ensure!(
+                    id < last_id && row.trade_ms <= last_ms,
+                    "Unordered Gate trade history"
+                );
+            } else if let Some(cursor) = before {
+                ensure!(
+                    &row.id == cursor,
+                    "Gate history does not cover the requested cursor"
+                );
+                continue;
+            }
+            rows.push(row);
+        }
+        ensure!(
+            before.is_none() || previous.is_some(),
+            "Gate history cursor unavailable"
+        );
+        Ok(rows)
+    }
+
+    async fn stream(&self, config: &Subscription, sink: &mut Sink) -> Result<()> {
+        let pair = self.pair(config).await?;
+        let (url, market, book_interval) = match config.market {
+            Market::Spot => ("wss://api.gateio.ws/ws/v4/", "spot", "100ms"),
+            Market::Futures => ("wss://fx-ws.gateio.ws/v4/ws/usdt", "futures", "0"),
+        };
+        let channel = match config.feed {
+            Feed::Trades => "trades",
+            Feed::OrderBook => "order_book",
+            Feed::MarkPrice | Feed::OpenInterest => "tickers",
+            Feed::Liquidations => "public_liquidates",
+            Feed::AggTrades => bail!("Unsupported Gate feed"),
+        };
+        let channel = format!("{market}.{channel}");
+        let pong = format!("{market}.pong");
+        let payload = if config.feed == Feed::OrderBook {
+            json!([pair, "5", book_interval])
+        } else {
+            json!([pair])
+        };
+        pace(&self.next_connection, Duration::from_millis(250)).await;
+        let mut socket = Socket::connect_with_header(url, DECIMAL, "1").await?;
+        let subscribe = json!({
+            "time": now_ms()/1000,
+            "channel": channel,
+            "event": "subscribe",
+            "payload": payload
+        });
+        socket.send(subscribe.to_string()).await?;
+        let mut connected = false;
+        loop {
+            let (text, received, received_ms) = if !connected {
+                timeout(Duration::from_secs(10), socket.receive())
+                    .await
+                    .context("Gate subscription timed out")??
+            } else {
+                match timeout(Duration::from_secs(20), socket.receive()).await {
+                    Ok(frame) => frame?,
+                    Err(_) => {
+                        socket
+                            .send(
+                                json!({"time":now_ms()/1000,"channel":format!("{market}.ping")})
+                                    .to_string(),
+                            )
+                            .await?;
+                        timeout(Duration::from_secs(10), socket.receive())
+                            .await
+                            .context("Gate heartbeat timed out")??
+                    }
+                }
+            };
+            let packet: Packet<'_> = serde_json::from_str(&text)?;
+            ensure!(packet.error.is_none(), "Gate rejected the request");
+            if connected && packet.channel == pong {
+                continue;
+            }
+            ensure!(packet.channel == channel, "Unexpected Gate channel");
+            let result = packet.result.context("Missing Gate result")?.get();
+            if packet.event == "subscribe" {
+                #[derive(Deserialize)]
+                struct Ack<'a> {
+                    status: &'a str,
+                }
+                ensure!(
+                    serde_json::from_str::<Ack<'_>>(result)?.status == "success",
+                    "Gate subscription rejected"
+                );
+                sink.connected();
+                connected = true;
+                continue;
+            }
+            ensure!(connected, "Gate update before subscription acknowledgement");
+            let futures_book = config.feed == Feed::OrderBook && config.market == Market::Futures;
+            // Only "all" carries a complete futures book. Discard any deltas.
+            if futures_book && packet.event == "update" {
+                continue;
+            }
+            ensure!(
+                packet.event == if futures_book { "all" } else { "update" },
+                "Unexpected Gate update"
+            );
+            let event_ms = epoch_ms(packet.time_ms)?;
+            if config.feed == Feed::Trades {
+                let decode =
+                    |fill: Fill<'_>| fill.trade(config.market, &pair, Some(event_ms), received_ms);
+                match config.market {
+                    Market::Spot => {
+                        sink.push(decode(serde_json::from_str(result)?)?, received)
+                            .await?
+                    }
+                    Market::Futures => {
+                        for fill in serde_json::from_str::<Vec<Fill<'_>>>(result)? {
+                            sink.push(decode(fill)?, received).await?;
+                        }
+                    }
+                }
+            } else {
+                for observation in
+                    observations::decode(result, config, &pair, event_ms, received_ms)?
+                {
+                    sink.observe(observation, received).await?;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "Queries live Gate.io spot and perpetual public history"]
+async fn live_gate_history_cursor() -> Result<()> {
+    let gate = Gate::new()?;
+    for market in [Market::Spot, Market::Futures] {
+        let cfg = Subscription {
+            exchange: "gate".into(),
+            market,
+            symbol: "SOLUSDT".into(),
+            feed: Feed::Trades,
+            interval_minutes: 15,
+            retention_hours: 48,
+        };
+        let recent = gate.history(&cfg, None).await?;
+        ensure!(recent.len() >= 2, "Insufficient live Gate history");
+        let older = gate.history(&cfg, Some(&recent[0].id)).await?;
+        assert!((recent.len() - 1..=100).contains(&older.len()));
+        for (expected, trade) in recent[1..].iter().zip(older) {
+            assert_eq!(expected.key(), trade.key());
+            assert_eq!(expected.price, trade.price);
+            assert_eq!(expected.quantity, trade.quantity);
+            assert_eq!(expected.buyer_maker, trade.buyer_maker);
+            assert_eq!(
+                trade.quantity_unit.as_deref(),
+                (market == Market::Futures).then_some("contracts")
+            );
+            assert!(trade.recovered && trade.event_ms.is_none());
+        }
+    }
+    Ok(())
+}

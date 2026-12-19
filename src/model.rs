@@ -84,9 +84,17 @@ pub struct Subscription {
     pub retention_hours: u32,
 }
 
+/// Use one stream key for the display name, the domain and the API identifier.
+pub fn exchange_key(input: &str) -> String {
+    match input.to_ascii_lowercase() {
+        name if matches!(name.as_str(), "gate.io" | "gateio") => "gate".into(),
+        name => name,
+    }
+}
+
 impl Subscription {
     pub fn normalized(mut self) -> Result<Self> {
-        self.exchange.make_ascii_lowercase();
+        self.exchange = exchange_key(&self.exchange);
         ensure!(
             !self.exchange.is_empty()
                 && self.exchange.len() <= 32
@@ -299,7 +307,8 @@ pub trait Exchange: Send + Sync {
         anyhow::bail!("This exchange does not support trade recovery")
     }
 
-    fn history_mode(&self, _feed: Feed) -> HistoryMode {
+    /// Public history can differ across markets of the same exchange.
+    fn history_mode(&self, _market: Market, _feed: Feed) -> HistoryMode {
         HistoryMode::None
     }
 

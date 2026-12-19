@@ -42,8 +42,14 @@ const clock = value => new Date(value).toISOString().slice(11, 19) + " UTC";
 const capitalize = str => str.charAt(0).toUpperCase() + str.slice(1);
 const exchanges = new Map([
   ["binance", {name: "Binance", futures: "USD-M Futures"}],
+  ["bingx", {name: "BingX", futures: "USDT perpetuals"}],
+  ["bitget", {name: "Bitget", futures: "USDT perpetuals"}],
   ["bybit", {name: "Bybit", futures: "Linear perpetuals"}],
+  ["gate", {name: "Gate.io", futures: "USDT perpetuals"}],
+  ["htx", {name: "HTX", futures: "USDT perpetuals"}],
   ["hyperliquid", {name: "Hyperliquid", futures: "Perpetuals"}],
+  ["kucoin", {name: "KuCoin", futures: "USDT perpetuals"}],
+  ["mexc", {name: "MEXC", futures: "USDT perpetuals"}],
   ["okx", {name: "OKX", futures: "Perpetual swaps"}],
 ]);
 const exchangeName = exchange => exchanges.get(exchange)?.name ?? capitalize(exchange);
@@ -613,8 +619,11 @@ function configureFeeds(preferred) {
   if ($("#exchange").disabled) $("#feed").disabled = true;
 }
 function feedInfo(exchange, market, feed) {
+  const contracts = market === "futures" && ["gate", "htx", "kucoin", "mexc", "okx"].includes(exchange);
+  const sizeNote = contracts ? " Quantities are in contracts." : "";
   if (feed === "liquidations") {
-    return "Liquidation orders can be sparse. Exchange reports may be partial. Side refers to the order.";
+    const detail = exchange === "bitget" ? " Quantities are in the quote asset. Reports are capped per side each second." : sizeNote;
+    return "Liquidation reports can be sparse or partial. Side refers to the closing order." + detail;
   }
   if (!isTradeFeed(feed)) {
     const notes = {
@@ -625,20 +634,26 @@ function feedInfo(exchange, market, feed) {
     const hints = [notes[feed] ?? feedName(feed)];
     if (exchange === "bybit" || (exchange === "hyperliquid" && feed === "order_book")) hints.push("REST polling about once a second.");
     if (exchange === "bybit" && feed !== "order_book") hints.push("Source time is the exchange response time.");
-    if (exchange === "binance" && feed === "open_interest") hints.push("REST polling about every five seconds.");
+    if (feed === "open_interest") {
+      if (["binance", "bingx", "htx", "kucoin"].includes(exchange)) hints.push("REST polling about every five seconds.");
+      if (exchange === "bingx") hints.push("BingX returns this amount without a unit.");
+      if (exchange === "gate") hints.push("Includes both sides of open positions.");
+    }
+    if (exchange === "htx" && feed === "mark_price") hints.push("Uses the latest close of the live one-minute mark price candle.");
     if ((exchange === "hyperliquid" && ["mark_price", "open_interest"].includes(feed)) ||
         (exchange === "binance" && market === "spot" && feed === "order_book")) {
       hints.push("Only local receipt time is available.");
     }
-    if (market === "futures" && exchange === "okx" && feed !== "mark_price") hints.push("Quantities are in contracts.");
-    return hints.join(" ");
+    return hints.join(" ") + (feed === "mark_price" ? "" : sizeNote);
   }
   if (exchange === "binance" && market === "futures" && feed === "trades") {
     return "Individual trades · REST polling about once a second.";
   }
   const description = feed === "agg_trades" ? "Aggregated executions" : "Individual trades";
-  const info = description + " · WebSocket.";
-  if (market === "futures" && exchange === "okx") return info + " Quantities are in contracts.";
+  const info = description + " · WebSocket." + sizeNote;
+  if (exchange === "bingx" || (exchange === "mexc" && market === "spot")) {
+    return info + " Automatic trade recovery is unavailable for this market.";
+  }
   if (market === "futures" && exchange === "hyperliquid") return info + " Default perpetuals use USD symbols such as BTCUSD.";
   return info;
 }
@@ -833,7 +848,9 @@ function tradePreview(trades, file) {
 }
 
 function quantityUnit(unit) {
-  return unit === "base" ? "base asset" : unit;
+  if (unit === "base") return "base asset";
+  if (unit === "quote") return "quote asset";
+  return unit === "unspecified" ? "(unit unspecified)" : unit;
 }
 
 function bookPreview(records) {
