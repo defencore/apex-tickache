@@ -1,0 +1,228 @@
+"use strict";
+
+// The examples are public reference material. Never send a dashboard token
+// to the static host or subscribe to a market to render this view.
+const schemaGuide = (() => {
+  const feed = $("#schema-feed");
+  const exchange = $("#schema-exchange");
+  const market = $("#schema-market");
+  const status = $("#schema-status");
+  const content = $("#schema-content");
+  const definition = $("#schema-definition");
+  const panel = $("#schema-definition-panel");
+  const types = ["trades", "agg_trades", "order_book", "liquidations", "open_interest", "mark_price"];
+  let catalog;
+  let pending;
+  let initialized = false;
+  let saved = {};
+
+  const timestamp = {type: "integer", minimum: 0};
+  const nullableInteger = {...timestamp, type: ["integer", "null"]};
+  const decimal = {type: "string", pattern: "^[0-9]+(\\.[0-9]+)?$"};
+  const levels = {
+    type: "array", maxItems: 5,
+    items: {type: "array", minItems: 2, maxItems: 2, items: decimal},
+  };
+  const tradeId = {type: ["integer", "string"], minimum: 0, minLength: 1};
+  const optional = new Set(["trade_count", "quote_quantity", "is_rpi_trade", "recovered",
+    "average_price", "filled_quantity", "index_price", "funding_rate", "next_funding_ms"]);
+  const choices = (...values) => ({type: "string", enum: values});
+
+  // Each entry defines both the field reference and the copyable JSON Schema.
+  function fields(type) {
+    const trade = isTradeFeed(type);
+    const aggregate = type === "agg_trades";
+    const times = {
+      event_ms: [nullableInteger, "Publication time when separately reported."],
+      received_ms: [timestamp, "Local receipt time. For restored trades this is the history fetch or replay time."],
+    };
+    if (trade) return {
+      id: [tradeId, aggregate ? "Aggregate ID or last fill ID. Preserve the original type." : "Exchange trade ID. Identify a fill by stream, trade_ms and id."],
+      price: [decimal, "Execution price."],
+      quantity: [decimal, "Executed size in the base asset unless a unit is specified."],
+      quantity_unit: [choices("contracts"), "Contract count when present."],
+      ...(aggregate ? {
+        trade_count: [{type: "integer", minimum: 1}, "Number of fills reported in the aggregate."],
+      } : {
+        quote_quantity: [decimal, "Exchange-reported value in the quote asset."],
+        is_rpi_trade: [{type: "boolean"}, "Retail Price Improvement flag."],
+      }),
+      buyer_maker: [{type: "boolean"}, "True when the buyer supplied liquidity."],
+      trade_ms: [timestamp, "Execution time at the exchange."],
+      ...times,
+      first_id: [nullableInteger, "First underlying fill ID, or null."],
+      last_id: [nullableInteger, "Last underlying fill ID, or null."],
+      recovered: [{type: "boolean", const: true}, "Present only on restored trades."],
+    };
+    const observation = {
+      id: [{...tradeId, type: ["integer", "string", "null"]}, "Native update ID or sequence when available."],
+      source_ms: [nullableInteger, "Source time for this observation, or null when unavailable."],
+      ...times,
+      feed: [{type: "string", const: type}, "Observation type stored in each row."],
+    };
+    const data = {
+      order_book: {
+        bids: [levels, "Buy levels, highest price first. Each pair is [price, quantity]."],
+        asks: [levels, "Sell levels, lowest price first. Each pair is [price, quantity]."],
+        quantity_unit: [choices("base", "contracts"), "Size unit for both sides of the book."],
+      },
+      liquidations: {
+        side: [choices("buy", "sell"), "Closing order side. A sell closes a long position."],
+        price: [decimal, "Price reported by the exchange."],
+        price_type: [choices("order", "bankruptcy", "liquidation_mark", "liquidation"), "Which price the exchange reported."],
+        quantity: [decimal, "Reported liquidation size."],
+        quantity_unit: [choices("base", "quote", "contracts"), "Base asset, quote asset or contracts."],
+        average_price: [decimal, "Average fill price."],
+        filled_quantity: [decimal, "Cumulative executed size."],
+      },
+      open_interest: {
+        open_interest: [decimal, "Total outstanding position size reported by the exchange."],
+        quantity_unit: [choices("base", "contracts", "unspecified"), "An unspecified unit cannot be converted reliably."],
+      },
+      mark_price: {
+        mark_price: [decimal, "Mark price for the contract."],
+        index_price: [decimal, "Underlying index or oracle price."],
+        funding_rate: [{type: "string", pattern: "^-?[0-9]+(\\.[0-9]+)?$"}, "Signed funding rate as a decimal fraction."],
+        next_funding_ms: [timestamp, "Scheduled time of the next funding payment."],
+      },
+    };
+    return {...observation, ...data[type]};
+  }
+
+  function renderFields(source) {
+    const schema = {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      title: "APEX Tickache · " + feedName(feed.value),
+      type: "object",
+      additionalProperties: false,
+      properties: {},
+      required: [],
+    };
+    const mappings = {
+      ...source.fields,
+      received_ms: "Recorder clock",
+      feed: JSON.stringify(feed.value),
+      recovered: exchange.value === "bingx" || (exchange.value === "mexc" && market.value === "spot") ||
+        (exchange.value === "okx" && feed.value === "agg_trades") ? "Omitted" : "Recorder recovery status",
+    };
+    const rows = [];
+    for (const [key, [rule, description]] of Object.entries(fields(feed.value))) {
+      const required = !optional.has(key) && !(key === "quantity_unit" && isTradeFeed(feed.value));
+      if (required) schema.required.push(key);
+      schema.properties[key] = {...rule, description};
+      const type = Array.isArray(rule.type) ? rule.type.join(" | ") : rule.type;
+      const field = element("div", "", element("code", "", key));
+      if (!required) field.append(element("span", "sub", "Optional"));
+      rows.push([field, type, element("code", "", mappings[key] ?? "Omitted"), description]);
+    }
+    $("#schema-spec").textContent = JSON.stringify(schema, null, 2);
+    $("#schema-table").replaceChildren(table(["Stored field", "JSON type", "Exchange field or rule", "Meaning"], rows));
+  }
+
+  function render() {
+    const source = catalog[exchange.value][market.value + "." + feed.value];
+    const example = source.example;
+    const type = isTradeFeed(feed.value) ? "Trade" : "Observation";
+    $("#schema-storage").textContent = type + " · Schema v" + (isTradeFeed(feed.value) ? 1 : 2) + " · One line per record in NDJSON.gz";
+    $("#schema-channel").textContent = source.transport + " · " + source.channel;
+    $("#schema-item").textContent = source.item === "$"
+      ? "Field names refer to the top level of the original message."
+      : "Fields are relative to " + source.item + ". The $ symbol refers to the message root and [] marks an array element.";
+    $("#schema-note").textContent = [source.note, example?.note].filter(Boolean).join(" ");
+    $("#schema-capture").textContent = example
+      ? exchangeName(exchange.value) + " · " + example.symbol + " · Captured " + preciseStamp(example.received_ms) + " UTC"
+      : "No matching event was captured. The field mapping below describes this feed.";
+    $(".schema-samples").hidden = !example;
+    $("#schema-row").textContent = example?.row ?? "";
+    $("#schema-raw").textContent = example?.original ?? "";
+    renderFields(source);
+    saved = {exchange: exchange.value, feed: feed.value, market: market.value};
+  }
+
+  function select(picker, keys, label, preferred) {
+    picker.replaceChildren(...keys.map(key => new Option(label(key), key)));
+    if (keys.includes(preferred)) picker.value = preferred;
+    picker.disabled = keys.length < 2;
+  }
+
+  function changeMarketOptions() {
+    const markets = ["spot", "futures"].filter(name => catalog[exchange.value][name + "." + feed.value]);
+    select(market, markets, name => name === "spot" ? "Spot" : "Futures · " + marketName(exchange.value, name).replace(/ Futures$/, ""), saved.market);
+    render();
+  }
+
+  function changeExchangeOptions() {
+    const venues = Object.keys(catalog).filter(name => Object.keys(catalog[name]).some(key => key.endsWith("." + feed.value)));
+    select(exchange, venues, exchangeName, saved.exchange);
+    changeMarketOptions();
+  }
+
+  async function open() {
+    if (initialized) return;
+    status.hidden = false;
+    status.textContent = "Loading schemas…";
+    try {
+      if (!catalog) {
+        pending ??= fetch("./schemas.json", {credentials: "omit"}).then(response => {
+          if (!response.ok) throw new Error("Schema file unavailable");
+          return response.json();
+        });
+        catalog = await pending;
+      }
+      if (view !== "schemas") return;
+      const active = streams.find(stream => stream.id === selected);
+      saved = active ?? {exchange: "binance", market: "spot", feed: "trades"};
+      select(feed, types, feedName, saved.feed);
+      changeExchangeOptions();
+      initialized = true;
+      content.hidden = false;
+      status.hidden = true;
+    } catch {
+      pending = null;
+      status.replaceChildren("Could not load the schema reference. ", button("Retry", open, "link"));
+    }
+  }
+
+  function toggle(spec) {
+    panel.hidden = !spec;
+    definition.textContent = spec ? "Hide JSON Schema" : "View JSON Schema";
+    definition.setAttribute("aria-expanded", String(spec));
+  }
+  definition.onclick = () => toggle(panel.hidden);
+  feed.onchange = changeExchangeOptions;
+  exchange.onchange = changeMarketOptions;
+  market.onchange = render;
+  for (const control of all("#schemas [data-copy]")) {
+    control.onclick = async () => {
+      const target = document.getElementById(control.dataset.copy);
+      try {
+        await navigator.clipboard.writeText(target.textContent);
+        showNotice(target.id === "schema-spec" ? "JSON Schema copied." : "JSON copied.");
+      } catch {
+        window.getSelection().selectAllChildren(target);
+        showNotice("Text selected. Use your browser’s Copy command.");
+      }
+    };
+  }
+
+  function reset() {
+    initialized = false;
+    content.hidden = true;
+    toggle(false);
+  }
+  return {open, reset};
+})();
+
+// The same reference works on Pages and on the local service before sign-in.
+function schemaRoute() {
+  if (session) return;
+  if (location.hash === "#schemas") {
+    $("#gateway").hidden = true;
+    $("#dashboard").hidden = false;
+    switchView("schemas");
+  } else if (view === "schemas") {
+    disconnect();
+  }
+}
+window.addEventListener("hashchange", schemaRoute);
+schemaRoute();

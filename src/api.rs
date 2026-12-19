@@ -166,6 +166,23 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
             asset!("api.js", "text/javascript; charset=utf-8"),
         )
         .route(
+            "/schemas.js",
+            asset!("schemas.js", "text/javascript; charset=utf-8"),
+        )
+        .route("/schemas.json", asset!("schemas.json", "application/json"))
+        .route(
+            "/exchange-coverage.drawio.png",
+            get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "image/png"),
+                        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    ],
+                    include_bytes!("../docs/exchange-coverage.drawio.png").as_slice(),
+                )
+            }),
+        )
+        .route(
             "/styles.css",
             asset!("styles.css", "text/css; charset=utf-8"),
         )

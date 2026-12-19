@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="./styles.css">
   <script src="./app.js" defer></script>
   <script src="./api.js" defer></script>
+  <script src="./schemas.js" defer></script>
 </head>
 <body>
   <header>
@@ -20,6 +21,7 @@
         <button data-view="snapshots">Snapshots</button>
         <button data-view="service">Service</button>
         <button data-view="api">API</button>
+        <button data-view="schemas">Data schemas</button>
       </nav>
       <div class="row connection">
         <span class="dot" id="server">Disconnected</span>
@@ -51,12 +53,14 @@
         <p>Enter the HTTPS address of the server running Tickache. Choose <strong>Use localhost</strong> if it runs on this computer and allow local network access if prompted.</p>
         <p>For cross-origin access, add <code id="origin"></code> to <code>TICKACHE_ORIGINS</code> on the server.</p>
       </details>
+      <a href="#schemas" class="schema-link">Browse data schemas</a>
     </section>
 
     <div id="dashboard" hidden>
       <div class="between heading">
         <h1 id="page-title" tabindex="-1">Streams</h1>
-        <div class="row"><span class="sub" id="refreshed"></span><button id="refresh">Refresh</button></div>
+        <a class="schema-link" id="schema-back" href="#connect" hidden>Connect to server</a>
+        <div class="row" id="status-controls"><span class="sub" id="refreshed"></span><button id="refresh">Refresh</button></div>
       </div>
       <p role="alert" class="error" id="problem" hidden></p>
       <section id="streams" aria-label="Streams">
@@ -89,6 +93,44 @@
           <div class="action"><p>Reload the service and reconnect streams.</p><button id="restart">Restart service</button></div>
           <div class="action"><p>Stop collection and the API. Start again on the host.</p><button class="danger" id="stop">Stop service</button></div>
           <div class="action"><p>Delete current and closed snapshots for all streams.</p><button class="danger" id="clear">Clear all data</button></div>
+        </div>
+      </section>
+      <section id="schemas" aria-label="Data schemas" hidden>
+        <div class="panel schema-pickers">
+          <div><label for="schema-feed">Stream type</label><select id="schema-feed"></select></div>
+          <div><label for="schema-exchange">Exchange</label><select id="schema-exchange"></select></div>
+          <div><label for="schema-market">Market</label><select id="schema-market"></select></div>
+          <a class="schema-link" href="./exchange-coverage.drawio.png" target="_blank" rel="noopener">Exchange coverage ↗</a>
+        </div>
+        <p id="schema-status" role="status" hidden></p>
+        <div id="schema-content" hidden>
+          <div class="between schema-caption">
+            <p id="schema-capture" aria-live="polite"></p>
+            <button class="link" id="schema-definition" aria-expanded="false" aria-controls="schema-definition-panel">View JSON Schema</button>
+          </div>
+          <div class="panel schema-code" id="schema-definition-panel" hidden>
+            <div class="between"><h2>Unified JSON Schema</h2><button data-copy="schema-spec">Copy schema</button></div>
+            <pre id="schema-spec" tabindex="0" aria-label="Unified JSON Schema"></pre>
+          </div>
+          <div class="schema-samples">
+            <section class="panel schema-code">
+              <div class="between"><h2>Unified record</h2><button data-copy="schema-row">Copy JSON</button></div>
+              <p id="schema-storage"></p>
+              <pre id="schema-row" tabindex="0" aria-label="Stored JSON record"></pre>
+            </section>
+            <section class="panel schema-code">
+              <div class="between"><h2>Original message</h2><button data-copy="schema-raw">Copy JSON</button></div>
+              <p id="schema-channel"></p>
+              <pre id="schema-raw" tabindex="0" aria-label="Exchange message"></pre>
+            </section>
+          </div>
+          <p class="hint" id="schema-note"></p>
+          <section class="panel schema-fields">
+            <h2>Field mapping</h2>
+            <p id="schema-item"></p>
+            <div id="schema-table"></div>
+          </section>
+          <p class="hint">Timestamps are UTC Unix milliseconds. Decimal values are strings to preserve precision. A null field has no available value. Optional fields may be omitted.</p>
         </div>
       </section>
       <section id="api" aria-label="API" hidden>

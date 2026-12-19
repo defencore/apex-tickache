@@ -30,6 +30,10 @@ In **Streams → New stream**, choose **Binance**, **USD-M Futures**, **SOLUSDT*
 
 ### Exchanges and feeds
 
+![Supported spot and futures feeds, including trade recovery by exchange and market](docs/exchange-coverage.drawio.png)
+
+Open [exchange-coverage.drawio.png](docs/exchange-coverage.drawio.png) in draw.io to edit the matrix. Keep **Include a copy of my diagram** enabled on export.
+
 Every adapter lists active Spot pairs and perpetual contracts. Set `market` to `spot` or `futures`. Each exchange has a separate symbol catalog and separate streams, so a pair on two exchanges produces two independent caches. Use `market_feeds[exchange][market]` from `GET /api/v1/exchanges` for the allowed choices. The older `feeds` field lists the union across both markets. Unsupported combinations are rejected before market discovery.
 
 | Exchange | Futures market | Individual `trades` | `agg_trades` |
@@ -86,6 +90,14 @@ Order books contain **up to five best levels per side**. Each sample stands alon
 Liquidations appear only when the exchange reports an event. Empty windows produce no archive. Binance reports at most the largest liquidation order per symbol per second. Bitget reports at most one event per symbol and position side per second. OKX publishes a subset of reports. This data cannot establish a complete count. The dashboard shows **Waiting** during quiet periods. Order books, liquidations, mark prices and open interest are observations. The service never invents historical observations between samples.
 
 For source details see [Binance liquidation snapshots](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/market), [Bybit liquidations](https://bybit-exchange.github.io/docs/v5/websocket/public/all-liquidation), [Bybit books](https://bybit-exchange.github.io/docs/v5/market/orderbook), [OKX liquidation orders](https://www.okx.com/docs-v5/en/#public-data-websocket-liquidation-orders-channel) and [Hyperliquid book snapshots](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint).
+
+### Browse data schemas
+
+Open [Data schemas](https://apex.tickache.defencore.com/#schemas) or the [local reference](http://127.0.0.1:8787/#schemas) without signing in. The same tab is available after connecting. Choose a stream type, exchange and market to compare a normalized archive row with the public message that produced it. The field table explains source paths, conversions, optional fields and units. **View JSON Schema** shows a copyable schema for one stored row of the selected type across all exchanges.
+
+The [reference captures](web/schemas.json) cover all 70 supported combinations. They were recorded from public production feeds on 2026-12-19 UTC. Each example shows its actual receipt time. The recorder writes one JSON object per line, using schema v1 for trades and aggregates and v2 for other observations. The viewer adds indentation for readability. It keeps original timestamp precision on the exchange side and shows normalized UTC milliseconds on the stored side.
+
+The reference uses decoded messages. MEXC Spot Protobuf frames appear as JSON. Notes identify shortened batches, five-level book excerpts and omitted participant identifiers. Copies preserve numeric text, including nanosecond timestamps larger than a JavaScript safe integer. Browsing the reference never starts a subscription or requests cached user data.
 
 ## Use the API
 
@@ -255,7 +267,7 @@ GitHub Pages hosts the static dashboard at [apex.tickache.defencore.com](https:/
 
 1. In [repository Pages settings](https://github.com/defencore/apex-tickache/settings/pages), select **GitHub Actions** under **Build and deployment**. Set **Custom domain** to `apex.tickache.defencore.com` and save. The workflow checks this setting against [web/CNAME](web/CNAME). GitHub Actions deployments require the domain to be configured in Pages settings.
 2. Verify the [custom domain](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site) and its DNS record. In the `defencore.com` zone the CNAME named `apex.tickache` should point directly to `defencore.github.io`. Enable **Enforce HTTPS** when the certificate is ready.
-3. Push to `main` or use **Actions → Deploy dashboard → Run workflow**. The [workflow](.github/workflows/pages.yml) runs on changes to `web/`, its [packaging script](deploy/prepare-pages.sh) or the workflow itself. It publishes only the HTML, CSS, JavaScript, SVG and domain file. It requires no application token or exchange credentials.
+3. Push to `main` or use **Actions → Deploy dashboard → Run workflow**. The [workflow](.github/workflows/pages.yml) runs on changes to `web/`, the coverage diagram, its [packaging script](deploy/prepare-pages.sh) or the workflow itself. It publishes the dashboard, public schema reference, editable coverage PNG and domain file. It requires no application token or exchange credentials.
 4. Check the deployment in **Actions**, then open the HTTPS dashboard. To inspect the same package locally, run the following commands from the repository root.
 
 ```sh
@@ -319,6 +331,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 node --check web/app.js
 node --check web/api.js
+node --check web/schemas.js
 
 # Live integration checks for Bitget, BingX, Gate.io, HTX, KuCoin and MEXC
 cargo test --release --locked --test service live_public_ -- --ignored --test-threads=6
@@ -340,4 +353,4 @@ Implement `model::Exchange` in `src/exchange/` and register it in `exchange::ada
 
 Declare feed capabilities with `feeds`. Implement `polls` for REST sources. The default `supports` method applies the market restrictions in `Feed::available_on`. Use `exchange_limit` for shared connection budgets and `stream_limit` for per-market, per-feed limits. The default ID policy treats IDs as opaque. Opt into `IdPolicy::Sequential` only for contiguous, increasing numeric IDs. For opaque IDs, implement `history_mode(market, feed)` and `history` only where the venue can return the same native trades in newest-first order.
 
-Use `common::Pairs` to exclude ambiguous names, `common::decimal` to expand scientific notation losslessly and `common::epoch_ms` or `common::deserialize_ms` on every exchange timestamp. Add exchange labels and market-specific notes in `web/app.js`, then add a production feed check in `tests/service.rs`.
+Use `common::Pairs` to exclude ambiguous names, `common::decimal` to expand scientific notation losslessly and `common::epoch_ms` or `common::deserialize_ms` on every exchange timestamp. Add exchange labels and market-specific notes in `web/app.js`, then add a production feed check in `tests/service.rs`. Update the coverage diagram and provide a field mapping and a matching pair of real public data examples for each new market feed in `web/schemas.json`. Remove participant identifiers and credentials. The schema reference test compares the examples against the active adapter catalog and the Rust archive types.

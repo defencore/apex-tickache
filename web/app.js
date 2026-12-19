@@ -242,6 +242,7 @@ $("#connect").onsubmit = async event => {
 function disconnect() {
   session?.abort.abort();
   apiGuide.reset();
+  schemaGuide.reset();
   session = null;
   view = "streams";
   ++statusRequest;
@@ -273,22 +274,25 @@ function switchView(next) {
   view = next;
   for (const item of all("nav button")) {
     const active = next === item.dataset.view;
-    $("#" + item.dataset.view).hidden = !active || (view !== "api" && !$("#problem").hidden);
+    $("#" + item.dataset.view).hidden = !active || (view !== "api" && view !== "schemas" && !$("#problem").hidden);
     if (active) item.setAttribute("aria-current", "page");
     else item.removeAttribute("aria-current");
   }
   $("#add").hidden = next !== "streams";
-  $("#page-title").textContent = next === "api" ? "API" : capitalize(next);
+  $("#status-controls").hidden = view === "schemas";
+  $("#schema-back").hidden = view !== "schemas" || !!session;
+  $("#page-title").textContent = $("nav button[aria-current]").textContent;
   $("#page-title").focus({preventScroll: true});
   if (view === "snapshots" && $("#problem").hidden) loadSnapshots();
   if (view === "api") apiGuide.open();
+  if (view === "schemas") schemaGuide.open();
 }
 for (const node of all("nav button")) node.onclick = () => switchView(node.dataset.view);
 function showProblem(message) {
   $("#problem").textContent = message;
   $("#problem").hidden = !message;
   for (const item of all("nav button")) {
-    $("#" + item.dataset.view).hidden = (!!message && view !== "api") || view !== item.dataset.view;
+    $("#" + item.dataset.view).hidden = (!!message && view !== "api" && view !== "schemas") || view !== item.dataset.view;
   }
 }
 let statusRequest = 0;

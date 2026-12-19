@@ -184,6 +184,7 @@ async fn embedded_dashboard_scripts_are_public_javascript() {
     for (path, script) in [
         ("/app.js", include_str!("../../web/app.js")),
         ("/api.js", include_str!("../../web/api.js")),
+        ("/schemas.js", include_str!("../../web/schemas.js")),
     ] {
         let response = client
             .send(HttpRequest::get(path).body(Body::empty()).unwrap(), 200)
@@ -198,6 +199,62 @@ async fn embedded_dashboard_scripts_are_public_javascript() {
         );
         assert_eq!(bytes(response).await.as_ref(), script.as_bytes());
     }
+    client.close().await;
+}
+
+#[tokio::test]
+async fn schema_reference_covers_every_market_feed_and_round_trips_real_rows() {
+    use crate::model::Record;
+    let dir = tempdir().unwrap();
+    let client = Client::open(dir.path()).await;
+    let asset = |path| HttpRequest::get(path).body(Body::empty()).unwrap();
+    let response = client.send(asset("/schemas.json"), 200).await;
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    let reference = json_body(response).await;
+    let catalog = client.get("/exchanges").await;
+    let venues = catalog["market_feeds"].as_object().unwrap();
+    assert_eq!(reference.as_object().unwrap().len(), venues.len());
+    for (venue, markets) in venues {
+        let entries = reference[venue].as_object().unwrap();
+        let mut expected = 0;
+        for (market, feeds) in markets.as_object().unwrap() {
+            for feed in feeds.as_array().unwrap() {
+                expected += 1;
+                let key = format!("{market}.{}", feed.as_str().unwrap());
+                let source = &entries[&key];
+                let example = &source["example"];
+                let raw: &serde_json::value::RawValue =
+                    serde_json::from_str(example["original"].as_str().unwrap()).unwrap();
+                assert!(raw.get().starts_with(['{', '[']));
+                let text = example["row"].as_str().unwrap();
+                let row: Record = serde_json::from_str(text).unwrap();
+                let feed: Feed = serde_json::from_value(feed.clone()).unwrap();
+                match &row {
+                    Record::Trade(_) => assert!(feed.is_trade()),
+                    Record::Observation(obs) => obs.validate(feed).unwrap(),
+                }
+                let json: Value = serde_json::from_str(text).unwrap();
+                assert_eq!(serde_json::to_value(&row).unwrap(), json, "{venue} {key}");
+                assert_eq!(json["received_ms"], example["received_ms"]);
+                for field in json.as_object().unwrap().keys() {
+                    if !matches!(field.as_str(), "feed" | "received_ms" | "recovered") {
+                        assert!(
+                            source["fields"][field]
+                                .as_str()
+                                .is_some_and(|s| !s.is_empty()),
+                            "Missing mapping for {venue} {key} {field}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(entries.len(), expected, "{venue}");
+    }
+    let png = client
+        .send(asset("/exchange-coverage.drawio.png"), 200)
+        .await;
+    assert_eq!(png.headers()[header::CONTENT_TYPE], "image/png");
+    assert!(bytes(png).await.windows(6).any(|w| w == b"mxfile"));
     client.close().await;
 }
 

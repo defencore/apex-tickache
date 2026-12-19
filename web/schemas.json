@@ -1,0 +1,1504 @@
+{
+  "binance": {
+    "spot.trades": {
+      "transport": "WebSocket",
+      "channel": "{symbol}@trade",
+      "item": "$",
+      "fields": {
+        "id": "t",
+        "price": "p",
+        "quantity": "q",
+        "buyer_maker": "m",
+        "trade_ms": "T",
+        "event_ms": "E or null on recovery",
+        "first_id": "null",
+        "last_id": "null",
+        "quote_quantity": "quoteQty on REST recovery when available",
+        "is_rpi_trade": "isRPITrade on REST recovery when available"
+      },
+      "note": "Each message carries one fill. The maker flag is true when the buyer provided liquidity.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690148646,
+        "row": "{\n  \"id\": 7053543661,\n  \"price\": \"47296.38000000\",\n  \"quantity\": \"0.10999000\",\n  \"buyer_maker\": true,\n  \"trade_ms\": 1797690148523,\n  \"event_ms\": 1797690148524,\n  \"received_ms\": 1797690148646,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "{\n  \"e\": \"trade\",\n  \"E\": 1797690148524,\n  \"s\": \"BTCUSDT\",\n  \"t\": 7053543661,\n  \"p\": \"47296.38000000\",\n  \"q\": \"0.10999000\",\n  \"T\": 1797690148523,\n  \"m\": true,\n  \"M\": true\n}"
+      }
+    },
+    "spot.agg_trades": {
+      "transport": "WebSocket",
+      "channel": "{symbol}@aggTrade",
+      "item": "$",
+      "fields": {
+        "id": "a",
+        "price": "p",
+        "quantity": "q",
+        "buyer_maker": "m",
+        "trade_ms": "T",
+        "event_ms": "E or null on recovery",
+        "first_id": "f",
+        "last_id": "l"
+      },
+      "note": "The aggregate ID identifies a group of fills for one taker order. The first and last trade IDs are inclusive.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690148392,
+        "row": "{\n  \"id\": 4174754882,\n  \"price\": \"47296.39000000\",\n  \"quantity\": \"0.00273000\",\n  \"buyer_maker\": false,\n  \"trade_ms\": 1797690147990,\n  \"event_ms\": 1797690147990,\n  \"received_ms\": 1797690148392,\n  \"first_id\": 7053543660,\n  \"last_id\": 7053543660\n}",
+        "original": "{\n  \"e\": \"aggTrade\",\n  \"E\": 1797690147990,\n  \"s\": \"BTCUSDT\",\n  \"a\": 4174754882,\n  \"p\": \"47296.39000000\",\n  \"q\": \"0.00273000\",\n  \"f\": 7053543660,\n  \"l\": 7053543660,\n  \"T\": 1797690147990,\n  \"m\": false,\n  \"M\": true\n}"
+      }
+    },
+    "spot.order_book": {
+      "transport": "WebSocket",
+      "channel": "{symbol}@depth5",
+      "item": "$",
+      "fields": {
+        "id": "lastUpdateId",
+        "source_ms": "null",
+        "event_ms": "null",
+        "bids": "bids[]",
+        "asks": "asks[]",
+        "quantity_unit": "\"base\""
+      },
+      "note": "The stream identifies the symbol and supplies up to five levels per side. Binance omits exchange timestamps from this snapshot.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690152415,
+        "row": "{\n  \"id\": 105697113478,\n  \"source_ms\": null,\n  \"event_ms\": null,\n  \"received_ms\": 1797690152415,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"47296.38000000\", \"1.72749000\"],\n    [\"47296.37000000\", \"0.00099000\"],\n    [\"47296.14000000\", \"0.00030000\"],\n    [\"47295.67000000\", \"0.00011000\"],\n    [\"47295.48000000\", \"0.00605000\"]\n  ],\n  \"asks\": [\n    [\"47296.39000000\", \"8.60387000\"],\n    [\"47296.40000000\", \"0.78442000\"],\n    [\"47296.42000000\", \"0.00011000\"],\n    [\"47296.43000000\", \"0.10686000\"],\n    [\"47296.64000000\", \"0.00663000\"]\n  ],\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"lastUpdateId\": 105697113478,\n  \"bids\": [\n    [\"47296.38000000\", \"1.72749000\"],\n    [\"47296.37000000\", \"0.00099000\"],\n    [\"47296.14000000\", \"0.00030000\"],\n    [\"47295.67000000\", \"0.00011000\"],\n    [\"47295.48000000\", \"0.00605000\"]\n  ],\n  \"asks\": [\n    [\"47296.39000000\", \"8.60387000\"],\n    [\"47296.40000000\", \"0.78442000\"],\n    [\"47296.42000000\", \"0.00011000\"],\n    [\"47296.43000000\", \"0.10686000\"],\n    [\"47296.64000000\", \"0.00663000\"]\n  ]\n}"
+      }
+    },
+    "futures.trades": {
+      "transport": "REST",
+      "channel": "/fapi/v1/trades?symbol={symbol}&limit={limit}",
+      "item": "$[]",
+      "fields": {
+        "id": "id",
+        "price": "price",
+        "quantity": "qty",
+        "quote_quantity": "quoteQty if present",
+        "is_rpi_trade": "isRPITrade or isRpiTrade if present",
+        "buyer_maker": "isBuyerMaker",
+        "trade_ms": "time",
+        "event_ms": "null",
+        "first_id": "null",
+        "last_id": "null"
+      },
+      "note": "The service polls individual fills about once per second and skips previously seen IDs. Page size adapts between 64 and 1,000 fills.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690145703,
+        "row": "{\n  \"id\": 8552819685,\n  \"price\": \"47279.60\",\n  \"quantity\": \"0.212\",\n  \"quote_quantity\": \"10023.27\",\n  \"is_rpi_trade\": false,\n  \"buyer_maker\": true,\n  \"trade_ms\": 1797690145488,\n  \"event_ms\": null,\n  \"received_ms\": 1797690145703,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "[\n  {\n    \"id\": 8552819685,\n    \"price\": \"47279.60\",\n    \"qty\": \"0.212\",\n    \"quoteQty\": \"10023.27\",\n    \"time\": 1797690145488,\n    \"isBuyerMaker\": true,\n    \"isRPITrade\": false\n  }\n]",
+        "note": "This excerpt retains the matching trade from a batch of 64."
+      }
+    },
+    "futures.agg_trades": {
+      "transport": "WebSocket",
+      "channel": "{symbol}@aggTrade",
+      "item": "$",
+      "fields": {
+        "id": "a",
+        "price": "p",
+        "quantity": "q",
+        "buyer_maker": "m",
+        "trade_ms": "T",
+        "event_ms": "E or null on recovery",
+        "first_id": "f",
+        "last_id": "l"
+      },
+      "note": "Each row covers an aggregate of futures fills. The aggregate ID has its own sequence, and the first and last IDs identify the underlying fills.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690150526,
+        "row": "{\n  \"id\": 3639733445,\n  \"price\": \"47274.50\",\n  \"quantity\": \"0.427\",\n  \"buyer_maker\": true,\n  \"trade_ms\": 1797690150258,\n  \"event_ms\": 1797690150408,\n  \"received_ms\": 1797690150526,\n  \"first_id\": 8552819823,\n  \"last_id\": 8552819830\n}",
+        "original": "{\n  \"e\": \"aggTrade\",\n  \"E\": 1797690150408,\n  \"a\": 3639733445,\n  \"s\": \"BTCUSDT\",\n  \"p\": \"47274.50\",\n  \"q\": \"0.427\",\n  \"nq\": \"0.427\",\n  \"f\": 8552819823,\n  \"l\": 8552819830,\n  \"T\": 1797690150258,\n  \"m\": true,\n  \"st\": 1\n}"
+      }
+    },
+    "futures.order_book": {
+      "transport": "WebSocket",
+      "channel": "{symbol}@depth5@500ms",
+      "item": "$",
+      "fields": {
+        "id": "u",
+        "source_ms": "T",
+        "event_ms": "E",
+        "bids": "b[]",
+        "asks": "a[]",
+        "quantity_unit": "\"base\""
+      },
+      "note": "Each update contains up to five levels per side. Binance reports both the transaction time and the publication time.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690153111,
+        "row": "{\n  \"id\": 12490968442019,\n  \"source_ms\": 1797690151349,\n  \"event_ms\": 1797690151353,\n  \"received_ms\": 1797690153111,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"47274.50\", \"4.742\"],\n    [\"47274.40\", \"0.006\"],\n    [\"47274.30\", \"0.150\"],\n    [\"47274.20\", \"0.615\"],\n    [\"47274.10\", \"0.059\"]\n  ],\n  \"asks\": [\n    [\"47274.60\", \"10.243\"],\n    [\"47274.70\", \"0.004\"],\n    [\"47274.80\", \"0.646\"],\n    [\"47274.90\", \"0.620\"],\n    [\"47275.00\", \"0.004\"]\n  ],\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"e\": \"depthUpdate\",\n  \"E\": 1797690151353,\n  \"T\": 1797690151349,\n  \"s\": \"BTCUSDT\",\n  \"ps\": \"BTCUSDT\",\n  \"U\": 12490968409475,\n  \"u\": 12490968442019,\n  \"pu\": 12490968409337,\n  \"b\": [\n    [\"47274.50\", \"4.742\"],\n    [\"47274.40\", \"0.006\"],\n    [\"47274.30\", \"0.150\"],\n    [\"47274.20\", \"0.615\"],\n    [\"47274.10\", \"0.059\"]\n  ],\n  \"a\": [\n    [\"47274.60\", \"10.243\"],\n    [\"47274.70\", \"0.004\"],\n    [\"47274.80\", \"0.646\"],\n    [\"47274.90\", \"0.620\"],\n    [\"47275.00\", \"0.004\"]\n  ],\n  \"st\": 1\n}"
+      }
+    },
+    "futures.liquidations": {
+      "transport": "WebSocket",
+      "channel": "{symbol}@forceOrder",
+      "item": "o",
+      "fields": {
+        "id": "null",
+        "source_ms": "T",
+        "event_ms": "$.E",
+        "side": "S in lowercase",
+        "price": "p",
+        "price_type": "\"order\"",
+        "quantity": "q",
+        "quantity_unit": "\"base\"",
+        "average_price": "ap if present",
+        "filled_quantity": "z if present"
+      },
+      "note": "Binance publishes at most one liquidation order per symbol per second. The original order size and cumulative filled size can differ.",
+      "example": {
+        "symbol": "SUIUSDT",
+        "received_ms": 1797690059285,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690058156,\n  \"event_ms\": 1797690059162,\n  \"received_ms\": 1797690059285,\n  \"feed\": \"liquidations\",\n  \"side\": \"sell\",\n  \"price\": \"0.603300\",\n  \"price_type\": \"order\",\n  \"quantity\": \"1221.9\",\n  \"quantity_unit\": \"base\",\n  \"average_price\": \"0.609000\",\n  \"filled_quantity\": \"1221.9\"\n}",
+        "original": "{\n  \"e\": \"forceOrder\",\n  \"E\": 1797690059162,\n  \"o\": {\n    \"s\": \"SUIUSDT\",\n    \"S\": \"SELL\",\n    \"o\": \"LIMIT\",\n    \"f\": \"IOC\",\n    \"q\": \"1221.9\",\n    \"p\": \"0.603300\",\n    \"ap\": \"0.609000\",\n    \"X\": \"FILLED\",\n    \"l\": \"613.6\",\n    \"z\": \"1221.9\",\n    \"T\": 1797690058156,\n    \"ps\": \"SUIUSDT\",\n    \"st\": 1\n  }\n}",
+        "note": "Captured from the public all-symbol stream, which uses the same order format."
+      }
+    },
+    "futures.open_interest": {
+      "transport": "REST",
+      "channel": "/fapi/v1/openInterest?symbol={symbol}",
+      "item": "$",
+      "fields": {
+        "id": "null",
+        "source_ms": "time",
+        "event_ms": "null",
+        "open_interest": "openInterest",
+        "quantity_unit": "\"base\""
+      },
+      "note": "The service polls about every five seconds. Binance supplies a single measurement time for each response.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690145371,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690143068,\n  \"event_ms\": null,\n  \"received_ms\": 1797690145371,\n  \"feed\": \"open_interest\",\n  \"open_interest\": \"115414.557\",\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"symbol\": \"BTCUSDT\",\n  \"openInterest\": \"115414.557\",\n  \"time\": 1797690143068\n}"
+      }
+    },
+    "futures.mark_price": {
+      "transport": "WebSocket",
+      "channel": "{symbol}@markPrice@1s",
+      "item": "$",
+      "fields": {
+        "id": "null",
+        "source_ms": "E",
+        "event_ms": "null",
+        "mark_price": "p",
+        "index_price": "i if nonempty",
+        "funding_rate": "r if nonempty",
+        "next_funding_ms": "T if present"
+      },
+      "note": "The stream updates once per second. The publication time dates the sample, while the next funding time points to a future payment.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690152461,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690152000,\n  \"event_ms\": null,\n  \"received_ms\": 1797690152461,\n  \"feed\": \"mark_price\",\n  \"mark_price\": \"47277.74739855\",\n  \"index_price\": \"47299.40978261\",\n  \"funding_rate\": \"0.00006163\",\n  \"next_funding_ms\": 1797696000000\n}",
+        "original": "{\n  \"e\": \"markPriceUpdate\",\n  \"E\": 1797690152000,\n  \"s\": \"BTCUSDT\",\n  \"p\": \"47277.74739855\",\n  \"ap\": \"47277.74739855\",\n  \"P\": \"47299.74178164\",\n  \"i\": \"47299.40978261\",\n  \"r\": \"0.00006163\",\n  \"T\": 1797696000000,\n  \"st\": 1\n}"
+      }
+    }
+  },
+  "bingx": {
+    "spot.trades": {
+      "transport": "WebSocket",
+      "channel": "{symbol}@trade",
+      "item": "data",
+      "fields": {
+        "id": "t",
+        "price": "p",
+        "quantity": "q",
+        "buyer_maker": "m",
+        "trade_ms": "T as ms",
+        "event_ms": "E as ms if present, otherwise null",
+        "first_id": "null",
+        "last_id": "null"
+      },
+      "note": "Each fill keeps its native trade ID. Spot REST quantities can differ from the live feed, so the adapter skips REST recovery.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690153256,
+        "row": "{\n  \"id\": \"254474083\",\n  \"price\": \"47295.23\",\n  \"quantity\": \"0.000169\",\n  \"buyer_maker\": true,\n  \"trade_ms\": 1797690152393,\n  \"event_ms\": 1797690152404,\n  \"received_ms\": 1797690153256,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "{\n  \"code\": 0,\n  \"data\": {\n    \"E\": 1797690152404,\n    \"T\": 1797690152393,\n    \"e\": \"trade\",\n    \"m\": true,\n    \"p\": \"47295.23\",\n    \"q\": \"0.000169\",\n    \"s\": \"BTC-USDT\",\n    \"t\": \"254474083\"\n  },\n  \"dataType\": \"BTC-USDT@trade\",\n  \"success\": true,\n  \"timestamp\": 1797690152404\n}"
+      }
+    },
+    "spot.order_book": {
+      "transport": "WebSocket",
+      "channel": "{symbol}@depth5",
+      "item": "data",
+      "fields": {
+        "id": "lastUpdateId as a string if present, otherwise null",
+        "source_ms": "$.ts or $.timestamp as ms, otherwise null",
+        "event_ms": "null",
+        "bids": "bids[]",
+        "asks": "asks[] in reverse order",
+        "quantity_unit": "\"base\""
+      },
+      "note": "BingX sends spot asks from highest to lowest price. The adapter reverses them to put the best ask first.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690152612,
+        "row": "{\n  \"id\": \"16973137908\",\n  \"source_ms\": 1797690152530,\n  \"event_ms\": null,\n  \"received_ms\": 1797690152612,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"47295.23\", \"0.007911\"],\n    [\"47292.78\", \"0.963225\"],\n    [\"47292.76\", \"0.222715\"],\n    [\"47292.54\", \"0.000245\"],\n    [\"47292.32\", \"0.000093\"]\n  ],\n  \"asks\": [\n    [\"47295.25\", \"0.005631\"],\n    [\"47297.71\", \"4.527152\"],\n    [\"47297.72\", \"0.946288\"],\n    [\"47298.01\", \"0.000172\"],\n    [\"47298.04\", \"0.004988\"]\n  ],\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"code\": 0,\n  \"data\": {\n    \"asks\": [\n      [\"47298.04\", \"0.004988\"],\n      [\"47298.01\", \"0.000172\"],\n      [\"47297.72\", \"0.946288\"],\n      [\"47297.71\", \"4.527152\"],\n      [\"47295.25\", \"0.005631\"]\n    ],\n    \"bids\": [\n      [\"47295.23\", \"0.007911\"],\n      [\"47292.78\", \"0.963225\"],\n      [\"47292.76\", \"0.222715\"],\n      [\"47292.54\", \"0.000245\"],\n      [\"47292.32\", \"0.000093\"]\n    ],\n    \"lastUpdateId\": 16973137908\n  },\n  \"dataType\": \"BTC-USDT@depth5\",\n  \"success\": true,\n  \"timestamp\": 1797690152530\n}"
+      }
+    },
+    "futures.trades": {
+      "transport": "WebSocket",
+      "channel": "{symbol}@trade",
+      "item": "data[]",
+      "fields": {
+        "id": "t",
+        "price": "p",
+        "quantity": "q",
+        "buyer_maker": "m",
+        "trade_ms": "T as ms",
+        "event_ms": "E as ms if present, otherwise null",
+        "first_id": "null",
+        "last_id": "null"
+      },
+      "note": "Each fill keeps its native trade ID. Perpetual REST timestamps can differ from the live feed, so the adapter skips REST recovery.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690149949,
+        "row": "{\n  \"id\": \"783584473\",\n  \"price\": \"47275.1\",\n  \"quantity\": \"0.0002\",\n  \"buyer_maker\": true,\n  \"trade_ms\": 1797690149866,\n  \"event_ms\": null,\n  \"received_ms\": 1797690149949,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "{\n  \"code\": 0,\n  \"dataType\": \"BTC-USDT@trade\",\n  \"data\": [\n    {\n      \"t\": \"783584473\",\n      \"q\": \"0.0002\",\n      \"p\": \"47275.1\",\n      \"T\": 1797690149866,\n      \"m\": true,\n      \"s\": \"BTC-USDT\"\n    }\n  ]\n}"
+      }
+    },
+    "futures.order_book": {
+      "transport": "WebSocket",
+      "channel": "{symbol}@depth5",
+      "item": "data",
+      "fields": {
+        "id": "lastUpdateId as a string if present, otherwise null",
+        "source_ms": "$.ts or $.timestamp as ms, otherwise null",
+        "event_ms": "null",
+        "bids": "bids[]",
+        "asks": "asks[]",
+        "quantity_unit": "\"base\""
+      },
+      "note": "BingX sends both sides of the perpetual book with the best prices first. The adapter preserves this order.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690150979,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690150611,\n  \"event_ms\": null,\n  \"received_ms\": 1797690150979,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"47275.1\", \"15.2060\"],\n    [\"47274.9\", \"0.4298\"],\n    [\"47274.7\", \"0.6539\"],\n    [\"47274.6\", \"0.5396\"],\n    [\"47274.4\", \"0.6181\"]\n  ],\n  \"asks\": [\n    [\"47275.2\", \"52.7319\"],\n    [\"47275.4\", \"5.4151\"],\n    [\"47275.7\", \"4.4633\"],\n    [\"47275.8\", \"0.2295\"],\n    [\"47276.0\", \"0.0242\"]\n  ],\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"code\": 0,\n  \"dataType\": \"BTC-USDT@depth5\",\n  \"ts\": 1797690150611,\n  \"data\": {\n    \"bids\": [\n      [\"47275.1\", \"15.2060\"],\n      [\"47274.9\", \"0.4298\"],\n      [\"47274.7\", \"0.6539\"],\n      [\"47274.6\", \"0.5396\"],\n      [\"47274.4\", \"0.6181\"]\n    ],\n    \"asks\": [\n      [\"47275.2\", \"52.7319\"],\n      [\"47275.4\", \"5.4151\"],\n      [\"47275.7\", \"4.4633\"],\n      [\"47275.8\", \"0.2295\"],\n      [\"47276.0\", \"0.0242\"]\n    ]\n  }\n}"
+      }
+    },
+    "futures.open_interest": {
+      "transport": "REST",
+      "channel": "/openApi/swap/v2/quote/openInterest?symbol={symbol}",
+      "item": "data",
+      "fields": {
+        "id": "null",
+        "source_ms": "time as ms",
+        "event_ms": "null",
+        "open_interest": "openInterest",
+        "quantity_unit": "\"unspecified\""
+      },
+      "note": "The adapter polls each symbol every five seconds. BingX returns the amount without identifying its unit.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690148576,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690148490,\n  \"event_ms\": null,\n  \"received_ms\": 1797690148576,\n  \"feed\": \"open_interest\",\n  \"open_interest\": \"1025322431.8\",\n  \"quantity_unit\": \"unspecified\"\n}",
+        "original": "{\n  \"code\": 0,\n  \"msg\": \"\",\n  \"data\": {\n    \"openInterest\": \"1025322431.8\",\n    \"symbol\": \"BTC-USDT\",\n    \"time\": 1797690148490\n  }\n}"
+      }
+    },
+    "futures.mark_price": {
+      "transport": "WebSocket",
+      "channel": "{symbol}@markPrice",
+      "item": "data",
+      "fields": {
+        "id": "null",
+        "source_ms": "E as ms",
+        "event_ms": "null",
+        "mark_price": "p"
+      },
+      "note": "The adapter takes the mark price and event time from the symbol’s mark price stream. It stores the event time as the source time.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690150948,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690150796,\n  \"event_ms\": null,\n  \"received_ms\": 1797690150948,\n  \"feed\": \"mark_price\",\n  \"mark_price\": \"47277.4\"\n}",
+        "original": "{\n  \"code\": 0,\n  \"dataType\": \"BTC-USDT@markPrice\",\n  \"data\": {\n    \"e\": \"markPriceUpdate\",\n    \"E\": 1797690150796,\n    \"s\": \"BTC-USDT\",\n    \"p\": \"47277.4\"\n  }\n}"
+      }
+    }
+  },
+  "bitget": {
+    "spot.trades": {
+      "transport": "WebSocket",
+      "channel": "publicTrade",
+      "item": "data[]",
+      "fields": {
+        "id": "i",
+        "price": "p",
+        "quantity": "v",
+        "is_rpi_trade": "isRPI equals \"yes\" if present",
+        "buyer_maker": "S equals \"sell\" or \"Sell\"",
+        "trade_ms": "T as ms",
+        "event_ms": "$.ts",
+        "first_id": "null",
+        "last_id": "null"
+      },
+      "note": "Bitget sends spot fills newest first. The adapter skips the initial snapshot and reverses each update to record executions in order.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690153859,
+        "row": "{\n  \"id\": \"1518188030600134656\",\n  \"price\": \"47294.59\",\n  \"quantity\": \"0.001388\",\n  \"is_rpi_trade\": false,\n  \"buyer_maker\": true,\n  \"trade_ms\": 1797690153741,\n  \"event_ms\": 1797690153743,\n  \"received_ms\": 1797690153859,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "{\n  \"action\": \"update\",\n  \"arg\": {\n    \"instType\": \"spot\",\n    \"topic\": \"publicTrade\",\n    \"symbol\": \"BTCUSDT\"\n  },\n  \"data\": [\n    {\n      \"i\": \"1518188030600134656\",\n      \"p\": \"47294.59\",\n      \"v\": \"0.001388\",\n      \"S\": \"sell\",\n      \"T\": \"1797690153741\",\n      \"L\": \"1518188030600134657\",\n      \"isRPI\": \"no\"\n    }\n  ],\n  \"ts\": 1797690153743\n}",
+        "note": "This excerpt retains the matching trade from a batch of 8."
+      }
+    },
+    "spot.order_book": {
+      "transport": "WebSocket",
+      "channel": "books5",
+      "item": "data[]",
+      "fields": {
+        "id": "seq as a string",
+        "source_ms": "ts as ms",
+        "event_ms": "$.ts",
+        "bids": "b[]",
+        "asks": "a[]",
+        "quantity_unit": "\"base\""
+      },
+      "note": "Each spot snapshot replaces both sides of the book. The sequence identifies the snapshot and quantities are in the base asset.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690155020,
+        "row": "{\n  \"id\": \"1155820437906\",\n  \"source_ms\": 1797690154830,\n  \"event_ms\": 1797690154832,\n  \"received_ms\": 1797690155020,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"47296.33\", \"0.457779\"],\n    [\"47295.79\", \"0.167179\"],\n    [\"47295.69\", \"0.0001\"],\n    [\"47295.15\", \"0.052733\"],\n    [\"47293.75\", \"0.042309\"]\n  ],\n  \"asks\": [\n    [\"47296.34\", \"0.267923\"],\n    [\"47296.44\", \"0.00013\"],\n    [\"47296.83\", \"0.000101\"],\n    [\"47296.87\", \"0.0001\"],\n    [\"47296.92\", \"0.000141\"]\n  ],\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"action\": \"snapshot\",\n  \"arg\": {\n    \"instType\": \"spot\",\n    \"topic\": \"books5\",\n    \"symbol\": \"BTCUSDT\"\n  },\n  \"data\": [\n    {\n      \"a\": [\n        [\"47296.34\", \"0.267923\"],\n        [\"47296.44\", \"0.00013\"],\n        [\"47296.83\", \"0.000101\"],\n        [\"47296.87\", \"0.0001\"],\n        [\"47296.92\", \"0.000141\"]\n      ],\n      \"b\": [\n        [\"47296.33\", \"0.457779\"],\n        [\"47295.79\", \"0.167179\"],\n        [\"47295.69\", \"0.0001\"],\n        [\"47295.15\", \"0.052733\"],\n        [\"47293.75\", \"0.042309\"]\n      ],\n      \"seq\": 1155820437906,\n      \"pseq\": 0,\n      \"ts\": \"1797690154830\"\n    }\n  ],\n  \"ts\": 1797690154832\n}"
+      }
+    },
+    "futures.trades": {
+      "transport": "WebSocket",
+      "channel": "publicTrade",
+      "item": "data[]",
+      "fields": {
+        "id": "i",
+        "price": "p",
+        "quantity": "v",
+        "is_rpi_trade": "isRPI equals \"yes\" if present",
+        "buyer_maker": "S equals \"sell\" or \"Sell\"",
+        "trade_ms": "T as ms",
+        "event_ms": "$.ts",
+        "first_id": "null",
+        "last_id": "null"
+      },
+      "note": "Bitget sends USDT perpetual fills newest first. The adapter skips the initial snapshot and reverses each update to record executions in order.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690153522,
+        "row": "{\n  \"id\": \"1518188028066807808\",\n  \"price\": \"47271.1\",\n  \"quantity\": \"0.0433\",\n  \"is_rpi_trade\": false,\n  \"buyer_maker\": true,\n  \"trade_ms\": 1797690153137,\n  \"event_ms\": 1797690153138,\n  \"received_ms\": 1797690153522,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "{\n  \"action\": \"update\",\n  \"arg\": {\n    \"instType\": \"usdt-futures\",\n    \"topic\": \"publicTrade\",\n    \"symbol\": \"BTCUSDT\"\n  },\n  \"data\": [\n    {\n      \"i\": \"1518188028066807808\",\n      \"p\": \"47271.1\",\n      \"v\": \"0.0433\",\n      \"S\": \"sell\",\n      \"T\": \"1797690153137\",\n      \"L\": \"1518188028066807809\",\n      \"isRPI\": \"no\"\n    }\n  ],\n  \"ts\": 1797690153138\n}"
+      }
+    },
+    "futures.order_book": {
+      "transport": "WebSocket",
+      "channel": "books5",
+      "item": "data[]",
+      "fields": {
+        "id": "seq as a string",
+        "source_ms": "ts as ms",
+        "event_ms": "$.ts",
+        "bids": "b[]",
+        "asks": "a[]",
+        "quantity_unit": "\"base\""
+      },
+      "note": "Each USDT perpetual snapshot replaces both sides of the book. The sequence identifies the snapshot and quantities are in the base asset.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690150645,
+        "row": "{\n  \"id\": \"1441323894815\",\n  \"source_ms\": 1797690150531,\n  \"event_ms\": 1797690150532,\n  \"received_ms\": 1797690150645,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"47271.1\", \"1.4638\"],\n    [\"47271\", \"0.0002\"],\n    [\"47270.4\", \"0.2096\"],\n    [\"47269\", \"0.9044\"],\n    [\"47268.9\", \"0.5568\"]\n  ],\n  \"asks\": [\n    [\"47271.2\", \"3.0099\"],\n    [\"47271.3\", \"0.0245\"],\n    [\"47271.4\", \"0.0042\"],\n    [\"47271.9\", \"0.0076\"],\n    [\"47272\", \"0.0547\"]\n  ],\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"action\": \"snapshot\",\n  \"arg\": {\n    \"instType\": \"usdt-futures\",\n    \"topic\": \"books5\",\n    \"symbol\": \"BTCUSDT\"\n  },\n  \"data\": [\n    {\n      \"a\": [\n        [\"47271.2\", \"3.0099\"],\n        [\"47271.3\", \"0.0245\"],\n        [\"47271.4\", \"0.0042\"],\n        [\"47271.9\", \"0.0076\"],\n        [\"47272\", \"0.0547\"]\n      ],\n      \"b\": [\n        [\"47271.1\", \"1.4638\"],\n        [\"47271\", \"0.0002\"],\n        [\"47270.4\", \"0.2096\"],\n        [\"47269\", \"0.9044\"],\n        [\"47268.9\", \"0.5568\"]\n      ],\n      \"seq\": 1441323894815,\n      \"pseq\": 0,\n      \"ts\": \"1797690150531\"\n    }\n  ],\n  \"ts\": 1797690150532\n}"
+      }
+    },
+    "futures.liquidations": {
+      "transport": "WebSocket",
+      "channel": "liquidation",
+      "item": "data[]",
+      "fields": {
+        "id": "null",
+        "source_ms": "ts as ms",
+        "event_ms": "$.ts",
+        "side": "side reversed from position to closing order",
+        "price": "price",
+        "price_type": "\"liquidation\"",
+        "quantity": "amount",
+        "quantity_unit": "\"quote\""
+      },
+      "note": "The adapter filters the USDT feed by symbol. Bitget reports at most one liquidation per instrument and position side each second, with amounts in USDT.",
+      "example": {
+        "symbol": "WLDUSDT",
+        "received_ms": 1797690086736,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690085358,\n  \"event_ms\": 1797690086614,\n  \"received_ms\": 1797690086736,\n  \"feed\": \"liquidations\",\n  \"side\": \"sell\",\n  \"price\": \"0.252210210211\",\n  \"price_type\": \"liquidation\",\n  \"quantity\": \"23.455549549623\",\n  \"quantity_unit\": \"quote\"\n}",
+        "original": "{\n  \"action\": \"update\",\n  \"arg\": {\n    \"instType\": \"usdt-futures\",\n    \"topic\": \"liquidation\"\n  },\n  \"data\": [\n    {\n      \"symbol\": \"WLDUSDT\",\n      \"side\": \"buy\",\n      \"price\": \"0.252210210211\",\n      \"amount\": \"23.455549549623\",\n      \"ts\": \"1797690085358\"\n    }\n  ],\n  \"ts\": 1797690086614\n}"
+      }
+    },
+    "futures.open_interest": {
+      "transport": "WebSocket",
+      "channel": "ticker",
+      "item": "data[]",
+      "fields": {
+        "id": "null",
+        "source_ms": "$.ts",
+        "event_ms": "null",
+        "open_interest": "openInterest",
+        "quantity_unit": "\"base\""
+      },
+      "note": "Bitget reports open interest in the base asset. The ticker publication time is the only timestamp for this observation.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690151783,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690151533,\n  \"event_ms\": null,\n  \"received_ms\": 1797690151783,\n  \"feed\": \"open_interest\",\n  \"open_interest\": \"36614.115600000495\",\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"action\": \"snapshot\",\n  \"arg\": {\n    \"instType\": \"usdt-futures\",\n    \"topic\": \"ticker\",\n    \"symbol\": \"BTCUSDT\"\n  },\n  \"data\": [\n    {\n      \"highPrice24h\": \"47458.5\",\n      \"lowPrice24h\": \"44139.8\",\n      \"openPrice24h\": \"44167.7\",\n      \"lastPrice\": \"47271.1\",\n      \"turnover24h\": \"2920530663.25964\",\n      \"volume24h\": \"63446.9765\",\n      \"bid1Price\": \"47271.1\",\n      \"ask1Price\": \"47271.2\",\n      \"bid1Size\": \"1.6047\",\n      \"ask1Size\": \"3.0099\",\n      \"price24hPcnt\": \"0.07026\",\n      \"indexPrice\": \"47298.0902173913043475\",\n      \"markPrice\": \"47271.8\",\n      \"fundingRate\": \"0.000013\",\n      \"openInterest\": \"36614.115600000495\",\n      \"deliveryTime\": \"\",\n      \"deliveryStartTime\": \"\",\n      \"deliveryStatus\": \"\",\n      \"nextFundingTime\": \"1797696000000\"\n    }\n  ],\n  \"ts\": 1797690151533\n}"
+      }
+    },
+    "futures.mark_price": {
+      "transport": "WebSocket",
+      "channel": "ticker",
+      "item": "data[]",
+      "fields": {
+        "id": "null",
+        "source_ms": "$.ts",
+        "event_ms": "null",
+        "mark_price": "markPrice",
+        "index_price": "indexPrice if nonempty",
+        "funding_rate": "fundingRate if nonempty",
+        "next_funding_ms": "nextFundingTime as ms if nonempty"
+      },
+      "note": "The adapter uses the ticker publication time for the mark price and omits empty index or funding fields.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690154192,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690154071,\n  \"event_ms\": null,\n  \"received_ms\": 1797690154192,\n  \"feed\": \"mark_price\",\n  \"mark_price\": \"47271.3\",\n  \"index_price\": \"47297.6171739130434779\",\n  \"funding_rate\": \"0.000013\",\n  \"next_funding_ms\": 1797696000000\n}",
+        "original": "{\n  \"action\": \"snapshot\",\n  \"arg\": {\n    \"instType\": \"usdt-futures\",\n    \"topic\": \"ticker\",\n    \"symbol\": \"BTCUSDT\"\n  },\n  \"data\": [\n    {\n      \"highPrice24h\": \"47458.5\",\n      \"lowPrice24h\": \"44139.8\",\n      \"openPrice24h\": \"44167.7\",\n      \"lastPrice\": \"47270.5\",\n      \"turnover24h\": \"2920530663.25964\",\n      \"volume24h\": \"63446.9765\",\n      \"bid1Price\": \"47270.4\",\n      \"ask1Price\": \"47270.5\",\n      \"bid1Size\": \"0.5299\",\n      \"ask1Size\": \"5.4259\",\n      \"price24hPcnt\": \"0.07025\",\n      \"indexPrice\": \"47297.6171739130434779\",\n      \"markPrice\": \"47271.3\",\n      \"fundingRate\": \"0.000013\",\n      \"openInterest\": \"36614.115600000495\",\n      \"deliveryTime\": \"\",\n      \"deliveryStartTime\": \"\",\n      \"deliveryStatus\": \"\",\n      \"nextFundingTime\": \"1797696000000\"\n    }\n  ],\n  \"ts\": 1797690154071\n}"
+      }
+    }
+  },
+  "bybit": {
+    "spot.trades": {
+      "transport": "WebSocket",
+      "channel": "publicTrade.{symbol}",
+      "item": "data[]",
+      "fields": {
+        "id": "i",
+        "price": "p",
+        "quantity": "v",
+        "is_rpi_trade": "RPI if present",
+        "buyer_maker": "S equals \"Sell\"",
+        "trade_ms": "T as ms",
+        "event_ms": "$.ts",
+        "first_id": "null",
+        "last_id": "null"
+      },
+      "note": "The spot stream can publish multiple fills with the same sequence number. The adapter uses the execution ID to identify each fill.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690150125,
+        "row": "{\n  \"id\": \"2290000001312052566\",\n  \"price\": \"47297.5\",\n  \"quantity\": \"0.000107\",\n  \"is_rpi_trade\": false,\n  \"buyer_maker\": true,\n  \"trade_ms\": 1797690149765,\n  \"event_ms\": 1797690149767,\n  \"received_ms\": 1797690150125,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "{\n  \"topic\": \"publicTrade.BTCUSDT\",\n  \"ts\": 1797690149767,\n  \"type\": \"snapshot\",\n  \"data\": [\n    {\n      \"i\": \"2290000001312052566\",\n      \"T\": 1797690149765,\n      \"p\": \"47297.5\",\n      \"v\": \"0.000107\",\n      \"S\": \"Sell\",\n      \"seq\": 122277500901,\n      \"s\": \"BTCUSDT\",\n      \"BT\": false,\n      \"RPI\": false\n    }\n  ]\n}",
+        "note": "This excerpt retains the matching trade from a batch of 2."
+      }
+    },
+    "spot.order_book": {
+      "transport": "REST",
+      "channel": "/v5/market/orderbook?category=spot&symbol={symbol}&limit=5",
+      "item": "result",
+      "fields": {
+        "id": "u",
+        "source_ms": "cts if nonzero, otherwise ts",
+        "event_ms": "ts if cts is nonzero, otherwise null",
+        "bids": "b[]",
+        "asks": "a[]",
+        "quantity_unit": "\"base\""
+      },
+      "note": "The adapter requests a five-level snapshot once per second. The matching engine timestamp takes precedence over the book publication time.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690147321,
+        "row": "{\n  \"id\": 7014342,\n  \"source_ms\": 1797690146926,\n  \"event_ms\": 1797690146929,\n  \"received_ms\": 1797690147321,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"47297.5\", \"0.329621\"],\n    [\"47297.2\", \"0.042292\"],\n    [\"47297\", \"0.042292\"],\n    [\"47296.9\", \"0.042292\"],\n    [\"47296.8\", \"0.042292\"]\n  ],\n  \"asks\": [\n    [\"47297.6\", \"1.052244\"],\n    [\"47297.7\", \"0.022474\"],\n    [\"47297.8\", \"0.022474\"],\n    [\"47298\", \"0.000656\"],\n    [\"47299.2\", \"0.001312\"]\n  ],\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"retCode\": 0,\n  \"retMsg\": \"OK\",\n  \"result\": {\n    \"s\": \"BTCUSDT\",\n    \"a\": [\n      [\"47297.6\", \"1.052244\"],\n      [\"47297.7\", \"0.022474\"],\n      [\"47297.8\", \"0.022474\"],\n      [\"47298\", \"0.000656\"],\n      [\"47299.2\", \"0.001312\"]\n    ],\n    \"b\": [\n      [\"47297.5\", \"0.329621\"],\n      [\"47297.2\", \"0.042292\"],\n      [\"47297\", \"0.042292\"],\n      [\"47296.9\", \"0.042292\"],\n      [\"47296.8\", \"0.042292\"]\n    ],\n    \"ts\": 1797690146929,\n    \"u\": 7014342,\n    \"seq\": 122277497593,\n    \"cts\": 1797690146926\n  },\n  \"retExtInfo\": {},\n  \"time\": 1797690146962\n}"
+      }
+    },
+    "futures.trades": {
+      "transport": "WebSocket",
+      "channel": "publicTrade.{symbol}",
+      "item": "data[]",
+      "fields": {
+        "id": "i",
+        "price": "p",
+        "quantity": "v",
+        "is_rpi_trade": "RPI if present",
+        "buyer_maker": "S equals \"Sell\"",
+        "trade_ms": "T as ms",
+        "event_ms": "$.ts",
+        "first_id": "null",
+        "last_id": "null"
+      },
+      "note": "The linear stream can publish multiple fills with the same sequence number. The adapter uses the execution ID to identify each fill.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690151810,
+        "row": "{\n  \"id\": \"31d50abf-c8e1-5e64-a79d-6423c7523e93\",\n  \"price\": \"47277.40\",\n  \"quantity\": \"0.006\",\n  \"is_rpi_trade\": false,\n  \"buyer_maker\": false,\n  \"trade_ms\": 1797690151692,\n  \"event_ms\": 1797690151694,\n  \"received_ms\": 1797690151810,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "{\n  \"topic\": \"publicTrade.BTCUSDT\",\n  \"type\": \"snapshot\",\n  \"ts\": 1797690151694,\n  \"data\": [\n    {\n      \"T\": 1797690151692,\n      \"s\": \"BTCUSDT\",\n      \"S\": \"Buy\",\n      \"v\": \"0.006\",\n      \"p\": \"47277.40\",\n      \"L\": \"ZeroPlusTick\",\n      \"i\": \"31d50abf-c8e1-5e64-a79d-6423c7523e93\",\n      \"BT\": false,\n      \"RPI\": false,\n      \"seq\": 875648923963\n    }\n  ]\n}"
+      }
+    },
+    "futures.order_book": {
+      "transport": "REST",
+      "channel": "/v5/market/orderbook?category=linear&symbol={symbol}&limit=5",
+      "item": "result",
+      "fields": {
+        "id": "u",
+        "source_ms": "cts if nonzero, otherwise ts",
+        "event_ms": "ts if cts is nonzero, otherwise null",
+        "bids": "b[]",
+        "asks": "a[]",
+        "quantity_unit": "\"base\""
+      },
+      "note": "The adapter requests a five-level snapshot once per second. The matching engine timestamp takes precedence over the book publication time.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690149176,
+        "row": "{\n  \"id\": 4024059,\n  \"source_ms\": 1797690148718,\n  \"event_ms\": 1797690148721,\n  \"received_ms\": 1797690149176,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"47277.30\", \"1.690\"],\n    [\"47277.20\", \"0.001\"],\n    [\"47277.00\", \"0.004\"],\n    [\"47276.70\", \"0.001\"],\n    [\"47276.40\", \"0.001\"]\n  ],\n  \"asks\": [\n    [\"47277.40\", \"13.143\"],\n    [\"47277.50\", \"0.068\"],\n    [\"47277.60\", \"0.105\"],\n    [\"47277.80\", \"0.003\"],\n    [\"47278.00\", \"0.067\"]\n  ],\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"retCode\": 0,\n  \"retMsg\": \"OK\",\n  \"result\": {\n    \"s\": \"BTCUSDT\",\n    \"a\": [\n      [\"47277.40\", \"13.143\"],\n      [\"47277.50\", \"0.068\"],\n      [\"47277.60\", \"0.105\"],\n      [\"47277.80\", \"0.003\"],\n      [\"47278.00\", \"0.067\"]\n    ],\n    \"b\": [\n      [\"47277.30\", \"1.690\"],\n      [\"47277.20\", \"0.001\"],\n      [\"47277.00\", \"0.004\"],\n      [\"47276.70\", \"0.001\"],\n      [\"47276.40\", \"0.001\"]\n    ],\n    \"ts\": 1797690148721,\n    \"u\": 4024059,\n    \"seq\": 875648908262,\n    \"cts\": 1797690148718\n  },\n  \"retExtInfo\": {},\n  \"time\": 1797690148815\n}"
+      }
+    },
+    "futures.liquidations": {
+      "transport": "WebSocket",
+      "channel": "allLiquidation.{symbol}",
+      "item": "data[]",
+      "fields": {
+        "id": "null",
+        "source_ms": "T",
+        "event_ms": "$.ts",
+        "side": "S reversed from position to closing order",
+        "price": "p",
+        "price_type": "\"bankruptcy\"",
+        "quantity": "v",
+        "quantity_unit": "\"base\""
+      },
+      "note": "Bybit reports the position side, bankruptcy price and executed size. The adapter reverses the position side to represent the closing order.",
+      "example": {
+        "symbol": "TAOUSDT",
+        "received_ms": 1797690056597,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690056158,\n  \"event_ms\": 1797690056482,\n  \"received_ms\": 1797690056597,\n  \"feed\": \"liquidations\",\n  \"side\": \"sell\",\n  \"price\": \"177.54\",\n  \"price_type\": \"bankruptcy\",\n  \"quantity\": \"0.554\",\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"topic\": \"allLiquidation.TAOUSDT\",\n  \"type\": \"snapshot\",\n  \"ts\": 1797690056482,\n  \"data\": [\n    {\n      \"T\": 1797690056158,\n      \"s\": \"TAOUSDT\",\n      \"S\": \"Buy\",\n      \"v\": \"0.554\",\n      \"p\": \"177.54\"\n    }\n  ]\n}"
+      }
+    },
+    "futures.open_interest": {
+      "transport": "REST",
+      "channel": "/v5/market/tickers?category=linear&symbol={symbol}",
+      "item": "result.list[]",
+      "fields": {
+        "id": "null",
+        "source_ms": "$.time if present, otherwise null",
+        "event_ms": "null",
+        "open_interest": "openInterest",
+        "quantity_unit": "\"base\""
+      },
+      "note": "Bybit reports both sides of linear open interest in the base asset. The timestamp comes from the REST response.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690148949,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690148833,\n  \"event_ms\": null,\n  \"received_ms\": 1797690148949,\n  \"feed\": \"open_interest\",\n  \"open_interest\": \"67396.68\",\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"retCode\": 0,\n  \"retMsg\": \"OK\",\n  \"result\": {\n    \"category\": \"linear\",\n    \"list\": [\n      {\n        \"symbol\": \"BTCUSDT\",\n        \"lastPrice\": \"47277.40\",\n        \"indexPrice\": \"47298.03\",\n        \"markPrice\": \"47279.44\",\n        \"prevPrice24h\": \"44109.80\",\n        \"price24hPcnt\": \"0.071811\",\n        \"highPrice24h\": \"47472.30\",\n        \"lowPrice24h\": \"44100.00\",\n        \"prevPrice1h\": \"47273.60\",\n        \"openInterest\": \"67396.68\",\n        \"openInterestValue\": \"3186477288.26\",\n        \"singleOpenInterest\": \"33698.34\",\n        \"singleOpenInterestValue\": \"1593238644.13\",\n        \"turnover24h\": \"5136260608.8328\",\n        \"volume24h\": \"111528.1090\",\n        \"fundingRate\": \"0.0001\",\n        \"nextFundingTime\": \"1797696000000\",\n        \"predictedDeliveryPrice\": \"\",\n        \"basisRate\": \"\",\n        \"deliveryFeeRate\": \"\",\n        \"deliveryTime\": \"0\",\n        \"ask1Size\": \"13.143\",\n        \"bid1Price\": \"47277.30\",\n        \"ask1Price\": \"47277.40\",\n        \"bid1Size\": \"1.690\",\n        \"basis\": \"\",\n        \"preOpenPrice\": \"\",\n        \"preQty\": \"\",\n        \"curPreListingPhase\": \"\",\n        \"fundingIntervalHour\": \"8\",\n        \"basisRateYear\": \"\",\n        \"fundingCap\": \"0.00333\"\n      }\n    ]\n  },\n  \"retExtInfo\": {},\n  \"time\": 1797690148833\n}"
+      }
+    },
+    "futures.mark_price": {
+      "transport": "REST",
+      "channel": "/v5/market/tickers?category=linear&symbol={symbol}",
+      "item": "result.list[]",
+      "fields": {
+        "id": "null",
+        "source_ms": "$.time if present, otherwise null",
+        "event_ms": "null",
+        "mark_price": "markPrice",
+        "index_price": "indexPrice if nonempty",
+        "funding_rate": "fundingRate if nonempty",
+        "next_funding_ms": "nextFundingTime as ms if nonempty"
+      },
+      "note": "Bybit supplies a response timestamp for the whole ticker. The adapter samples it once per second and omits empty index or funding fields.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690149365,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690148986,\n  \"event_ms\": null,\n  \"received_ms\": 1797690149365,\n  \"feed\": \"mark_price\",\n  \"mark_price\": \"47279.44\",\n  \"index_price\": \"47298.03\",\n  \"funding_rate\": \"0.0001\",\n  \"next_funding_ms\": 1797696000000\n}",
+        "original": "{\n  \"retCode\": 0,\n  \"retMsg\": \"OK\",\n  \"result\": {\n    \"category\": \"linear\",\n    \"list\": [\n      {\n        \"symbol\": \"BTCUSDT\",\n        \"lastPrice\": \"47277.40\",\n        \"indexPrice\": \"47298.03\",\n        \"markPrice\": \"47279.44\",\n        \"prevPrice24h\": \"44109.80\",\n        \"price24hPcnt\": \"0.071811\",\n        \"highPrice24h\": \"47472.30\",\n        \"lowPrice24h\": \"44100.00\",\n        \"prevPrice1h\": \"47273.60\",\n        \"openInterest\": \"67396.68\",\n        \"openInterestValue\": \"3186477288.26\",\n        \"singleOpenInterest\": \"33698.34\",\n        \"singleOpenInterestValue\": \"1593238644.13\",\n        \"turnover24h\": \"5136260608.8328\",\n        \"volume24h\": \"111528.1090\",\n        \"fundingRate\": \"0.0001\",\n        \"nextFundingTime\": \"1797696000000\",\n        \"predictedDeliveryPrice\": \"\",\n        \"basisRate\": \"\",\n        \"deliveryFeeRate\": \"\",\n        \"deliveryTime\": \"0\",\n        \"ask1Size\": \"13.456\",\n        \"bid1Price\": \"47277.30\",\n        \"ask1Price\": \"47277.40\",\n        \"bid1Size\": \"1.690\",\n        \"basis\": \"\",\n        \"preOpenPrice\": \"\",\n        \"preQty\": \"\",\n        \"curPreListingPhase\": \"\",\n        \"fundingIntervalHour\": \"8\",\n        \"basisRateYear\": \"\",\n        \"fundingCap\": \"0.00333\"\n      }\n    ]\n  },\n  \"retExtInfo\": {},\n  \"time\": 1797690148986\n}"
+      }
+    }
+  },
+  "gate": {
+    "spot.trades": {
+      "transport": "WebSocket",
+      "channel": "spot.trades",
+      "item": "result",
+      "fields": {
+        "id": "id as text",
+        "price": "price",
+        "quantity": "amount",
+        "buyer_maker": "side == \"sell\"",
+        "trade_ms": "floor(create_time_ms)",
+        "event_ms": "$.time_ms or null on REST recovery",
+        "first_id": "null",
+        "last_id": "null"
+      },
+      "note": "Spot quantities use the base asset. The recorder truncates fractional milliseconds without rounding.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690394238,
+        "row": "{\n  \"id\": \"243050520\",\n  \"price\": \"47258.4\",\n  \"quantity\": \"0.000064\",\n  \"buyer_maker\": false,\n  \"trade_ms\": 1797690393104,\n  \"event_ms\": 1797690393104,\n  \"received_ms\": 1797690394238,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "{\n  \"time\": 1797690393,\n  \"time_ms\": 1797690393104,\n  \"channel\": \"spot.trades\",\n  \"event\": \"update\",\n  \"result\": {\n    \"id\": 243050520,\n    \"id_market\": 243050520,\n    \"create_time\": 1797690393,\n    \"create_time_ms\": \"1797690393104.331000\",\n    \"side\": \"buy\",\n    \"currency_pair\": \"BTC_USDT\",\n    \"amount\": \"0.000064\",\n    \"price\": \"47258.4\",\n    \"range\": \"243050520-243050520\",\n    \"stock\": \"BTC\",\n    \"money\": \"USDT\",\n    \"trade_mode\": 0\n  }\n}"
+      }
+    },
+    "spot.order_book": {
+      "transport": "WebSocket",
+      "channel": "spot.order_book",
+      "item": "result",
+      "fields": {
+        "id": "lastUpdateId as text",
+        "source_ms": "t",
+        "event_ms": "$.time_ms",
+        "bids": "bids[] as [price, size]",
+        "asks": "asks[] as [price, size]",
+        "quantity_unit": "\"base\""
+      },
+      "note": "Gate.io sends complete five-level spot snapshots at a requested interval of 100 ms.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690390641,
+        "row": "{\n  \"id\": \"43077690144\",\n  \"source_ms\": 1797690390158,\n  \"event_ms\": 1797690390159,\n  \"received_ms\": 1797690390641,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"47260.4\", \"0.000264\"],\n    [\"47259.2\", \"0.0005\"],\n    [\"47259\", \"0.0002\"],\n    [\"47257.5\", \"0.009712\"],\n    [\"47257.4\", \"0.069087\"]\n  ],\n  \"asks\": [\n    [\"47260.5\", \"0.031615\"],\n    [\"47263.2\", \"0.062545\"],\n    [\"47263.3\", \"0.06327\"],\n    [\"47264.5\", \"0.033359\"],\n    [\"47265.2\", \"0.001\"]\n  ],\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"time\": 1797690390,\n  \"time_ms\": 1797690390159,\n  \"channel\": \"spot.order_book\",\n  \"event\": \"update\",\n  \"result\": {\n    \"t\": 1797690390158,\n    \"lastUpdateId\": 43077690144,\n    \"s\": \"BTC_USDT\",\n    \"l\": \"5\",\n    \"bids\": [\n      [\"47260.4\", \"0.000264\"],\n      [\"47259.2\", \"0.0005\"],\n      [\"47259\", \"0.0002\"],\n      [\"47257.5\", \"0.009712\"],\n      [\"47257.4\", \"0.069087\"]\n    ],\n    \"asks\": [\n      [\"47260.5\", \"0.031615\"],\n      [\"47263.2\", \"0.062545\"],\n      [\"47263.3\", \"0.06327\"],\n      [\"47264.5\", \"0.033359\"],\n      [\"47265.2\", \"0.001\"]\n    ]\n  }\n}"
+      }
+    },
+    "futures.trades": {
+      "transport": "WebSocket",
+      "channel": "futures.trades",
+      "item": "result[]",
+      "fields": {
+        "id": "id as text",
+        "quantity_unit": "\"contracts\"",
+        "price": "price",
+        "quantity": "abs(size)",
+        "buyer_maker": "size < 0",
+        "trade_ms": "create_time_ms in milliseconds",
+        "event_ms": "$.time_ms or null on REST recovery",
+        "first_id": "null",
+        "last_id": "null"
+      },
+      "note": "The sign of size identifies the taker side. Recovery converts fractional Unix seconds in create_time_ms to whole milliseconds.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690392316,
+        "row": "{\n  \"id\": \"948571589\",\n  \"quantity_unit\": \"contracts\",\n  \"price\": \"47235.6\",\n  \"quantity\": \"1\",\n  \"buyer_maker\": true,\n  \"trade_ms\": 1797690391864,\n  \"event_ms\": 1797690391864,\n  \"received_ms\": 1797690392316,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "{\n  \"time\": 1797690391,\n  \"time_ms\": 1797690391864,\n  \"channel\": \"futures.trades\",\n  \"event\": \"update\",\n  \"result\": [\n    {\n      \"id\": 948571589,\n      \"size\": \"-1\",\n      \"create_time\": 1797690391,\n      \"create_time_ms\": 1797690391864,\n      \"price\": \"47235.6\",\n      \"contract\": \"BTC_USDT\"\n    }\n  ]\n}"
+      }
+    },
+    "futures.order_book": {
+      "transport": "WebSocket",
+      "channel": "futures.order_book",
+      "item": "result",
+      "fields": {
+        "id": "id as text",
+        "source_ms": "t",
+        "event_ms": "$.time_ms",
+        "bids": "bids[] as [p, s]",
+        "asks": "asks[] as [p, s]",
+        "quantity_unit": "\"contracts\""
+      },
+      "note": "Only frames with event set to \"all\" contain complete five-level futures snapshots. The recorder skips incremental updates.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690392049,
+        "row": "{\n  \"id\": \"142327329541\",\n  \"source_ms\": 1797690391960,\n  \"event_ms\": 1797690391962,\n  \"received_ms\": 1797690392049,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"47235.6\", \"31901\"],\n    [\"47235.5\", \"1\"],\n    [\"47235.1\", \"1\"],\n    [\"47234.3\", \"3\"],\n    [\"47234.2\", \"297\"]\n  ],\n  \"asks\": [\n    [\"47235.7\", \"40388\"],\n    [\"47235.8\", \"1\"],\n    [\"47237.2\", \"424\"],\n    [\"47238.3\", \"2\"],\n    [\"47238.4\", \"1046\"]\n  ],\n  \"quantity_unit\": \"contracts\"\n}",
+        "original": "{\n  \"time\": 1797690391,\n  \"time_ms\": 1797690391962,\n  \"channel\": \"futures.order_book\",\n  \"event\": \"all\",\n  \"result\": {\n    \"t\": 1797690391960,\n    \"id\": 142327329541,\n    \"contract\": \"BTC_USDT\",\n    \"asks\": [\n      {\"p\": \"47235.7\", \"s\": \"40388\"},\n      {\"p\": \"47235.8\", \"s\": \"1\"},\n      {\"p\": \"47237.2\", \"s\": \"424\"},\n      {\"p\": \"47238.3\", \"s\": \"2\"},\n      {\"p\": \"47238.4\", \"s\": \"1046\"}\n    ],\n    \"bids\": [\n      {\"p\": \"47235.6\", \"s\": \"31901\"},\n      {\"p\": \"47235.5\", \"s\": \"1\"},\n      {\"p\": \"47235.1\", \"s\": \"1\"},\n      {\"p\": \"47234.3\", \"s\": \"3\"},\n      {\"p\": \"47234.2\", \"s\": \"297\"}\n    ],\n    \"l\": \"5\"\n  }\n}"
+      }
+    },
+    "futures.liquidations": {
+      "transport": "WebSocket",
+      "channel": "futures.public_liquidates",
+      "item": "result[]",
+      "fields": {
+        "id": "null",
+        "source_ms": "time",
+        "event_ms": "$.time_ms",
+        "side": "\"sell\" if size < 0, otherwise \"buy\"",
+        "price": "price as a decimal string",
+        "price_type": "\"order\"",
+        "quantity": "abs(size)",
+        "quantity_unit": "\"contracts\""
+      },
+      "note": "Each row describes a liquidation order. The size sign gives the direction of the closing order.",
+      "example": {
+        "symbol": "MMTUSDT",
+        "received_ms": 1797690253869,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690253176,\n  \"event_ms\": 1797690253775,\n  \"received_ms\": 1797690253869,\n  \"feed\": \"liquidations\",\n  \"side\": \"buy\",\n  \"price\": \"0.2112\",\n  \"price_type\": \"order\",\n  \"quantity\": \"657\",\n  \"quantity_unit\": \"contracts\"\n}",
+        "original": "{\n  \"time\": 1797690253,\n  \"time_ms\": 1797690253775,\n  \"channel\": \"futures.public_liquidates\",\n  \"event\": \"update\",\n  \"result\": [\n    {\n      \"contract\": \"MMT_USDT\",\n      \"price\": \"0.2112\",\n      \"size\": \"657\",\n      \"time\": 1797690253176\n    }\n  ]\n}"
+      }
+    },
+    "futures.open_interest": {
+      "transport": "WebSocket",
+      "channel": "futures.tickers",
+      "item": "result[]",
+      "fields": {
+        "id": "null",
+        "source_ms": "t",
+        "event_ms": "$.time_ms",
+        "open_interest": "total_size",
+        "quantity_unit": "\"contracts\""
+      },
+      "note": "Gate.io counts open contracts on both sides of the market in total_size.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690393032,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690392925,\n  \"event_ms\": 1797690392944,\n  \"received_ms\": 1797690393032,\n  \"feed\": \"open_interest\",\n  \"open_interest\": \"778891536\",\n  \"quantity_unit\": \"contracts\"\n}",
+        "original": "{\n  \"time\": 1797690392,\n  \"time_ms\": 1797690392944,\n  \"channel\": \"futures.tickers\",\n  \"event\": \"update\",\n  \"result\": [\n    {\n      \"contract\": \"BTC_USDT\",\n      \"last\": \"47235.7\",\n      \"change_percentage\": \"6.8773\",\n      \"total_size\": \"778891536\",\n      \"volume_24h\": \"787174360\",\n      \"volume_24h_base\": \"78717.436\",\n      \"volume_24h_quote\": \"3718273190\",\n      \"volume_24h_settle\": \"3718273190\",\n      \"mark_price\": \"47238.84\",\n      \"funding_rate\": \"0.0000728\",\n      \"funding_rate_indicative\": \"0.0000728\",\n      \"funding_interval\": 28800,\n      \"funding_offset\": 0,\n      \"funding_next_apply\": 1797696000,\n      \"index_price\": \"47259.56\",\n      \"quanto_base_rate\": \"\",\n      \"low_24h\": \"44140.0\",\n      \"high_24h\": \"47458.0\",\n      \"price_type\": \"last\",\n      \"change_from\": \"24h\",\n      \"change_price\": \"3039.5\",\n      \"t\": 1797690392925\n    }\n  ]\n}"
+      }
+    },
+    "futures.mark_price": {
+      "transport": "WebSocket",
+      "channel": "futures.tickers",
+      "item": "result[]",
+      "fields": {
+        "id": "null",
+        "source_ms": "t",
+        "event_ms": "$.time_ms",
+        "mark_price": "mark_price",
+        "index_price": "index_price if nonempty",
+        "funding_rate": "funding_rate as a decimal string if nonempty",
+        "next_funding_ms": "funding_next_apply × 1000 if nonzero"
+      },
+      "note": "The ticker includes the index price and funding details when available. Gate.io publishes the next funding time in seconds.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690392175,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690391741,\n  \"event_ms\": 1797690391805,\n  \"received_ms\": 1797690392175,\n  \"feed\": \"mark_price\",\n  \"mark_price\": \"47240.64\",\n  \"index_price\": \"47261.32\",\n  \"funding_rate\": \"0.0000728\",\n  \"next_funding_ms\": 1797696000000\n}",
+        "original": "{\n  \"time\": 1797690391,\n  \"time_ms\": 1797690391805,\n  \"channel\": \"futures.tickers\",\n  \"event\": \"update\",\n  \"result\": [\n    {\n      \"contract\": \"BTC_USDT\",\n      \"last\": \"47235.6\",\n      \"change_percentage\": \"6.8771\",\n      \"total_size\": \"778893146\",\n      \"volume_24h\": \"787168743\",\n      \"volume_24h_base\": \"78716.8743\",\n      \"volume_24h_quote\": \"3718238792\",\n      \"volume_24h_settle\": \"3718238792\",\n      \"mark_price\": \"47240.64\",\n      \"funding_rate\": \"0.0000728\",\n      \"funding_rate_indicative\": \"0.0000728\",\n      \"funding_interval\": 28800,\n      \"funding_offset\": 0,\n      \"funding_next_apply\": 1797696000,\n      \"index_price\": \"47261.32\",\n      \"quanto_base_rate\": \"\",\n      \"low_24h\": \"44140.0\",\n      \"high_24h\": \"47458.0\",\n      \"price_type\": \"last\",\n      \"change_from\": \"24h\",\n      \"change_price\": \"3039.4\",\n      \"t\": 1797690391741\n    }\n  ]\n}"
+      }
+    }
+  },
+  "htx": {
+    "spot.trades": {
+      "transport": "WebSocket",
+      "channel": "market.{symbol}.trade.detail",
+      "item": "tick.data[]",
+      "fields": {
+        "id": "tradeId as text, trade-id on recovery",
+        "price": "price",
+        "quantity": "amount",
+        "is_rpi_trade": "isRpiTrade if present, is-rpi-trade on recovery",
+        "buyer_maker": "direction == \"sell\"",
+        "trade_ms": "ts",
+        "event_ms": "$.ts or null on recovery",
+        "first_id": "null",
+        "last_id": "null"
+      },
+      "note": "HTX sends gzip frames with the newest fill first. The service reverses each batch and uses the fill ID shared with REST history.",
+      "example": {
+        "symbol": "TRXUSDT",
+        "received_ms": 1797690188201,
+        "row": "{\n  \"id\": \"100759058305\",\n  \"price\": \"0.283092\",\n  \"quantity\": \"706.5\",\n  \"is_rpi_trade\": false,\n  \"buyer_maker\": false,\n  \"trade_ms\": 1797690188086,\n  \"event_ms\": 1797690188088,\n  \"received_ms\": 1797690188201,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "{\n  \"ch\": \"market.trxusdt.trade.detail\",\n  \"ts\": 1797690188088,\n  \"tick\": {\n    \"id\": 122506575563,\n    \"ts\": 1797690188086,\n    \"data\": [\n      {\n        \"id\": 1225065755631758978504001712,\n        \"ts\": 1797690188086,\n        \"tradeId\": 100759058305,\n        \"amount\": 706.5,\n        \"price\": 0.283092,\n        \"direction\": \"buy\",\n        \"isRpiTrade\": false\n      }\n    ]\n  }\n}",
+        "note": "This excerpt retains the matching trade from a batch of 2."
+      }
+    },
+    "spot.order_book": {
+      "transport": "WebSocket",
+      "channel": "market.{symbol}.mbp.refresh.5",
+      "item": "tick",
+      "fields": {
+        "id": "seqNum as text",
+        "source_ms": "ts or $.ts",
+        "event_ms": "$.ts if ts is present, otherwise null",
+        "bids": "bids[]",
+        "asks": "asks[]",
+        "quantity_unit": "\"base\""
+      },
+      "note": "Each gzip frame carries a five-level snapshot. When only the publication time is available, it dates the snapshot.",
+      "example": {
+        "symbol": "TRXUSDT",
+        "received_ms": 1797690155819,
+        "row": "{\n  \"id\": \"122506574131\",\n  \"source_ms\": 1797690155687,\n  \"event_ms\": null,\n  \"received_ms\": 1797690155819,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"0.283091\", \"2278.28\"],\n    [\"0.28309\", \"28228.92\"],\n    [\"0.283077\", \"16.87\"],\n    [\"0.28305\", \"1389.89\"],\n    [\"0.283035\", \"1139.77\"]\n  ],\n  \"asks\": [\n    [\"0.283092\", \"706.5\"],\n    [\"0.283096\", \"24.0\"],\n    [\"0.283172\", \"876.66\"],\n    [\"0.283175\", \"2965.35\"],\n    [\"0.283207\", \"1914.766865472958\"]\n  ],\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"ch\": \"market.trxusdt.mbp.refresh.5\",\n  \"ts\": 1797690155687,\n  \"tick\": {\n    \"seqNum\": 122506574131,\n    \"bids\": [\n      [0.283091, 2278.28],\n      [0.28309, 28228.92],\n      [0.283077, 16.87],\n      [0.28305, 1389.89],\n      [0.283035, 1139.77]\n    ],\n    \"asks\": [\n      [0.283092, 706.5],\n      [0.283096, 24.0],\n      [0.283172, 876.66],\n      [0.283175, 2965.35],\n      [0.283207, 1914.766865472958]\n    ]\n  }\n}"
+      }
+    },
+    "futures.trades": {
+      "transport": "WebSocket",
+      "channel": "market.{contract_code}.trade.detail",
+      "item": "tick.data[]",
+      "fields": {
+        "id": "id as text",
+        "quantity_unit": "\"contracts\"",
+        "price": "price",
+        "quantity": "amount",
+        "quote_quantity": "trade_turnover if present",
+        "is_rpi_trade": "is_rpi_trade if present",
+        "buyer_maker": "direction == \"sell\"",
+        "trade_ms": "ts",
+        "event_ms": "$.ts or null on recovery",
+        "first_id": "null",
+        "last_id": "null"
+      },
+      "note": "The gzip stream groups fills by match. Each row stores the fill ID as text to preserve every digit and records the size in contracts.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690148204,
+        "row": "{\n  \"id\": \"1001381916637320000\",\n  \"quantity_unit\": \"contracts\",\n  \"price\": \"47270.1\",\n  \"quantity\": \"28\",\n  \"quote_quantity\": \"1323.5628\",\n  \"is_rpi_trade\": false,\n  \"buyer_maker\": true,\n  \"trade_ms\": 1797690148080,\n  \"event_ms\": 1797690148082,\n  \"received_ms\": 1797690148204,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "{\n  \"ch\": \"market.BTC-USDT.trade.detail\",\n  \"ts\": 1797690148082,\n  \"tick\": {\n    \"id\": 100138191663732,\n    \"ts\": 1797690148080,\n    \"data\": [\n      {\n        \"amount\": 28,\n        \"quantity\": 0.028,\n        \"trade_turnover\": 1323.5628,\n        \"ts\": 1797690148080,\n        \"id\": 1001381916637320000,\n        \"price\": 47270.1,\n        \"direction\": \"sell\",\n        \"is_rpi_trade\": false\n      }\n    ]\n  }\n}"
+      }
+    },
+    "futures.order_book": {
+      "transport": "WebSocket",
+      "channel": "market.{contract_code}.depth.step6",
+      "item": "tick",
+      "fields": {
+        "id": "mrid as text",
+        "source_ms": "ts or $.ts",
+        "event_ms": "$.ts if ts is present, otherwise null",
+        "bids": "first 5 bids[]",
+        "asks": "first 5 asks[]",
+        "quantity_unit": "\"contracts\""
+      },
+      "note": "The service keeps the best five levels on each side of the gzip depth snapshot. Each size counts contracts.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690147169,
+        "row": "{\n  \"id\": \"100138191662281\",\n  \"source_ms\": 1797690147009,\n  \"event_ms\": 1797690147010,\n  \"received_ms\": 1797690147169,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"47271.5\", \"67\"],\n    [\"47270.4\", \"131\"],\n    [\"47269.7\", \"1\"],\n    [\"47269.6\", \"423\"],\n    [\"47269.5\", \"1\"]\n  ],\n  \"asks\": [\n    [\"47271.6\", \"4005\"],\n    [\"47278.2\", \"1\"],\n    [\"47279.7\", \"32\"],\n    [\"47280.1\", \"2269\"],\n    [\"47280.2\", \"2574\"]\n  ],\n  \"quantity_unit\": \"contracts\"\n}",
+        "original": "{\n  \"ch\": \"market.BTC-USDT.depth.step6\",\n  \"ts\": 1797690147010,\n  \"tick\": {\n    \"mrid\": 100138191662281,\n    \"id\": 1797690147,\n    \"bids\": [\n      [47271.5, 67],\n      [47270.4, 131],\n      [47269.7, 1],\n      [47269.6, 423],\n      [47269.5, 1],\n      [47269.4, 423],\n      [47265.9, 1],\n      [47264.8, 9],\n      [47264.6, 765],\n      [47264.5, 2562],\n      [47262, 1],\n      [47261.5, 1],\n      [47261, 112],\n      [47260.9, 375],\n      [47258.2, 52],\n      [47258, 1767],\n      [47257.7, 1],\n      [47257.1, 1],\n      [47256.8, 5124],\n      [47256.7, 423],\n      [47256.6, 26],\n      [47255, 130],\n      [47254.1, 765],\n      [47254, 2562],\n      [47253.6, 377],\n      [47252.7, 32],\n      [47252.5, 41],\n      [47251.1, 1],\n      [47251, 36],\n      [47250.8, 19]\n    ],\n    \"asks\": [\n      [47271.6, 4005],\n      [47278.2, 1],\n      [47279.7, 32],\n      [47280.1, 2269],\n      [47280.2, 2574],\n      [47280.3, 19],\n      [47280.4, 1],\n      [47280.6, 5374],\n      [47281.6, 376],\n      [47282.1, 752],\n      [47283.9, 376],\n      [47284.4, 111],\n      [47284.5, 1125],\n      [47285, 52],\n      [47285.5, 375],\n      [47285.9, 130],\n      [47286.2, 6653],\n      [47286.3, 20376],\n      [47286.7, 21172],\n      [47287.3, 7],\n      [47287.6, 7],\n      [47287.8, 375],\n      [47288.3, 3],\n      [47288.7, 2256],\n      [47288.9, 32],\n      [47289.2, 4493],\n      [47289.8, 1],\n      [47290.2, 29],\n      [47290.5, 6],\n      [47290.6, 2683]\n    ],\n    \"ts\": 1797690147009,\n    \"version\": 1797690147,\n    \"ch\": \"market.BTC-USDT.depth.step6\"\n  }\n}"
+      }
+    },
+    "futures.liquidations": {
+      "transport": "WebSocket",
+      "channel": "public.{contract_code}.liquidation_orders",
+      "item": "data[]",
+      "fields": {
+        "id": "null",
+        "source_ms": "created_at",
+        "event_ms": "$.ts",
+        "side": "direction",
+        "price": "price",
+        "price_type": "\"bankruptcy\"",
+        "quantity": "volume",
+        "quantity_unit": "\"contracts\""
+      },
+      "note": "Each gzip notification can contain several orders. HTX reports the bankruptcy price and the order volume in contracts.",
+      "example": {
+        "symbol": "ZECUSDT",
+        "received_ms": 1797690335878,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690335785,\n  \"event_ms\": 1797690335792,\n  \"received_ms\": 1797690335878,\n  \"feed\": \"liquidations\",\n  \"side\": \"buy\",\n  \"price\": \"660.980000000000000000\",\n  \"price_type\": \"bankruptcy\",\n  \"quantity\": \"5634\",\n  \"quantity_unit\": \"contracts\"\n}",
+        "original": "{\n  \"op\": \"notify\",\n  \"topic\": \"public.ZEC-USDT.liquidation_orders\",\n  \"ts\": 1797690335792,\n  \"data\": [\n    {\n      \"symbol\": \"ZEC\",\n      \"contract_code\": \"ZEC-USDT\",\n      \"direction\": \"buy\",\n      \"offset\": \"close\",\n      \"volume\": 5634,\n      \"price\": 660.980000000000000000,\n      \"created_at\": 1797690335785,\n      \"amount\": 56.340000000000000000,\n      \"trade_turnover\": 37239.613200000000000000,\n      \"contract_type\": \"swap\",\n      \"pair\": \"ZEC-USDT\",\n      \"business_type\": \"swap\",\n      \"trade_partition\": \"USDT\"\n    }\n  ]\n}",
+        "note": "Captured through the public wildcard subscription."
+      }
+    },
+    "futures.open_interest": {
+      "transport": "REST",
+      "channel": "/linear-swap-api/v1/swap_open_interest?contract_code={contract_code}",
+      "item": "data[]",
+      "fields": {
+        "id": "null",
+        "source_ms": "$.ts",
+        "event_ms": "null",
+        "open_interest": "volume",
+        "quantity_unit": "\"contracts\""
+      },
+      "note": "The service selects the matching contract and waits five seconds between polls. The response timestamp dates the measurement.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690146105,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690145992,\n  \"event_ms\": null,\n  \"received_ms\": 1797690146105,\n  \"feed\": \"open_interest\",\n  \"open_interest\": \"1849361\",\n  \"quantity_unit\": \"contracts\"\n}",
+        "original": "{\n  \"status\": \"ok\",\n  \"data\": [\n    {\n      \"volume\": 1849361,\n      \"amount\": 1849.361000000000000000,\n      \"symbol\": \"BTC\",\n      \"value\": 87422253.447600000000000000,\n      \"contract_code\": \"BTC-USDT\",\n      \"trade_amount\": 10862.09,\n      \"trade_volume\": 10862090,\n      \"trade_turnover\": 498044671.4934,\n      \"business_type\": \"swap\",\n      \"pair\": \"BTC-USDT\",\n      \"contract_type\": \"swap\",\n      \"trade_partition\": \"USDT\"\n    }\n  ],\n  \"ts\": 1797690145992\n}"
+      }
+    },
+    "futures.mark_price": {
+      "transport": "WebSocket",
+      "channel": "market.{contract_code}.mark_price.1min",
+      "item": "tick",
+      "fields": {
+        "id": "null",
+        "source_ms": "$.ts",
+        "event_ms": "null",
+        "mark_price": "close"
+      },
+      "note": "The gzip stream updates the current one-minute candle. Each sample stores its latest close and the publication time.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690148550,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690147161,\n  \"event_ms\": null,\n  \"received_ms\": 1797690148550,\n  \"feed\": \"mark_price\",\n  \"mark_price\": \"47270.8\"\n}",
+        "original": "{\n  \"ch\": \"market.BTC-USDT.mark_price.1min\",\n  \"tick\": {\n    \"id\": 1797690120,\n    \"open\": \"47266.1\",\n    \"close\": \"47270.8\",\n    \"high\": \"47270.8\",\n    \"low\": \"47266.1\",\n    \"amount\": \"0\",\n    \"vol\": \"0\",\n    \"count\": \"0\",\n    \"trade_turnover\": \"0\"\n  },\n  \"ts\": 1797690147161\n}"
+      }
+    }
+  },
+  "hyperliquid": {
+    "spot.trades": {
+      "transport": "WebSocket",
+      "channel": "trades",
+      "item": "data[]",
+      "fields": {
+        "id": "tid",
+        "price": "px",
+        "quantity": "sz",
+        "buyer_maker": "side equals \"A\"",
+        "trade_ms": "time as ms",
+        "event_ms": "null",
+        "first_id": "null",
+        "last_id": "null"
+      },
+      "note": "The spot catalog maps token pairs to native market identifiers. Combine the instrument, time and tid to identify a fill.",
+      "example": {
+        "symbol": "HYPEUSDC",
+        "received_ms": 1797690150642,
+        "row": "{\n  \"id\": 218522414709912,\n  \"price\": \"66.038\",\n  \"quantity\": \"2.71\",\n  \"buyer_maker\": false,\n  \"trade_ms\": 1797690150023,\n  \"event_ms\": null,\n  \"received_ms\": 1797690150642,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "{\n  \"channel\": \"trades\",\n  \"data\": [\n    {\n      \"coin\": \"@107\",\n      \"side\": \"B\",\n      \"px\": \"66.038\",\n      \"sz\": \"2.71\",\n      \"time\": 1797690150023,\n      \"tid\": 218522414709912\n    }\n  ]\n}",
+        "note": "Wallet addresses and transaction hashes are omitted."
+      }
+    },
+    "spot.order_book": {
+      "transport": "REST",
+      "channel": "/info",
+      "item": "$",
+      "fields": {
+        "id": "null",
+        "source_ms": "time as ms",
+        "event_ms": "null",
+        "bids": "levels[0][] as [px, sz], first five",
+        "asks": "levels[1][] as [px, sz], first five",
+        "quantity_unit": "\"base\""
+      },
+      "note": "The adapter sends a POST request with type l2Book and the native coin about once per second. It keeps up to five levels per side.",
+      "example": {
+        "symbol": "HYPEUSDC",
+        "received_ms": 1797690148708,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690146920,\n  \"event_ms\": null,\n  \"received_ms\": 1797690148708,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"66.037\", \"84.91\"],\n    [\"66.032\", \"22.91\"],\n    [\"66.031\", \"5.76\"],\n    [\"66.028\", \"5.76\"],\n    [\"66.022\", \"5.76\"]\n  ],\n  \"asks\": [\n    [\"66.038\", \"14.96\"],\n    [\"66.047\", \"41.86\"],\n    [\"66.051\", \"30.28\"],\n    [\"66.052\", \"5.76\"],\n    [\"66.053\", \"20.78\"]\n  ],\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"coin\": \"@107\",\n  \"time\": 1797690146920,\n  \"levels\": [\n    [\n      {\"px\": \"66.037\", \"sz\": \"84.91\", \"n\": 2},\n      {\"px\": \"66.032\", \"sz\": \"22.91\", \"n\": 1},\n      {\"px\": \"66.031\", \"sz\": \"5.76\", \"n\": 1},\n      {\"px\": \"66.028\", \"sz\": \"5.76\", \"n\": 1},\n      {\"px\": \"66.022\", \"sz\": \"5.76\", \"n\": 1}\n    ],\n    [\n      {\"px\": \"66.038\", \"sz\": \"14.96\", \"n\": 1},\n      {\"px\": \"66.047\", \"sz\": \"41.86\", \"n\": 3},\n      {\"px\": \"66.051\", \"sz\": \"30.28\", \"n\": 1},\n      {\"px\": \"66.052\", \"sz\": \"5.76\", \"n\": 1},\n      {\"px\": \"66.053\", \"sz\": \"20.78\", \"n\": 2}\n    ]\n  ]\n}",
+        "note": "The response excerpt shows the five best levels on each side."
+      }
+    },
+    "futures.trades": {
+      "transport": "WebSocket",
+      "channel": "trades",
+      "item": "data[]",
+      "fields": {
+        "id": "tid",
+        "price": "px",
+        "quantity": "sz",
+        "buyer_maker": "side equals \"A\"",
+        "trade_ms": "time as ms",
+        "event_ms": "null",
+        "first_id": "null",
+        "last_id": "null"
+      },
+      "note": "The adapter subscribes by coin on the default perpetual market. The numeric tid is a hash and can decrease between trades.",
+      "example": {
+        "symbol": "BTCUSD",
+        "received_ms": 1797690150381,
+        "row": "{\n  \"id\": 1077869620502684,\n  \"price\": \"47277.0\",\n  \"quantity\": \"0.00058\",\n  \"buyer_maker\": false,\n  \"trade_ms\": 1797690150023,\n  \"event_ms\": null,\n  \"received_ms\": 1797690150381,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "{\n  \"channel\": \"trades\",\n  \"data\": [\n    {\n      \"coin\": \"BTC\",\n      \"side\": \"B\",\n      \"px\": \"47277.0\",\n      \"sz\": \"0.00058\",\n      \"time\": 1797690150023,\n      \"tid\": 1077869620502684\n    }\n  ]\n}",
+        "note": "Wallet addresses and transaction hashes are omitted."
+      }
+    },
+    "futures.order_book": {
+      "transport": "REST",
+      "channel": "/info",
+      "item": "$",
+      "fields": {
+        "id": "null",
+        "source_ms": "time as ms",
+        "event_ms": "null",
+        "bids": "levels[0][] as [px, sz], first five",
+        "asks": "levels[1][] as [px, sz], first five",
+        "quantity_unit": "\"base\""
+      },
+      "note": "The adapter sends a POST request with type l2Book and the native coin about once per second. It keeps up to five levels per side.",
+      "example": {
+        "symbol": "BTCUSD",
+        "received_ms": 1797690147851,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690146920,\n  \"event_ms\": null,\n  \"received_ms\": 1797690147851,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"47278.0\", \"2.22015\"],\n    [\"47277.0\", \"0.15\"],\n    [\"47275.0\", \"0.03797\"],\n    [\"47274.0\", \"0.3199\"],\n    [\"47273.0\", \"0.21543\"]\n  ],\n  \"asks\": [\n    [\"47279.0\", \"11.21324\"],\n    [\"47280.0\", \"0.444\"],\n    [\"47281.0\", \"1.5777\"],\n    [\"47282.0\", \"4.47184\"],\n    [\"47283.0\", \"5.28258\"]\n  ],\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"coin\": \"BTC\",\n  \"time\": 1797690146920,\n  \"levels\": [\n    [\n      {\"px\": \"47278.0\", \"sz\": \"2.22015\", \"n\": 5},\n      {\"px\": \"47277.0\", \"sz\": \"0.15\", \"n\": 1},\n      {\"px\": \"47275.0\", \"sz\": \"0.03797\", \"n\": 1},\n      {\"px\": \"47274.0\", \"sz\": \"0.3199\", \"n\": 5},\n      {\"px\": \"47273.0\", \"sz\": \"0.21543\", \"n\": 6}\n    ],\n    [\n      {\"px\": \"47279.0\", \"sz\": \"11.21324\", \"n\": 41},\n      {\"px\": \"47280.0\", \"sz\": \"0.444\", \"n\": 1},\n      {\"px\": \"47281.0\", \"sz\": \"1.5777\", \"n\": 7},\n      {\"px\": \"47282.0\", \"sz\": \"4.47184\", \"n\": 6},\n      {\"px\": \"47283.0\", \"sz\": \"5.28258\", \"n\": 11}\n    ]\n  ]\n}",
+        "note": "The response excerpt shows the five best levels on each side."
+      }
+    },
+    "futures.open_interest": {
+      "transport": "WebSocket",
+      "channel": "activeAssetCtx",
+      "item": "data.ctx",
+      "fields": {
+        "id": "null",
+        "source_ms": "null",
+        "event_ms": "null",
+        "open_interest": "openInterest",
+        "quantity_unit": "\"base\""
+      },
+      "note": "The asset context reports open interest in the base asset. It carries no exchange timestamp, so only local receipt time is available.",
+      "example": {
+        "symbol": "BTCUSD",
+        "received_ms": 1797690151844,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": null,\n  \"event_ms\": null,\n  \"received_ms\": 1797690151844,\n  \"feed\": \"open_interest\",\n  \"open_interest\": \"47172.19916\",\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"channel\": \"activeAssetCtx\",\n  \"data\": {\n    \"coin\": \"BTC\",\n    \"ctx\": {\n      \"funding\": \"0.0000125\",\n      \"openInterest\": \"47172.19916\",\n      \"prevDayPx\": \"44199.0\",\n      \"dayNtlVlm\": \"3300052771.8100938797\",\n      \"premium\": \"-0.0004439934\",\n      \"oraclePx\": \"47298.0\",\n      \"markPx\": \"47277.0\",\n      \"midPx\": \"47276.5\",\n      \"impactPxs\": [\"47276.0\", \"47277.0\"],\n      \"dayBaseVlm\": \"71760.45465\"\n    }\n  }\n}"
+      }
+    },
+    "futures.mark_price": {
+      "transport": "WebSocket",
+      "channel": "activeAssetCtx",
+      "item": "data.ctx",
+      "fields": {
+        "id": "null",
+        "source_ms": "null",
+        "event_ms": "null",
+        "mark_price": "markPx",
+        "index_price": "oraclePx",
+        "funding_rate": "funding"
+      },
+      "note": "The adapter uses the oracle price for the index price. The asset context includes a funding rate but no funding schedule or exchange timestamp.",
+      "example": {
+        "symbol": "BTCUSD",
+        "received_ms": 1797690154545,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": null,\n  \"event_ms\": null,\n  \"received_ms\": 1797690154545,\n  \"feed\": \"mark_price\",\n  \"mark_price\": \"47277.0\",\n  \"index_price\": \"47297.6\",\n  \"funding_rate\": \"0.0000125\"\n}",
+        "original": "{\n  \"channel\": \"activeAssetCtx\",\n  \"data\": {\n    \"coin\": \"BTC\",\n    \"ctx\": {\n      \"funding\": \"0.0000125\",\n      \"openInterest\": \"47172.19966\",\n      \"prevDayPx\": \"44199.0\",\n      \"dayNtlVlm\": \"3300052816.2420139313\",\n      \"premium\": \"-0.0004355401\",\n      \"oraclePx\": \"47297.6\",\n      \"markPx\": \"47277.0\",\n      \"midPx\": \"47276.5\",\n      \"impactPxs\": [\"47275.2\", \"47277.0\"],\n      \"dayBaseVlm\": \"71760.45559\"\n    }\n  }\n}"
+      }
+    }
+  },
+  "kucoin": {
+    "spot.trades": {
+      "transport": "WebSocket",
+      "channel": "/market/match:{symbol}",
+      "item": "data",
+      "fields": {
+        "id": "tradeId",
+        "price": "price",
+        "quantity": "size as a decimal string",
+        "buyer_maker": "side equals \"sell\"",
+        "trade_ms": "time from ns to ms",
+        "event_ms": "null",
+        "first_id": "null",
+        "last_id": "null"
+      },
+      "note": "KuCoin sends one match per message. The adapter uses the trade ID and truncates the quoted execution time to milliseconds.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690156426,
+        "row": "{\n  \"id\": \"25904324655857664\",\n  \"price\": \"47312.9\",\n  \"quantity\": \"0.00006788\",\n  \"buyer_maker\": true,\n  \"trade_ms\": 1797690156042,\n  \"event_ms\": null,\n  \"received_ms\": 1797690156426,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "{\n  \"topic\": \"/market/match:BTC-USDT\",\n  \"type\": \"message\",\n  \"subject\": \"trade.l3match\",\n  \"data\": {\n    \"price\": \"47312.9\",\n    \"sequence\": \"25904324655857664\",\n    \"side\": \"sell\",\n    \"size\": \"0.00006788\",\n    \"symbol\": \"BTC-USDT\",\n    \"time\": \"1797690156042000000\",\n    \"tradeId\": \"25904324655857664\",\n    \"type\": \"match\"\n  }\n}",
+        "note": "Maker and taker order IDs are omitted."
+      }
+    },
+    "spot.order_book": {
+      "transport": "WebSocket",
+      "channel": "/spotMarket/level2Depth5:{symbol}",
+      "item": "data",
+      "fields": {
+        "id": "sequence as a string if present, otherwise null",
+        "source_ms": "timestamp as ms",
+        "event_ms": "null",
+        "bids": "bids[] as [price, size] decimal strings",
+        "asks": "asks[] as [price, size] decimal strings",
+        "quantity_unit": "\"base\""
+      },
+      "note": "Each level2 message contains a complete snapshot of up to five levels per side. Sizes are in the base asset.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690149924,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690149634,\n  \"event_ms\": null,\n  \"received_ms\": 1797690149924,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"47312.9\", \"0.21679553\"],\n    [\"47312.1\", \"0.00049269\"],\n    [\"47311.9\", \"0.20205255\"],\n    [\"47311.8\", \"0.0004927\"],\n    [\"47310.8\", \"0.00049269\"]\n  ],\n  \"asks\": [\n    [\"47313\", \"0.34061188\"],\n    [\"47314\", \"0.08082836\"],\n    [\"47316\", \"0.00030729\"],\n    [\"47316.2\", \"0.04528587\"],\n    [\"47316.6\", \"0.00918242\"]\n  ],\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"topic\": \"/spotMarket/level2Depth5:BTC-USDT\",\n  \"type\": \"message\",\n  \"subject\": \"level2\",\n  \"data\": {\n    \"asks\": [\n      [\"47313\", \"0.34061188\"],\n      [\"47314\", \"0.08082836\"],\n      [\"47316\", \"0.00030729\"],\n      [\"47316.2\", \"0.04528587\"],\n      [\"47316.6\", \"0.00918242\"]\n    ],\n    \"bids\": [\n      [\"47312.9\", \"0.21679553\"],\n      [\"47312.1\", \"0.00049269\"],\n      [\"47311.9\", \"0.20205255\"],\n      [\"47311.8\", \"0.0004927\"],\n      [\"47310.8\", \"0.00049269\"]\n    ],\n    \"timestamp\": 1797690149634\n  }\n}"
+      }
+    },
+    "futures.trades": {
+      "transport": "WebSocket",
+      "channel": "/contractMarket/execution:{symbol}",
+      "item": "data",
+      "fields": {
+        "id": "tradeId",
+        "quantity_unit": "\"contracts\"",
+        "price": "price",
+        "quantity": "size as a decimal string",
+        "buyer_maker": "side equals \"sell\"",
+        "trade_ms": "ts from ns to ms",
+        "event_ms": "null",
+        "first_id": "null",
+        "last_id": "null"
+      },
+      "note": "KuCoin uses XBT for Bitcoin perpetuals. The service exposes BTC and retains the contract count.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690155159,
+        "row": "{\n  \"id\": \"1962574285253\",\n  \"quantity_unit\": \"contracts\",\n  \"price\": \"47319.5\",\n  \"quantity\": \"7\",\n  \"buyer_maker\": true,\n  \"trade_ms\": 1797690154949,\n  \"event_ms\": null,\n  \"received_ms\": 1797690155159,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "{\n  \"topic\": \"/contractMarket/execution:XBTUSDTM\",\n  \"type\": \"message\",\n  \"subject\": \"match\",\n  \"sn\": 1962574285253,\n  \"data\": {\n    \"symbol\": \"XBTUSDTM\",\n    \"sequence\": 1962574285253,\n    \"side\": \"sell\",\n    \"size\": 7,\n    \"price\": \"47319.5\",\n    \"tradeId\": \"1962574285253\",\n    \"ts\": 1797690154949000000\n  }\n}",
+        "note": "Maker and taker order IDs are omitted."
+      }
+    },
+    "futures.order_book": {
+      "transport": "WebSocket",
+      "channel": "/contractMarket/level2Depth5:{symbol}",
+      "item": "data",
+      "fields": {
+        "id": "sequence as a string if present, otherwise null",
+        "source_ms": "timestamp as ms",
+        "event_ms": "null",
+        "bids": "bids[] as [price, size] decimal strings",
+        "asks": "asks[] as [price, size] decimal strings",
+        "quantity_unit": "\"contracts\""
+      },
+      "note": "Each level2 message contains up to five levels per side. Use the contract multiplier to convert sizes to the base asset.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690150977,
+        "row": "{\n  \"id\": \"1751904973166\",\n  \"source_ms\": 1797690150860,\n  \"event_ms\": null,\n  \"received_ms\": 1797690150977,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"47316.2\", \"184\"],\n    [\"47315.9\", \"40\"],\n    [\"47315.8\", \"139\"],\n    [\"47315.2\", \"21\"],\n    [\"47315.1\", \"53\"]\n  ],\n  \"asks\": [\n    [\"47316.3\", \"110\"],\n    [\"47317.2\", \"40\"],\n    [\"47317.5\", \"22\"],\n    [\"47317.9\", \"1\"],\n    [\"47318.3\", \"1713\"]\n  ],\n  \"quantity_unit\": \"contracts\"\n}",
+        "original": "{\n  \"topic\": \"/contractMarket/level2Depth5:XBTUSDTM\",\n  \"type\": \"message\",\n  \"subject\": \"level2\",\n  \"sn\": 1797690150860,\n  \"data\": {\n    \"sequence\": 1751904973166,\n    \"asks\": [\n      [\"47316.3\", 110],\n      [\"47317.2\", 40],\n      [\"47317.5\", 22],\n      [\"47317.9\", 1],\n      [\"47318.3\", 1713]\n    ],\n    \"bids\": [\n      [\"47316.2\", 184],\n      [\"47315.9\", 40],\n      [\"47315.8\", 139],\n      [\"47315.2\", 21],\n      [\"47315.1\", 53]\n    ],\n    \"timestamp\": 1797690150860,\n    \"ts\": 1797690150860\n  }\n}"
+      }
+    },
+    "futures.open_interest": {
+      "transport": "REST",
+      "channel": "/api/ua/v1/market/open-interest?symbol={symbol}",
+      "item": "data[]",
+      "fields": {
+        "id": "null",
+        "source_ms": "ts as ms",
+        "event_ms": "null",
+        "open_interest": "openInterest",
+        "quantity_unit": "\"contracts\""
+      },
+      "note": "The adapter polls the unified market endpoint about every five seconds and checks that the returned symbol matches the requested contract.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690148679,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690148557,\n  \"event_ms\": null,\n  \"received_ms\": 1797690148679,\n  \"feed\": \"open_interest\",\n  \"open_interest\": \"10938980\",\n  \"quantity_unit\": \"contracts\"\n}",
+        "original": "{\n  \"code\": \"200000\",\n  \"data\": [\n    {\n      \"symbol\": \"XBTUSDTM\",\n      \"openInterest\": \"10938980\",\n      \"ts\": 1797690148557\n    }\n  ]\n}"
+      }
+    },
+    "futures.mark_price": {
+      "transport": "WebSocket",
+      "channel": "/contract/instrument:{symbol}",
+      "item": "data",
+      "fields": {
+        "id": "null",
+        "source_ms": "timestamp as ms",
+        "event_ms": "null",
+        "mark_price": "markPrice as a decimal string",
+        "index_price": "indexPrice as a decimal string"
+      },
+      "note": "Only messages with the mark.index.price subject produce a record. KuCoin publishes funding updates separately on the same topic.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690151914,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690151000,\n  \"event_ms\": null,\n  \"received_ms\": 1797690151914,\n  \"feed\": \"mark_price\",\n  \"mark_price\": \"47317.32\",\n  \"index_price\": \"47299.21\"\n}",
+        "original": "{\n  \"topic\": \"/contract/instrument:XBTUSDTM\",\n  \"type\": \"message\",\n  \"subject\": \"mark.index.price\",\n  \"data\": {\n    \"markPrice\": 47317.32,\n    \"indexPrice\": 47299.21,\n    \"granularity\": 1000,\n    \"timestamp\": 1797690151000\n  }\n}"
+      }
+    }
+  },
+  "mexc": {
+    "spot.trades": {
+      "transport": "WebSocket · Protobuf",
+      "channel": "spot@public.aggre.deals.v3.api.pb@50ms@{symbol}",
+      "item": "publicAggreDeals.deals[]",
+      "fields": {
+        "id": "tradeId",
+        "price": "price",
+        "quantity": "quantity",
+        "buyer_maker": "tradeType equals 2",
+        "trade_ms": "time as ms",
+        "event_ms": "$.sendTime as ms",
+        "first_id": "null",
+        "last_id": "null"
+      },
+      "note": "MEXC batches trades every 50 ms. Each execution keeps its own trade ID and time.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690152338,
+        "row": "{\n  \"id\": \"762977101002297344X0_762977101002297345X0\",\n  \"price\": \"47293.27\",\n  \"quantity\": \"0.001789\",\n  \"buyer_maker\": false,\n  \"trade_ms\": 1797690152169,\n  \"event_ms\": 1797690152200,\n  \"received_ms\": 1797690152338,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "{\n  \"channel\": \"spot@public.aggre.deals.v3.api.pb@50ms@BTCUSDT\",\n  \"symbol\": \"BTCUSDT\",\n  \"sendTime\": 1797690152200,\n  \"publicAggreDeals\": {\n    \"deals\": [\n      {\n        \"price\": \"47293.27\",\n        \"quantity\": \"0.001789\",\n        \"tradeType\": 1,\n        \"time\": 1797690152169,\n        \"tradeId\": \"762977101002297344X0_762977101002297345X0\"\n      }\n    ],\n    \"eventType\": \"spot@public.aggre.deals.v3.api.pb@50ms\"\n  }\n}",
+        "note": "The original binary Protobuf message is shown as decoded JSON. This excerpt retains the matching trade from a batch of 3."
+      }
+    },
+    "spot.order_book": {
+      "transport": "WebSocket · Protobuf",
+      "channel": "spot@public.limit.depth.v3.api.pb@{symbol}@5",
+      "item": "publicLimitDepths",
+      "fields": {
+        "id": "version or null if empty",
+        "source_ms": "lastOrderCreateTime if nonzero, otherwise $.sendTime",
+        "event_ms": "$.sendTime if lastOrderCreateTime is nonzero, otherwise null",
+        "bids": "bids[] as [price, quantity]",
+        "asks": "asks[] as [price, quantity]",
+        "quantity_unit": "\"base\""
+      },
+      "note": "The adapter keeps up to five levels on each side. It uses the packet send time when the last order time is unavailable.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690150925,
+        "row": "{\n  \"id\": \"89899948627\",\n  \"source_ms\": 1797690150757,\n  \"event_ms\": 1797690150803,\n  \"received_ms\": 1797690150925,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"47293.26\", \"2.12471446\"],\n    [\"47293.25\", \"0.00199976\"],\n    [\"47293.24\", \"0.52784820\"],\n    [\"47291.35\", \"9.43982472\"],\n    [\"47289.57\", \"7.81439665\"]\n  ],\n  \"asks\": [\n    [\"47293.27\", \"13.94467191\"],\n    [\"47293.28\", \"2.32875720\"],\n    [\"47293.30\", \"0.00197316\"],\n    [\"47295.49\", \"7.84036243\"],\n    [\"47297.33\", \"9.16162403\"]\n  ],\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"channel\": \"spot@public.limit.depth.v3.api.pb@BTCUSDT@5\",\n  \"symbol\": \"BTCUSDT\",\n  \"sendTime\": 1797690150803,\n  \"publicLimitDepths\": {\n    \"asks\": [\n      {\"price\": \"47293.27\", \"quantity\": \"13.94467191\"},\n      {\"price\": \"47293.28\", \"quantity\": \"2.32875720\"},\n      {\"price\": \"47293.30\", \"quantity\": \"0.00197316\"},\n      {\"price\": \"47295.49\", \"quantity\": \"7.84036243\"},\n      {\"price\": \"47297.33\", \"quantity\": \"9.16162403\"}\n    ],\n    \"bids\": [\n      {\"price\": \"47293.26\", \"quantity\": \"2.12471446\"},\n      {\"price\": \"47293.25\", \"quantity\": \"0.00199976\"},\n      {\"price\": \"47293.24\", \"quantity\": \"0.52784820\"},\n      {\"price\": \"47291.35\", \"quantity\": \"9.43982472\"},\n      {\"price\": \"47289.57\", \"quantity\": \"7.81439665\"}\n    ],\n    \"eventType\": \"spot@public.limit.depth.v3.api.pb\",\n    \"version\": \"89899948627\",\n    \"lastOrderCreateTime\": 1797690150757\n  }\n}",
+        "note": "The original binary Protobuf message is shown as decoded JSON."
+      }
+    },
+    "futures.trades": {
+      "transport": "WebSocket",
+      "channel": "push.deal",
+      "item": "data[]",
+      "fields": {
+        "id": "i",
+        "quantity_unit": "\"contracts\"",
+        "price": "p as a decimal string",
+        "quantity": "v as a decimal string",
+        "buyer_maker": "T equals 2",
+        "trade_ms": "t as ms",
+        "event_ms": "$.ts as ms or null on REST recovery",
+        "first_id": "null",
+        "last_id": "null"
+      },
+      "note": "The adapter reverses each batch to save the oldest execution first. Reconnect recovery can use the 100 most recent perpetual trades.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690164150,
+        "row": "{\n  \"id\": \"17465637598\",\n  \"quantity_unit\": \"contracts\",\n  \"price\": \"47273.6\",\n  \"quantity\": \"82\",\n  \"buyer_maker\": false,\n  \"trade_ms\": 1797690164034,\n  \"event_ms\": 1797690164034,\n  \"received_ms\": 1797690164150,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "{\n  \"symbol\": \"BTC_USDT\",\n  \"data\": [\n    {\n      \"p\": 47273.6,\n      \"v\": 82,\n      \"T\": 1,\n      \"O\": 2,\n      \"M\": 2,\n      \"t\": 1797690164034,\n      \"i\": \"17465637598\",\n      \"cts\": \"1797690164034\"\n    }\n  ],\n  \"channel\": \"push.deal\",\n  \"ts\": 1797690164034\n}"
+      }
+    },
+    "futures.order_book": {
+      "transport": "WebSocket",
+      "channel": "push.depth.full",
+      "item": "data",
+      "fields": {
+        "id": "version as a string",
+        "source_ms": "cts if nonzero, otherwise $.ts",
+        "event_ms": "$.ts if cts is nonzero, otherwise null",
+        "bids": "bids[] columns 0 and 1 as decimal strings",
+        "asks": "asks[] columns 0 and 1 as decimal strings",
+        "quantity_unit": "\"contracts\""
+      },
+      "note": "The adapter subscribes to five levels per side. Each saved level contains the price and contract quantity.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690162847,
+        "row": "{\n  \"id\": \"45113498016\",\n  \"source_ms\": 1797690162480,\n  \"event_ms\": 1797690162483,\n  \"received_ms\": 1797690162847,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"47274.6\", \"141517\"],\n    [\"47274.5\", \"9229\"],\n    [\"47274.4\", \"8480\"],\n    [\"47274.3\", \"8858\"],\n    [\"47274.2\", \"8685\"]\n  ],\n  \"asks\": [\n    [\"47274.7\", \"592374\"],\n    [\"47274.8\", \"8530\"],\n    [\"47274.9\", \"45445\"],\n    [\"47275.0\", \"13376\"],\n    [\"47275.1\", \"10649\"]\n  ],\n  \"quantity_unit\": \"contracts\"\n}",
+        "original": "{\n  \"symbol\": \"BTC_USDT\",\n  \"data\": {\n    \"cts\": 1797690162480,\n    \"asks\": [\n      [47274.7, 592374, 1],\n      [47274.8, 8530, 1],\n      [47274.9, 45445, 1],\n      [47275.0, 13376, 1],\n      [47275.1, 10649, 1]\n    ],\n    \"bids\": [\n      [47274.6, 141517, 1],\n      [47274.5, 9229, 1],\n      [47274.4, 8480, 1],\n      [47274.3, 8858, 1],\n      [47274.2, 8685, 1]\n    ],\n    \"version\": 45113498016\n  },\n  \"channel\": \"push.depth.full\",\n  \"ts\": 1797690162483\n}"
+      }
+    },
+    "futures.open_interest": {
+      "transport": "WebSocket",
+      "channel": "push.ticker",
+      "item": "data",
+      "fields": {
+        "id": "null",
+        "source_ms": "timestamp as ms",
+        "event_ms": "$.ts as ms",
+        "open_interest": "holdVol as a decimal string",
+        "quantity_unit": "\"contracts\""
+      },
+      "note": "The ticker reports the number of open contracts. The adapter keeps the ticker time and the packet time separately.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690166222,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690162225,\n  \"event_ms\": 1797690162225,\n  \"received_ms\": 1797690166222,\n  \"feed\": \"open_interest\",\n  \"open_interest\": \"870173318\",\n  \"quantity_unit\": \"contracts\"\n}",
+        "original": "{\n  \"symbol\": \"BTC_USDT\",\n  \"data\": {\n    \"symbol\": \"BTC_USDT\",\n    \"lastPrice\": 47275.2,\n    \"riseFallRate\": 0.0423,\n    \"fairPrice\": 47276.3,\n    \"indexPrice\": 47296.56,\n    \"volume24\": 776447107,\n    \"amount24\": 3582538870.76305,\n    \"maxBidPrice\": 52026.2,\n    \"minAskPrice\": 42566.9,\n    \"lower24Price\": 43973.8,\n    \"high24Price\": 47462.8,\n    \"timestamp\": 1797690162225,\n    \"bid1\": 47275.2,\n    \"ask1\": 47275.3,\n    \"holdVol\": 870173318,\n    \"riseFallValue\": 1921.4,\n    \"fundingRate\": 0.000061,\n    \"zone\": \"UTC+8\",\n    \"riseFallRates\": [0.0423, 0.0126, -0.2507, -0.4207, -0.2635, -0.4657],\n    \"riseFallRatesOfTimezone\": [0.0724, 0.0341, 0.0423]\n  },\n  \"channel\": \"push.ticker\",\n  \"ts\": 1797690162225\n}"
+      }
+    },
+    "futures.mark_price": {
+      "transport": "WebSocket",
+      "channel": "push.ticker",
+      "item": "data",
+      "fields": {
+        "id": "null",
+        "source_ms": "timestamp as ms",
+        "event_ms": "$.ts as ms",
+        "mark_price": "fairPrice as a decimal string",
+        "index_price": "indexPrice as a decimal string if present",
+        "funding_rate": "fundingRate as a decimal string if present"
+      },
+      "note": "MEXC calls the mark price the fair price. The adapter also saves the index price and funding rate when supplied.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690164589,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690162225,\n  \"event_ms\": 1797690162225,\n  \"received_ms\": 1797690164589,\n  \"feed\": \"mark_price\",\n  \"mark_price\": \"47276.3\",\n  \"index_price\": \"47296.56\",\n  \"funding_rate\": \"0.000061\"\n}",
+        "original": "{\n  \"symbol\": \"BTC_USDT\",\n  \"data\": {\n    \"symbol\": \"BTC_USDT\",\n    \"lastPrice\": 47275.2,\n    \"riseFallRate\": 0.0423,\n    \"fairPrice\": 47276.3,\n    \"indexPrice\": 47296.56,\n    \"volume24\": 776447107,\n    \"amount24\": 3582538870.76305,\n    \"maxBidPrice\": 52026.2,\n    \"minAskPrice\": 42566.9,\n    \"lower24Price\": 43973.8,\n    \"high24Price\": 47462.8,\n    \"timestamp\": 1797690162225,\n    \"bid1\": 47275.2,\n    \"ask1\": 47275.3,\n    \"holdVol\": 870173318,\n    \"riseFallValue\": 1921.4,\n    \"fundingRate\": 0.000061,\n    \"zone\": \"UTC+8\",\n    \"riseFallRates\": [0.0423, 0.0126, -0.2507, -0.4207, -0.2635, -0.4657],\n    \"riseFallRatesOfTimezone\": [0.0724, 0.0341, 0.0423]\n  },\n  \"channel\": \"push.ticker\",\n  \"ts\": 1797690162225\n}"
+      }
+    }
+  },
+  "okx": {
+    "spot.trades": {
+      "transport": "WebSocket",
+      "channel": "trades-all",
+      "item": "data[]",
+      "fields": {
+        "id": "tradeId",
+        "price": "px",
+        "quantity": "sz",
+        "buyer_maker": "side == \"sell\"",
+        "trade_ms": "ts as milliseconds",
+        "event_ms": "null",
+        "first_id": "null",
+        "last_id": "null"
+      },
+      "note": "The OKX business WebSocket provides each fill separately. Size is measured in the base asset.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690149552,
+        "row": "{\n  \"id\": \"1109430686\",\n  \"price\": \"47300.5\",\n  \"quantity\": \"0.0028\",\n  \"buyer_maker\": true,\n  \"trade_ms\": 1797690149086,\n  \"event_ms\": null,\n  \"received_ms\": 1797690149552,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "{\n  \"arg\": {\n    \"channel\": \"trades-all\",\n    \"instId\": \"BTC-USDT\"\n  },\n  \"data\": [\n    {\n      \"instId\": \"BTC-USDT\",\n      \"tradeId\": \"1109430686\",\n      \"px\": \"47300.5\",\n      \"sz\": \"0.0028\",\n      \"side\": \"sell\",\n      \"ts\": \"1797690149086\",\n      \"source\": \"0\"\n    }\n  ]\n}"
+      }
+    },
+    "spot.agg_trades": {
+      "transport": "WebSocket",
+      "channel": "trades",
+      "item": "data[]",
+      "fields": {
+        "id": "tradeId",
+        "price": "px",
+        "quantity": "sz",
+        "buyer_maker": "side == \"sell\"",
+        "trade_ms": "ts as milliseconds",
+        "event_ms": "null",
+        "trade_count": "count as an integer",
+        "first_id": "tradeId − count + 1",
+        "last_id": "tradeId as an integer"
+      },
+      "note": "The public channel reports the final fill ID and the number of consecutive matches in the aggregate. Size is the total base asset quantity.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690149238,
+        "row": "{\n  \"id\": \"1109430686\",\n  \"trade_count\": 1,\n  \"price\": \"47300.5\",\n  \"quantity\": \"0.0028\",\n  \"buyer_maker\": true,\n  \"trade_ms\": 1797690149086,\n  \"event_ms\": null,\n  \"received_ms\": 1797690149238,\n  \"first_id\": 1109430686,\n  \"last_id\": 1109430686\n}",
+        "original": "{\n  \"arg\": {\n    \"channel\": \"trades\",\n    \"instId\": \"BTC-USDT\"\n  },\n  \"data\": [\n    {\n      \"instId\": \"BTC-USDT\",\n      \"tradeId\": \"1109430686\",\n      \"px\": \"47300.5\",\n      \"sz\": \"0.0028\",\n      \"side\": \"sell\",\n      \"ts\": \"1797690149086\",\n      \"count\": \"1\",\n      \"source\": \"0\",\n      \"seqId\": 87736056683\n    }\n  ]\n}"
+      }
+    },
+    "spot.order_book": {
+      "transport": "WebSocket",
+      "channel": "books5",
+      "item": "data[]",
+      "fields": {
+        "id": "seqId as an integer or null",
+        "source_ms": "ts as milliseconds",
+        "event_ms": "null",
+        "bids": "[bids[][0], bids[][1]]",
+        "asks": "[asks[][0], asks[][1]]",
+        "quantity_unit": "\"base\""
+      },
+      "note": "Each update replaces up to five levels per side. The recorder keeps only price and size from each level.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690150369,
+        "row": "{\n  \"id\": 87736056870,\n  \"source_ms\": 1797690150009,\n  \"event_ms\": null,\n  \"received_ms\": 1797690150369,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"47300.5\", \"0.09684947\"],\n    [\"47300.3\", \"0.00001\"],\n    [\"47298.3\", \"0.00002132\"],\n    [\"47295.9\", \"0.00001501\"],\n    [\"47294.8\", \"0.00002132\"]\n  ],\n  \"asks\": [\n    [\"47300.6\", \"2.624513\"],\n    [\"47300.9\", \"0.22105192\"],\n    [\"47301\", \"0.30849128\"],\n    [\"47301.1\", \"0.32077361\"],\n    [\"47301.2\", \"0.00001\"]\n  ],\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"arg\": {\n    \"channel\": \"books5\",\n    \"instId\": \"BTC-USDT\"\n  },\n  \"data\": [\n    {\n      \"asks\": [\n        [\"47300.6\", \"2.624513\", \"0\", \"21\"],\n        [\"47300.9\", \"0.22105192\", \"0\", \"1\"],\n        [\"47301\", \"0.30849128\", \"0\", \"1\"],\n        [\"47301.1\", \"0.32077361\", \"0\", \"1\"],\n        [\"47301.2\", \"0.00001\", \"0\", \"1\"]\n      ],\n      \"bids\": [\n        [\"47300.5\", \"0.09684947\", \"0\", \"2\"],\n        [\"47300.3\", \"0.00001\", \"0\", \"1\"],\n        [\"47298.3\", \"0.00002132\", \"0\", \"1\"],\n        [\"47295.9\", \"0.00001501\", \"0\", \"1\"],\n        [\"47294.8\", \"0.00002132\", \"0\", \"1\"]\n      ],\n      \"instId\": \"BTC-USDT\",\n      \"ts\": \"1797690150009\",\n      \"seqId\": 87736056870\n    }\n  ]\n}"
+      }
+    },
+    "futures.trades": {
+      "transport": "WebSocket",
+      "channel": "trades-all",
+      "item": "data[]",
+      "fields": {
+        "id": "tradeId",
+        "quantity_unit": "\"contracts\"",
+        "price": "px",
+        "quantity": "sz",
+        "buyer_maker": "side == \"sell\"",
+        "trade_ms": "ts as milliseconds",
+        "event_ms": "null",
+        "first_id": "null",
+        "last_id": "null"
+      },
+      "note": "The OKX business WebSocket provides each fill separately. Size is measured in swap contracts.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690149738,
+        "row": "{\n  \"id\": \"3322729786\",\n  \"quantity_unit\": \"contracts\",\n  \"price\": \"47275.1\",\n  \"quantity\": \"0.98\",\n  \"buyer_maker\": false,\n  \"trade_ms\": 1797690149240,\n  \"event_ms\": null,\n  \"received_ms\": 1797690149738,\n  \"first_id\": null,\n  \"last_id\": null\n}",
+        "original": "{\n  \"arg\": {\n    \"channel\": \"trades-all\",\n    \"instId\": \"BTC-USDT-SWAP\"\n  },\n  \"data\": [\n    {\n      \"instId\": \"BTC-USDT-SWAP\",\n      \"tradeId\": \"3322729786\",\n      \"px\": \"47275.1\",\n      \"sz\": \"0.98\",\n      \"side\": \"buy\",\n      \"ts\": \"1797690149240\",\n      \"source\": \"0\"\n    }\n  ]\n}"
+      }
+    },
+    "futures.agg_trades": {
+      "transport": "WebSocket",
+      "channel": "trades",
+      "item": "data[]",
+      "fields": {
+        "id": "tradeId",
+        "quantity_unit": "\"contracts\"",
+        "price": "px",
+        "quantity": "sz",
+        "buyer_maker": "side == \"sell\"",
+        "trade_ms": "ts as milliseconds",
+        "event_ms": "null",
+        "trade_count": "count as an integer",
+        "first_id": "tradeId − count + 1",
+        "last_id": "tradeId as an integer"
+      },
+      "note": "The public channel reports the final fill ID and the number of consecutive matches in the aggregate. Size is the total contract count.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690151453,
+        "row": "{\n  \"id\": \"3322729787\",\n  \"quantity_unit\": \"contracts\",\n  \"trade_count\": 1,\n  \"price\": \"47275.1\",\n  \"quantity\": \"0.06\",\n  \"buyer_maker\": false,\n  \"trade_ms\": 1797690151330,\n  \"event_ms\": null,\n  \"received_ms\": 1797690151453,\n  \"first_id\": 3322729787,\n  \"last_id\": 3322729787\n}",
+        "original": "{\n  \"arg\": {\n    \"channel\": \"trades\",\n    \"instId\": \"BTC-USDT-SWAP\"\n  },\n  \"data\": [\n    {\n      \"instId\": \"BTC-USDT-SWAP\",\n      \"tradeId\": \"3322729787\",\n      \"px\": \"47275.1\",\n      \"sz\": \"0.06\",\n      \"side\": \"buy\",\n      \"ts\": \"1797690151330\",\n      \"count\": \"1\",\n      \"source\": \"0\",\n      \"seqId\": 367517557521\n    }\n  ]\n}"
+      }
+    },
+    "futures.order_book": {
+      "transport": "WebSocket",
+      "channel": "books5",
+      "item": "data[]",
+      "fields": {
+        "id": "seqId as an integer or null",
+        "source_ms": "ts as milliseconds",
+        "event_ms": "null",
+        "bids": "[bids[][0], bids[][1]]",
+        "asks": "[asks[][0], asks[][1]]",
+        "quantity_unit": "\"contracts\""
+      },
+      "note": "Each update replaces up to five levels per side. The recorder keeps only price and size from each level.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690150727,
+        "row": "{\n  \"id\": 367517557003,\n  \"source_ms\": 1797690150609,\n  \"event_ms\": null,\n  \"received_ms\": 1797690150727,\n  \"feed\": \"order_book\",\n  \"bids\": [\n    [\"47275\", \"315.48\"],\n    [\"47274.9\", \"117.48\"],\n    [\"47274.8\", \"1.55\"],\n    [\"47274.7\", \"0.03\"],\n    [\"47274.6\", \"0.04\"]\n  ],\n  \"asks\": [\n    [\"47275.1\", \"1765.29\"],\n    [\"47275.2\", \"33.68\"],\n    [\"47275.3\", \"0.04\"],\n    [\"47275.4\", \"0.04\"],\n    [\"47275.5\", \"13.74\"]\n  ],\n  \"quantity_unit\": \"contracts\"\n}",
+        "original": "{\n  \"arg\": {\n    \"channel\": \"books5\",\n    \"instId\": \"BTC-USDT-SWAP\"\n  },\n  \"data\": [\n    {\n      \"asks\": [\n        [\"47275.1\", \"1765.29\", \"0\", \"76\"],\n        [\"47275.2\", \"33.68\", \"0\", \"5\"],\n        [\"47275.3\", \"0.04\", \"0\", \"2\"],\n        [\"47275.4\", \"0.04\", \"0\", \"2\"],\n        [\"47275.5\", \"13.74\", \"0\", \"5\"]\n      ],\n      \"bids\": [\n        [\"47275\", \"315.48\", \"0\", \"34\"],\n        [\"47274.9\", \"117.48\", \"0\", \"21\"],\n        [\"47274.8\", \"1.55\", \"0\", \"4\"],\n        [\"47274.7\", \"0.03\", \"0\", \"1\"],\n        [\"47274.6\", \"0.04\", \"0\", \"2\"]\n      ],\n      \"instId\": \"BTC-USDT-SWAP\",\n      \"ts\": \"1797690150609\",\n      \"seqId\": 367517557003\n    }\n  ]\n}"
+      }
+    },
+    "futures.liquidations": {
+      "transport": "WebSocket",
+      "channel": "liquidation-orders",
+      "item": "data[].details[]",
+      "fields": {
+        "id": "null",
+        "source_ms": "ts as milliseconds",
+        "event_ms": "null",
+        "side": "side",
+        "price": "bkPx",
+        "price_type": "\"liquidation_mark\"",
+        "quantity": "sz",
+        "quantity_unit": "\"contracts\""
+      },
+      "note": "The channel covers all swaps. The recorder filters by instId and keeps one row per matching liquidation detail.",
+      "example": {
+        "symbol": "SUIUSDT",
+        "received_ms": 1797690060751,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690059152,\n  \"event_ms\": null,\n  \"received_ms\": 1797690060751,\n  \"feed\": \"liquidations\",\n  \"side\": \"sell\",\n  \"price\": \"0.6088\",\n  \"price_type\": \"liquidation_mark\",\n  \"quantity\": \"20017\",\n  \"quantity_unit\": \"contracts\"\n}",
+        "original": "{\n  \"arg\": {\n    \"channel\": \"liquidation-orders\",\n    \"instType\": \"SWAP\"\n  },\n  \"data\": [\n    {\n      \"details\": [\n        {\n          \"bkLoss\": \"0\",\n          \"bkPx\": \"0.6088\",\n          \"ccy\": \"\",\n          \"posSide\": \"long\",\n          \"side\": \"sell\",\n          \"sz\": \"20017\",\n          \"ts\": \"1797690059152\"\n        }\n      ],\n      \"instFamily\": \"SUI-USDT\",\n      \"instId\": \"SUI-USDT-SWAP\",\n      \"instType\": \"SWAP\",\n      \"uly\": \"SUI-USDT\"\n    }\n  ]\n}"
+      }
+    },
+    "futures.open_interest": {
+      "transport": "WebSocket",
+      "channel": "open-interest",
+      "item": "data[]",
+      "fields": {
+        "id": "null",
+        "source_ms": "ts as milliseconds",
+        "event_ms": "null",
+        "open_interest": "oi",
+        "quantity_unit": "\"contracts\""
+      },
+      "note": "The recorder uses the swap contract count from oi. It leaves out asset and USD valuations.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690151208,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690150426,\n  \"event_ms\": null,\n  \"received_ms\": 1797690151208,\n  \"feed\": \"open_interest\",\n  \"open_interest\": \"3254694.45000001123\",\n  \"quantity_unit\": \"contracts\"\n}",
+        "original": "{\n  \"arg\": {\n    \"channel\": \"open-interest\",\n    \"instId\": \"BTC-USDT-SWAP\"\n  },\n  \"data\": [\n    {\n      \"instId\": \"BTC-USDT-SWAP\",\n      \"instType\": \"SWAP\",\n      \"oi\": \"3254694.45000001123\",\n      \"oiCcy\": \"32546.9445000001123\",\n      \"oiUsd\": \"1538666565.32085530901619\",\n      \"ts\": \"1797690150426\"\n    }\n  ]\n}"
+      }
+    },
+    "futures.mark_price": {
+      "transport": "WebSocket",
+      "channel": "mark-price",
+      "item": "data[]",
+      "fields": {
+        "id": "null",
+        "source_ms": "ts as milliseconds",
+        "event_ms": "null",
+        "mark_price": "markPx"
+      },
+      "note": "This channel reports the swap mark price and its timestamp. Index and funding fields are omitted.",
+      "example": {
+        "symbol": "BTCUSDT",
+        "received_ms": 1797690151144,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690150865,\n  \"event_ms\": null,\n  \"received_ms\": 1797690151144,\n  \"feed\": \"mark_price\",\n  \"mark_price\": \"47275.5\"\n}",
+        "original": "{\n  \"arg\": {\n    \"channel\": \"mark-price\",\n    \"instId\": \"BTC-USDT-SWAP\"\n  },\n  \"data\": [\n    {\n      \"instId\": \"BTC-USDT-SWAP\",\n      \"instType\": \"SWAP\",\n      \"markPx\": \"47275.5\",\n      \"ts\": \"1797690150865\"\n    }\n  ]\n}"
+      }
+    }
+  }
+}

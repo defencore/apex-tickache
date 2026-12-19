@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - "web/**"
+      - "docs/exchange-coverage.drawio.png"
       - "deploy/prepare-pages.sh"
       - ".github/workflows/pages.yml"
 
