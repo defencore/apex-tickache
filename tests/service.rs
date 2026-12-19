@@ -574,13 +574,23 @@ async fn live_record_replay_and_clear() -> Result<()> {
 #[tokio::test]
 #[ignore = "Kills a private Binance Futures recorder after sync, then checks real rows at UTC close"]
 async fn live_packed_journal_crash_recovery() -> Result<()> {
+    check_journal_crash("zstd", b"ATJ2").await
+}
+
+#[tokio::test]
+#[ignore = "Restarts an interrupted single-pass gzip recording and checks the published rows"]
+async fn live_indexed_gzip_crash_recovery() -> Result<()> {
+    check_journal_crash("gzip", b"ATJ3").await
+}
+
+async fn check_journal_crash(codec: &str, magic: &[u8]) -> Result<()> {
     use std::io::Read;
     let mut s = Service::configured(
         "",
         0,
         0,
         &[
-            ("TICKACHE_JOURNAL_CODEC", "zstd"),
+            ("TICKACHE_JOURNAL_CODEC", codec),
             ("TICKACHE_WRITER_THREADS", "2"),
             ("TICKACHE_JOURNAL_SYNC_MS", "1000"),
             ("TICKACHE_COMPACT_SNAPSHOTS", "1"),
@@ -651,7 +661,7 @@ async fn live_packed_journal_crash_recovery() -> Result<()> {
             }
             let storage = &sub["storage"];
             if storage["journal_synced_bytes"].as_u64().unwrap() > observed {
-                assert_eq!(storage["journal_format"], "zstd");
+                assert_eq!(storage["journal_format"], codec);
                 assert_eq!(storage["journal_sync_ms"], 1000);
                 assert_eq!(storage["compact_snapshots"], true);
                 break 'capture (start, row["data"].clone());
@@ -668,7 +678,7 @@ async fn live_packed_journal_crash_recovery() -> Result<()> {
         std::os::unix::process::ExitStatusExt::signal(&exit),
         Some(9)
     );
-    assert!(fs::read(journal)?.starts_with(b"ATJ2"));
+    assert!(fs::read(journal)?.starts_with(magic));
     s.process = s.command.spawn()?;
     s.ready().await?;
     let denied = s
@@ -822,7 +832,7 @@ async fn live_snapshot() -> Result<()> {
     assert!(storage["journal_bytes"].as_u64().unwrap() > 0);
     assert!(matches!(
         storage["journal_codec"].as_str(),
-        Some("lz4" | "zstd")
+        Some("lz4" | "zstd" | "gzip")
     ));
     assert!(storage["archive_bytes"].as_u64().unwrap() > 0);
     assert!(storage["compression_ratio"].as_f64().unwrap() > 0.0);

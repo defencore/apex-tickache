@@ -5,6 +5,7 @@ mod samples;
 pub(super) use samples::ticker as captured_ticker;
 
 use super::common::{Catalog, Client, Socket, check_amount, deserialize_ms, epoch_ms, pace};
+use super::shared;
 use super::ticker::Tickers;
 use crate::{
     engine::{BookFault, Sink},
@@ -228,6 +229,41 @@ struct Frame<'a> {
     data: Option<&'a RawValue>,
 }
 
+impl<'a> Frame<'a> {
+    fn classify(&self) -> Result<shared::Frame<'a>> {
+        ensure!(
+            self.success != Some(false),
+            "Bybit rejected request: {}",
+            self.ret_msg.as_deref().unwrap_or_default()
+        );
+        Ok(match self.op {
+            Some("ping") if self.ret_msg.as_deref() == Some("pong") => shared::Frame::Pong,
+            Some("pong") => shared::Frame::Pong,
+            Some(op @ ("subscribe" | "unsubscribe")) if self.success == Some(true) => {
+                shared::Frame::Ack(op == "subscribe", None)
+            }
+            None => shared::Frame::Data(self.topic.context("Missing Bybit topic")?),
+            Some(op) => bail!("Unexpected Bybit operation {op}"),
+        })
+    }
+
+    fn payload(&self, topic: &str) -> Result<(u64, &'a str)> {
+        ensure!(self.topic == Some(topic), "Unexpected Bybit topic");
+        let at = epoch_ms(self.ts.context("Missing Bybit event timestamp")?)?;
+        Ok((at, self.data.context("Missing Bybit stream payload")?.get()))
+    }
+
+    fn fills(&self, data: &'a str) -> Result<Vec<Fill<'a>>> {
+        ensure!(
+            self.kind == Some("snapshot"),
+            "Unexpected Bybit fill message type"
+        );
+        let fills: Vec<Fill> = serde_json::from_str(data)?;
+        ensure!(fills.len() <= 1024, "Oversized Bybit fill batch");
+        Ok(fills)
+    }
+}
+
 #[derive(Deserialize)]
 struct Depth<'a> {
     s: &'a str,
@@ -311,7 +347,27 @@ pub struct Bybit {
     tickers: Tickers,
     spot: Catalog,
     linear: Catalog,
-    next_connection: Mutex<std::time::Instant>,
+    next_connection: Arc<Mutex<std::time::Instant>>,
+    liquidations: shared::Pool,
+}
+
+impl shared::Protocol for Bybit {
+    const URL: &'static str = "wss://stream.bybit.com/v5/public/linear";
+    const SPACING: Duration = Duration::from_millis(650);
+    const PING: &'static str = r#"{"op":"ping"}"#;
+
+    fn command(topic: &str, subscribe: bool) -> String {
+        let op = if subscribe {
+            "subscribe"
+        } else {
+            "unsubscribe"
+        };
+        json!({"op":op,"args":[topic]}).to_string()
+    }
+
+    fn frame<'a>(text: &'a str, _: &'a mut String) -> Result<shared::Frame<'a>> {
+        serde_json::from_str::<Frame>(text)?.classify()
+    }
 }
 
 impl Bybit {
@@ -324,7 +380,8 @@ impl Bybit {
             tickers: Tickers::default(),
             spot: Catalog::default(),
             linear: Catalog::default(),
-            next_connection: Mutex::new(std::time::Instant::now()),
+            next_connection: Arc::new(Mutex::new(std::time::Instant::now())),
+            liquidations: shared::Pool::default(),
         })
     }
 
@@ -453,7 +510,22 @@ impl Exchange for Bybit {
         };
         let topic = match config.feed {
             Feed::Trades => format!("publicTrade.{wire}"),
-            Feed::Liquidations => format!("allLiquidation.{wire}"),
+            Feed::Liquidations => {
+                let topic = format!("allLiquidation.{wire}");
+                let mut reader = self
+                    .liquidations
+                    .listen::<Self>(topic.clone(), self.next_connection.clone())?;
+                reader.track(sink);
+                loop {
+                    let (payload, received, received_ms) = reader.receive(sink).await?;
+                    let frame: Frame = serde_json::from_slice(&payload)?;
+                    let (event_ms, data) = frame.payload(&topic)?;
+                    for fill in frame.fills(data)? {
+                        let row = fill.into_liquidation(&wire, event_ms, received_ms)?;
+                        sink.observe(row, received).await?;
+                    }
+                }
+            }
             Feed::OrderBookL2 | Feed::BookTicker => format!("orderbook.{depth}.{wire}"),
             Feed::OrderBook | Feed::OpenInterest | Feed::MarkPrice => {
                 return self.sample(config, &wire, sink).await;
@@ -490,40 +562,20 @@ impl Exchange for Bybit {
             };
             let frame: Frame<'_> =
                 serde_json::from_str(&text).context("Invalid Bybit public stream message")?;
-            if frame.success == Some(false) {
-                bail!(
-                    "Bybit rejected {}: {}",
-                    frame.op.unwrap_or("request"),
-                    frame.ret_msg.as_deref().unwrap_or("no reason provided")
-                );
-            }
-            match frame.op {
-                Some("subscribe") => {
-                    ensure!(
-                        frame.success == Some(true),
-                        "Invalid Bybit subscription acknowledgement"
-                    );
+            match frame.classify()? {
+                shared::Frame::Ack(true, _) => {
                     subscribed = true;
                     sink.connected();
                     continue;
                 }
-                Some("ping") if frame.ret_msg.as_deref() == Some("pong") => {
+                shared::Frame::Ack(false, _) => bail!("Unexpected Bybit unsubscribe reply"),
+                shared::Frame::Pong => {
                     pending_ping = false;
                     continue;
                 }
-                Some("pong") => {
-                    pending_ping = false;
-                    continue;
-                }
-                Some(other) => bail!("Unexpected Bybit operation: {other}"),
-                None => (),
+                shared::Frame::Data(_) => (),
             }
-            ensure!(
-                frame.topic == Some(topic.as_str()),
-                "Unexpected Bybit topic"
-            );
-            let event_ms = epoch_ms(frame.ts.context("Missing Bybit event timestamp")?)?;
-            let data = frame.data.context("Missing Bybit stream payload")?.get();
+            let (event_ms, data) = frame.payload(&topic)?;
             if depth > 0 {
                 let book: Depth = serde_json::from_str(data)?;
                 ensure!(book.s == wire, "Unexpected Bybit order book symbol");
@@ -548,20 +600,9 @@ impl Exchange for Bybit {
                 }
                 continue;
             }
-            ensure!(
-                frame.kind == Some("snapshot"),
-                "Unexpected Bybit fill message type"
-            );
-            let fills: Vec<Fill> = serde_json::from_str(data)?;
-            ensure!(fills.len() <= 1024, "Oversized Bybit fill batch");
-            for fill in fills {
-                if config.feed == Feed::Liquidations {
-                    let row = fill.into_liquidation(&wire, event_ms, received_ms)?;
-                    sink.observe(row, received).await?;
-                } else {
-                    let trade = fill.into_trade(&wire, Some(event_ms), received_ms)?;
-                    sink.push(trade, received).await?;
-                }
+            for fill in frame.fills(data)? {
+                let trade = fill.into_trade(&wire, Some(event_ms), received_ms)?;
+                sink.push(trade, received).await?;
             }
         }
     }

@@ -465,6 +465,8 @@ Dedicated threads isolate writers from one another. On a small host with many st
 
 Binance groups up to eight compatible aggregate trade, partial depth, mark price or liquidation streams on one WebSocket. Spot, USD-M public and USD-M market connections are separate. Native best quotes and individual Spot trades use dedicated sockets to absorb bursts independently. L2 also keeps a dedicated socket for its REST join and sequence checks. Local admission timing starts on the socket read and includes routing. Each combined reader buffers up to 32 partial books or 512 smaller frames. An overflowing reader reconnects independently. A socket failure interrupts the entire group. Normal [trade recovery](#automatic-trade-recovery) applies where available.
 
+OKX public five-level books, mark prices, open interest and liquidation reports also share compatible connections. Subscriptions to the same OKX liquidation channel filter the native instrument ID before recording. Bybit linear liquidation topics share sockets. Each group has at most eight readers, with a separate 32-frame queue per reader. Trades, L2 and best quotes on these venues retain their own connections.
+
 On Bitget, Gate.io, MEXC and Bybit, Mark Price and Open Interest on the same instrument share a ticker source. The first reader starts the connection or polling loop and the last reader releases it. Each subscriber receives the original timestamps and has an independent 32-update buffer. A reader that falls behind reconnects and reports the interruption. Pausing one stream leaves the other running.
 
 Each adapter checks socket or HTTP timeouts. The supervisor reconnects with exponential backoff and jitter up to about a minute. An exchange outage appears as `retrying` in status. Local health checks monitor the runtime, control plane and writer heartbeats. Under systemd, a local stall or failed writer withholds watchdog notifications so the manager can restart the process. Investigate repeated failures, especially disk exhaustion, before restarting again.
@@ -491,7 +493,9 @@ Readiness describes the current feed. Check the snapshot manifest, partial flags
 
 ### Writes and recovery
 
-The writer batches records up to 8 KiB or roughly one second. Larger records form their own batch. Each batch feeds the gzip archive and a recovery journal in `current/trades.atj`. Each journal block carries its own codec and checksums. The writer stores the original bytes when compression would increase the size. At a window boundary the writer syncs the files, publishes the directory atomically and removes the journal. Downloads remain gzip-compressed JSON Lines.
+Each writer starts with an 8 KiB batch. On every tick it selects a target between 8 and 64 KiB based on the previous tick's input, aiming for about four batches per busy second. Larger records form their own batch. The writer syncs files and publishes a directory atomically at each UTC boundary, then removes the journal. Each download remains a single gzip member containing JSON Lines. Bulk responses concatenate the selected members.
+
+The default recovery journal in `current/trades.atj` contains independent LZ4 or Zstandard blocks with lengths and checksums. The writer flushes partial batches roughly once a second and stores the original bytes when compression would expand them. An optional [indexed gzip mode](#indexed-gzip) reuses the compressed archive data.
 
 In a local release build, replaying 8,829 recorded Binance Futures SOLUSDT aggregate trades across five 15-minute windows reduced journal output from 1,723,937 to 459,330 bytes. The gzip files were byte-identical at 250,699 bytes total. Combined journal and archive output fell 64%. These are logical file sizes for one capture. Physical disk writes depend on the filesystem, and savings vary with feed type and activity.
 
@@ -500,7 +504,8 @@ A graceful stop syncs the journal. A crash can lose queued or unsynced records. 
 | Environment variable | Standalone default | Effect |
 | --- | --- | --- |
 | `TICKACHE_JOURNAL_SYNC_MS` | `5000` | Sync dirty journals on writer ticks after this interval. Accepts 1000–3600000 ms, or 0 to disable periodic sync. Publication, staging and shutdown still force sync. |
-| `TICKACHE_JOURNAL_CODEC` | `lz4` | Use `lz4` for low CPU overhead or `zstd` for Zstandard level 1. The systemd unit selects `zstd`. One open journal can contain both block types across a restart. |
+| `TICKACHE_JOURNAL_CODEC` | `lz4` | Choose `lz4`, `zstd` (level 1, used by the systemd unit) or `gzip` (single compression with binary checkpoints). |
+| `TICKACHE_BATCH_BYTES` | `0` | Adaptive by default. Use `8192`, `16384`, `32768` or `65536` for a fixed target. |
 | `TICKACHE_COMPACT_SNAPSHOTS` | `0` | Set to `1` to pack eligible new windows into one file and save small-file allocation overhead. The systemd unit selects `1`. |
 
 Writer ticks run roughly once per second. The first periodic sync in a window can run early to spread disk work across streams. Later ticks skip unchanged journals. The sync interval is a target. A stalled disk or a backlog can delay it. A live event remains provisional until its window is published and reconciled.
@@ -509,7 +514,15 @@ A compact `snapshot.atc` contains the original gzip member followed by a bounded
 
 In one Mac comparison, the same 3,507 real SOLUSDT aggregate trades filled 30 one-minute windows. Standard storage used 60 files and 288 KiB of file allocation. Compact storage used 30 files and 168 KiB, a 41.7% saving on that volume. All 30 gzip downloads were byte-identical. Logical file sizes increased by 12 bytes per packed window. Filesystem block size, feed intensity and window length affect the result.
 
-**Before downgrading**, disable compact output and Zstandard, export any data you need and wait for incompatible archives and staged recovery files to expire. Pause and let open windows close. Older binaries cannot read `.atc` files or ATJ2 journal frames. Keep a backup if the data must survive a downgrade.
+### Indexed gzip
+
+Set `TICKACHE_JOURNAL_CODEC=gzip` to compress each batch once and use its archive bytes for recovery. Each ATJ3 binary index entry stores the compressed and raw lengths, checksums and any trade resume key. The archive holds the original public rows. The writer can combine small batches until the next sync. It syncs the archive and its directory entries before writing the corresponding index entries. It also forces a sync when the index buffer reaches 8 KiB, including when periodic sync is off. On Linux, file data and lengths use `fdatasync` and directory changes use `fsync`.
+
+**Recovery trade-off.** A process crash can lose everything since the last committed checkpoint, including gzip bytes already visible on disk. Keep periodic sync enabled. For a shorter exposure try `TICKACHE_JOURNAL_SYNC_MS=1000` and measure disk latency. A bounded streaming pass checks the index and restores an independent Zstd journal before normal replay. Allow temporary disk space for the rebuilt journal and gzip archive. Any invalid complete checkpoint is quarantined. An incomplete last index entry and unreferenced archive tail are ignored.
+
+When switching codecs, an existing open window can continue with a standalone journal until rotation. Check `storage.journal_format` for the active format and `storage.journal_codec` for the configured preference. Closed archives retain their original format and digest.
+
+**Before downgrading**, export needed data, pause streams and let all open windows close. A build without ATJ3 support cannot replay an open indexed gzip journal. Older builds may also lack compact archives or Zstandard support. Keep a backup and wait for incompatible closed archives and staged recovery files to expire.
 
 ### Integrity and quarantine
 
@@ -545,8 +558,9 @@ Open **Streams → Manage → Performance and data quality** or inspect each str
 | `last_seal_ms`, `peak_seal_ms` | Latest and longest time spent by the writer finalizing and publishing a snapshot |
 | `last_publication_lag_ms`, `peak_publication_lag_ms` | Latest and largest delay from the UTC window boundary to durable publication, including scheduling and queue waits. Excludes windows already overdue at startup and negative clock differences. Null until the first qualifying publication. |
 | `peak_queue_depth` | Largest queue depth observed by the writer |
-| `journal_format` | Active write format, either `lz4`, `zstd`, `legacy` or null without an open window |
+| `journal_format` | Active write format, one of `lz4`, `zstd`, `gzip`, `legacy` or null without an open window |
 | `journal_sync_ms`, `journal_codec`, `compact_snapshots` | Current writer settings |
+| `batch_bytes`, `adaptive_batching` | Current batch size target and whether it changes with the input rate |
 | `journal_synced_bytes` | Bytes written and synced in the active journal since opening it. Excludes replayed bytes and resets on rotation |
 | `allocated_bytes`, `quarantine_bytes` | Filesystem allocation of stream files on Unix, including metadata and staging. The quarantine amount is part of the total. Directory blocks are excluded. |
 | `allocation_sample_ms` | UTC completion time of the last background size scan. Values can be null while unavailable. Scans run about once a minute. |
@@ -603,6 +617,8 @@ Offline tests use [recorded production data](tests/data/README.md). Network test
 A separate 78-second macOS arm64 check used a single release process with Zstd, compact snapshots and the default disk limits. The 12 subscriptions covered Binance, Bybit, Gate.io, HTX, KuCoin and MEXC, including L2 projections up to 500 levels. Across 43,315 records, local p99.9 was 0.330 ms overall and up to 1.257 ms per stream. Peak sampled process memory was 33.8 MiB and CPU was 4.03% of one logical core. All 39 readiness checks passed. Twelve closed downloads passed SHA-256 and row-count checks. This short run does not establish sustained VPS performance or exchange delivery latency.
 
 A 62-second release check on macOS used 12 BTCUSDT streams across Binance and Bybit, four live readers and 12 verified archive downloads. With compact snapshots and LZ4 journals, 3,811 records reached the queues at a local p99.9 of 0.068 ms. Peak sampled process memory was 29.3 MiB and the largest observed queue depth was 73 out of 2,048. This run measured local admission under that particular workload.
+
+Use the [capacity test](docs/performance.md#test-a-release-build) to run an isolated recorder with up to 32 public subscriptions, four live readers and four download workers.
 
 Benchmark on the intended VPS with representative subscriptions, concurrent downloads and full snapshot rotations. A brief local check cannot establish a production percentile.
 

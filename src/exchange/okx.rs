@@ -3,6 +3,7 @@
 mod observations;
 
 use super::common::{Catalog, Client, Socket, check_amount, epoch_ms, pace};
+use super::shared;
 use crate::{
     engine::Sink,
     model::{
@@ -41,15 +42,79 @@ fn endpoint(feed: Feed) -> (&'static str, &'static str) {
     }
 }
 
-fn subscription(feed: Feed, instrument: &str) -> String {
-    let (_, channel) = endpoint(feed);
-    let arg = if feed == Feed::Liquidations {
-        // OKX supports only instrument-type subscriptions on this channel.
-        json!({"channel":channel, "instType":"SWAP"})
+fn topic(feed: Feed, instrument: &str) -> String {
+    // All swap instruments use a single native liquidation topic.
+    let target = if feed == Feed::Liquidations {
+        "SWAP"
     } else {
-        json!({"channel":channel, "instId":instrument})
+        instrument
     };
-    json!({"op":"subscribe","args":[arg]}).to_string()
+    format!("{}:{target}", endpoint(feed).1)
+}
+
+fn subscription(feed: Feed, instrument: &str) -> String {
+    <Okx as shared::Protocol>::command(&topic(feed, instrument), true)
+}
+
+impl shared::Protocol for Okx {
+    const URL: &'static str = PUBLIC;
+    const SPACING: Duration = Duration::from_millis(350);
+    const PING: &'static str = "ping";
+
+    fn command(topic: &str, subscribe: bool) -> String {
+        let (channel, instrument) = topic.split_once(':').expect("OKX topic");
+        let key = if channel == "liquidation-orders" {
+            "instType"
+        } else {
+            "instId"
+        };
+        let op = if subscribe {
+            "subscribe"
+        } else {
+            "unsubscribe"
+        };
+        json!({"op":op,"args":[{"channel":channel,(key):instrument}]}).to_string()
+    }
+
+    fn frame<'a>(text: &'a str, key: &'a mut String) -> Result<shared::Frame<'a>> {
+        if text == "pong" {
+            return Ok(shared::Frame::Pong);
+        }
+        #[derive(Deserialize)]
+        struct Header<'a> {
+            event: Option<&'a str>,
+            code: Option<&'a str>,
+            msg: Option<String>,
+            #[serde(borrow)]
+            arg: Option<Argument<'a>>,
+        }
+        let header: Header = serde_json::from_str(text)?;
+        ensure!(
+            header.code.is_none_or(|code| code == "0"),
+            "OKX rejected subscription: {}",
+            header.msg.as_deref().unwrap_or_default()
+        );
+        let arg = header.arg.context("Missing OKX channel")?;
+        let instrument = if arg.channel == "liquidation-orders" {
+            ensure!(
+                arg.inst_type == Some("SWAP"),
+                "Unexpected OKX liquidation market"
+            );
+            "SWAP"
+        } else {
+            arg.inst_id.context("Missing OKX instrument")?
+        };
+        key.clear();
+        key.push_str(arg.channel);
+        key.push(':');
+        key.push_str(instrument);
+        Ok(match header.event {
+            None => shared::Frame::Data(key),
+            Some("subscribe") => shared::Frame::Ack(true, Some(key)),
+            Some("unsubscribe") => shared::Frame::Ack(false, Some(key)),
+            Some(event) => bail!("Unexpected OKX event {event}"),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -275,7 +340,8 @@ pub struct Okx {
     http: Client,
     spot: Catalog,
     swaps: Catalog,
-    next_connection: Mutex<Instant>,
+    next_connection: Arc<Mutex<Instant>>,
+    public: shared::Pool,
     next_history: Mutex<Instant>,
 }
 
@@ -285,7 +351,8 @@ impl Okx {
             http: Client::new()?,
             spot: Catalog::default(),
             swaps: Catalog::default(),
-            next_connection: Mutex::new(Instant::now()),
+            next_connection: Arc::new(Mutex::new(Instant::now())),
+            public: shared::Pool::default(),
             next_history: Mutex::new(Instant::now()),
         })
     }
@@ -392,6 +459,30 @@ impl Exchange for Okx {
 
     async fn stream(&self, config: &Subscription, sink: &mut Sink) -> Result<()> {
         let instrument = self.instrument(config).await?;
+        if matches!(
+            config.feed,
+            Feed::OrderBook | Feed::Liquidations | Feed::OpenInterest | Feed::MarkPrice
+        ) {
+            let mut reader = self.public.listen::<Self>(
+                topic(config.feed, &instrument),
+                self.next_connection.clone(),
+            )?;
+            reader.track(sink);
+            loop {
+                let (payload, received, at) = reader.receive(sink).await?;
+                if config.feed == Feed::OrderBook {
+                    if let Some((_, row)) =
+                        observations::book(&payload, config, &instrument, at, &mut None)?
+                    {
+                        sink.observe(row, received).await?;
+                    }
+                } else {
+                    for row in observations::decode(&payload, config, &instrument, at)? {
+                        sink.observe(row, received).await?;
+                    }
+                }
+            }
+        }
         let (url, _) = endpoint(config.feed);
         // Both endpoints share OKX's three handshakes per IP per second.
         pace(&self.next_connection, Duration::from_millis(350)).await;
@@ -439,10 +530,7 @@ impl Exchange for Okx {
                     sink.push(fill.trade(&instrument, config, received_ms)?, received)
                         .await?;
                 }
-            } else if matches!(
-                config.feed,
-                Feed::OrderBook | Feed::OrderBookL2 | Feed::BookTicker
-            ) {
+            } else {
                 let book = observations::book(
                     text.as_bytes(),
                     config,
@@ -459,14 +547,6 @@ impl Exchange for Okx {
                     } else {
                         sink.observe(row, received).await?;
                     }
-                }
-            } else {
-                let rows = observations::decode(text.as_bytes(), config, &instrument, received_ms)?;
-                if first {
-                    sink.connected();
-                }
-                for row in rows {
-                    sink.observe(row, received).await?;
                 }
             }
             first = false;

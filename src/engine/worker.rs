@@ -775,21 +775,27 @@ impl Worker {
         let cache = self.stats.cache.lock().unwrap();
         cache.current_rows == 0 && cache.snapshots.is_empty()
     }
-    pub fn snapshots(&self, from: u64, to: u64, basis: TimeBasis) -> Vec<Snapshot> {
+    pub fn snapshots<T>(
+        &self,
+        from: u64,
+        to: u64,
+        basis: TimeBasis,
+        project: fn(&Snapshot) -> T,
+    ) -> Vec<T> {
         let cache = self.stats.cache.lock().unwrap();
         let list = &cache.snapshots;
         if matches!(basis, TimeBasis::SourceMs) {
             // Revisions can introduce older trades in any later window.
-            // Scan just the metadata and clone only matching descriptors.
+            // Project matching metadata directly into the requested representation.
             return list
                 .iter()
                 .filter(|s| s.source_overlap(from, to))
-                .cloned()
+                .map(project)
                 .collect();
         }
         let start = list.partition_point(|s| s.end_ms <= from);
         let end = list.partition_point(|s| s.start_ms < to);
-        list[start..end].to_vec()
+        list[start..end].iter().map(project).collect()
     }
 
     pub fn snapshot(&self, start: u64) -> Option<Snapshot> {

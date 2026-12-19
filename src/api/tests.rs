@@ -757,12 +757,11 @@ async fn live_clear_fences_the_writer_and_restarts_the_source() {
     let stream = &status["subscriptions"][0];
     let archived: u64 = client
         .engine
-        .snapshots(ID, 0, u64::MAX, TimeBasis::ReceivedMs)
+        .snapshots(ID, 0, u64::MAX, TimeBasis::ReceivedMs, |s| s.rows)
         .await
         .unwrap()
         .2
-        .iter()
-        .map(|s| s.rows)
+        .into_iter()
         .sum();
     let retained = archived + stream["current_rows"].as_u64().unwrap();
     assert!(retained > 0);

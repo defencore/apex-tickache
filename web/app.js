@@ -671,6 +671,10 @@ function timingPanel(initial, modal, summary) {
           "Allocation sample (UTC)": preciseStamp(storage.allocation_sample_ms),
           "Journal sync interval": storage.journal_sync_ms ? number(storage.journal_sync_ms) + " ms" : "Periodic sync off",
           "Compact snapshots": storage.compact_snapshots ? "Enabled" : "Disabled",
+          ...(storage.batch_bytes ? {
+            "Write batch": bytes(storage.batch_bytes) + (storage.adaptive_batching ? " (adaptive)" : " (fixed)"),
+            "Configured journal": storage.journal_codec === "gzip" ? "Indexed gzip" : storage.journal_codec.toUpperCase(),
+          } : {}),
         } : {}),
         "Open journal": storage.journal_format ? storage.journal_format.toUpperCase() : "—",
         "Archive ratio": storage.compression_ratio == null ? "—" : storage.compression_ratio.toFixed(2) + "×",

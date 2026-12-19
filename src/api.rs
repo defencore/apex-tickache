@@ -325,11 +325,12 @@ struct Period {
     time_basis: TimeBasis,
 }
 
-async fn selected(
+async fn selected<T>(
     app: &App,
     id: &str,
     q: &Period,
-) -> Result<(PathBuf, Feed, Vec<Snapshot>), ApiError> {
+    project: fn(&Snapshot) -> T,
+) -> Result<(PathBuf, Feed, Vec<T>), ApiError> {
     let from = q.from_ms.unwrap_or(0);
     let to = q.to_ms.unwrap_or(u64::MAX);
     if from >= to {
@@ -338,7 +339,10 @@ async fn selected(
             "from_ms must precede to_ms",
         ));
     }
-    Ok(app.engine.snapshots(id, from, to, q.time_basis).await?)
+    Ok(app
+        .engine
+        .snapshots(id, from, to, q.time_basis, project)
+        .await?)
 }
 #[derive(serde::Serialize)]
 struct SnapshotInfo {
@@ -369,7 +373,7 @@ async fn list(
     Path(id): Path<String>,
     Query(q): Query<Period>,
 ) -> Result<Json<Manifest>, ApiError> {
-    let (_, feed, snapshots) = selected(&app, &id, &q).await?;
+    let (_, feed, snapshots) = selected(&app, &id, &q, Snapshot::clone).await?;
     Ok(Json(Manifest {
         snapshots: snapshots.into_iter().map(SnapshotInfo::from).collect(),
         format: "ndjson.gz",
@@ -383,7 +387,7 @@ async fn range(
     Path(id): Path<String>,
     Query(q): Query<Period>,
 ) -> Result<Response, ApiError> {
-    let (dir, _, list) = selected(&app, &id, &q).await?;
+    let (dir, _, list) = selected(&app, &id, &q, Snapshot::member).await?;
     download::archive(dir, id, list).await
 }
 async fn lookup(app: &App, id: &str, start: u64) -> Result<(PathBuf, Snapshot), ApiError> {
@@ -413,7 +417,7 @@ async fn single(
             "Snapshot revision does not match. Refresh the snapshot list.",
         ));
     }
-    let mut response = download::archive(dir, id, vec![snapshot]).await?;
+    let mut response = download::archive(dir, id, vec![snapshot.member()]).await?;
     if let Some(tag) = etag {
         response.headers_mut().insert(
             header::ETAG,

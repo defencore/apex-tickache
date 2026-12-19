@@ -1,81 +1,27 @@
 //! Each combined connection serves a bounded set of compatible streams.
 //! L2, individual fills and native best quotes have dedicated sockets.
+use super::super::shared::{self, Event, Join, Reader};
 use super::socket::{Socket, open, receive};
-use crate::engine::{RotationFence, Sink};
 use anyhow::{Context, Result, ensure};
 use futures_util::SinkExt;
 use serde::Deserialize;
 use serde_json::{json, value::RawValue};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
     sync::{Mutex as Schedule, Notify, mpsc},
-    task::AbortHandle,
     time::{Instant as Clock, sleep_until, timeout},
 };
 use tokio_tungstenite::tungstenite::{Bytes, Message, Utf8Bytes};
 
-const MEMBERS: usize = 8;
 const CONTROL_INTERVAL: Duration = Duration::from_millis(350);
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-// None is a successful subscription acknowledgement, including on very
-// sparse feeds. Data always carries the time of the original socket read.
-type Event = Option<(Bytes, Instant, u64)>;
-type Join = (String, mpsc::Sender<Event>);
-
 #[derive(Default)]
-pub(super) struct Pool(Mutex<Vec<Weak<Group>>>);
-
-struct Group {
-    route: &'static str,
-    joins: mpsc::Sender<Join>,
-    changed: Arc<Notify>,
-    fence: Arc<RotationFence>,
-    task: AbortHandle,
-}
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-pub(super) struct Reader {
-    group: Arc<Group>,
-    rx: mpsc::Receiver<Event>,
-    queue: mpsc::WeakSender<Event>,
-}
-
-impl Drop for Reader {
-    fn drop(&mut self) {
-        self.rx.close();
-        self.group.changed.notify_one();
-    }
-}
-
-impl Reader {
-    pub fn track(&self, sink: &Sink) {
-        let fence = self.group.fence.clone();
-        let queue = self.queue.clone();
-        sink.track_upstream(move || {
-            fence.busy()
-                || queue
-                    .upgrade()
-                    .is_none_or(|tx| tx.capacity() < tx.max_capacity())
-        });
-    }
-
-    pub async fn next(&mut self) -> Result<Event> {
-        self.rx
-            .recv()
-            .await
-            .context("Binance combined stream interrupted")
-    }
-}
+pub(super) struct Pool(shared::Pool);
 
 impl Pool {
     pub fn join(
@@ -85,53 +31,17 @@ impl Pool {
         capacity: usize,
         next: Arc<Schedule<Instant>>,
     ) -> Result<Reader> {
-        let mut groups = self.0.lock().unwrap();
-        groups.retain(|weak| weak.strong_count() != 0);
-        // The registry and socket task own no strong Group references.
-        // Each reader owns one, plus the temporary upgrade during lookup.
-        let group = groups
-            .iter()
-            .filter_map(Weak::upgrade)
-            .find(|g| {
-                g.route == route
-                    && Arc::strong_count(g) <= MEMBERS
-                    && !g.joins.is_closed()
-                    && g.joins.capacity() > 0
-            })
-            .unwrap_or_else(|| {
-                let (joins, mut incoming) = mpsc::channel(MEMBERS);
-                let changed = Arc::new(Notify::new());
-                let fence = Arc::new(RotationFence::default());
-                let notify = changed.clone();
-                let decoding = fence.clone();
-                let task = tokio::spawn(async move {
-                    let run = async {
-                        let mut socket = open(&next, &format!("{route}/stream"), 16 << 10).await?;
-                        Session::default()
-                            .run(&mut socket, &mut incoming, &notify)
-                            .await
-                    };
-                    if let Err(error) = decoding.protect(run).await {
-                        tracing::warn!(%route, %error, "Binance combined connection ended");
-                    }
-                });
-                let group = Arc::new(Group {
-                    route,
-                    joins,
-                    changed,
-                    fence,
-                    task: task.abort_handle(),
-                });
-                groups.push(Arc::downgrade(&group));
-                group
-            });
-        let (tx, rx) = mpsc::channel(capacity);
-        let queue = tx.downgrade();
-        group
-            .joins
-            .try_send((topic, tx))
-            .context("Binance combined socket unavailable")?;
-        Ok(Reader { group, rx, queue })
+        self.0.join(
+            route,
+            topic,
+            capacity,
+            move |mut incoming, notify| async move {
+                let mut socket = open(&next, &format!("{route}/stream"), 16 << 10).await?;
+                Session::default()
+                    .run(&mut socket, &mut incoming, &notify)
+                    .await
+            },
+        )
     }
 }
 

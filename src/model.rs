@@ -296,14 +296,41 @@ pub struct Snapshot {
     pub reconciliation: Option<Reconciliation>,
 }
 
-impl Snapshot {
-    pub(crate) fn valid_archive_size(&self, length: u64) -> bool {
+/// A bulk download pins the selected revisions. It does not need to retain
+/// digests, IDs or interruption histories for the lifetime of the response.
+#[derive(Clone, Copy)]
+pub(crate) struct ArchiveMember {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub bytes: u64,
+    pub recovered: u64,
+    pub packed: bool,
+}
+
+impl ArchiveMember {
+    pub fn valid_archive_size(&self, length: u64) -> bool {
         self.bytes != 0
             && if self.packed {
                 length > self.bytes
             } else {
                 length == self.bytes
             }
+    }
+}
+
+impl Snapshot {
+    pub(crate) fn member(&self) -> ArchiveMember {
+        ArchiveMember {
+            start_ms: self.start_ms,
+            end_ms: self.end_ms,
+            bytes: self.bytes,
+            recovered: self.recovered,
+            packed: self.packed,
+        }
+    }
+
+    pub(crate) fn valid_archive_size(&self, length: u64) -> bool {
+        self.member().valid_archive_size(length)
     }
 
     pub(crate) fn source_overlap(&self, from: u64, to: u64) -> bool {

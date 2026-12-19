@@ -281,19 +281,20 @@ impl Engine {
         Ok((worker.config.feed, worker.reader(after)?))
     }
 
-    pub async fn snapshots(
+    pub async fn snapshots<T>(
         &self,
         id: &str,
         from: u64,
         to: u64,
         basis: TimeBasis,
-    ) -> Result<(PathBuf, Feed, Vec<Snapshot>), Error> {
+        project: fn(&Snapshot) -> T,
+    ) -> Result<(PathBuf, Feed, Vec<T>), Error> {
         let workers = self.workers.lock().await;
         let worker = workers.get(id).ok_or(Error::Missing)?;
         Ok((
             self.root.join("streams").join(id),
             worker.config.feed,
-            worker.snapshots(from, to, basis),
+            worker.snapshots(from, to, basis, project),
         ))
     }
     pub async fn snapshot(

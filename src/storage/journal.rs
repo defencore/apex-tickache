@@ -1,6 +1,8 @@
 //! Independently decodable journal blocks. Each header protects its lengths
 //! so a damaged length cannot look like a short final write.
 
+mod index;
+
 use super::{JOURNAL, LEGACY_JOURNAL, MAX_ROW};
 use anyhow::{Context, Result, ensure};
 use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
@@ -56,6 +58,7 @@ fn name(dir: &Path) -> Result<&'static str> {
 
 pub(super) struct Writer {
     file: File,
+    archive: Option<File>,
     pub name: &'static str,
     pub written: u64,
     pub recovered: u64,
@@ -73,8 +76,13 @@ impl Writer {
             .create(true)
             .append(true)
             .open(dir.join(name))?;
+        Self::from_file(file, dir, name, zstd)
+    }
+
+    fn from_file(file: File, dir: &Path, name: &'static str, zstd: bool) -> Result<Self> {
         Ok(Self {
             file,
+            archive: None,
             name,
             written: 0,
             recovered: 0,
@@ -90,7 +98,28 @@ impl Writer {
         })
     }
 
+    pub fn indexed(&self) -> bool {
+        self.archive.is_some()
+    }
+
+    pub fn pending_index(&self) -> usize {
+        if self.indexed() { self.frame.len() } else { 0 }
+    }
+
+    pub fn format(&self) -> &'static str {
+        if self.indexed() {
+            "gzip"
+        } else if self.name == LEGACY_JOURNAL {
+            "legacy"
+        } else if self.compressor.is_some() {
+            "zstd"
+        } else {
+            "lz4"
+        }
+    }
+
     pub fn append(&mut self, rows: &[u8]) -> Result<()> {
+        debug_assert!(!self.indexed());
         ensure!(
             rows.len() <= MAX_BLOCK && rows.ends_with(b"\n"),
             "invalid journal batch"
@@ -133,9 +162,9 @@ impl Writer {
         Ok(())
     }
 
-    pub fn periodic_sync(&mut self, interval_ms: u64, stream: &str) -> Result<()> {
-        if interval_ms == 0 || self.written == self.synced {
-            return Ok(());
+    pub fn sync_due(&self, interval_ms: u64, stream: &str) -> bool {
+        if interval_ms == 0 {
+            return false;
         }
         // New windows begin together at UTC boundaries. Spread their first
         // barrier over the existing one-second ticks without extending the
@@ -145,21 +174,41 @@ impl Writer {
         } else {
             interval_ms
         };
-        if self.last_sync.elapsed() >= Duration::from_millis(delay) {
-            self.sync()?;
-        }
-        Ok(())
+        self.last_sync.elapsed() >= Duration::from_millis(delay)
     }
 
     pub fn sync(&mut self) -> Result<()> {
         // The journal has a single writer. A seal or pause just after a
         // periodic sync can reuse it only when the names are durable too.
         // Reopened journals always take the first sync, even after replay.
-        if self.written == self.synced && self.unsynced_dir.is_none() {
+        if self.written == self.synced && self.unsynced_dir.is_none() && self.pending_index() == 0 {
             return Ok(());
         }
-        self.file.sync_all()?;
-        // The journal entry and the current/ folder need durable names too.
+        if let Some(archive) = &self.archive {
+            // Sync data and names before writing *any* reference to them.
+            // A crash may leave a newer unreferenced gzip suffix.
+            sync_file(archive)?;
+            self.sync_names()?;
+            while !self.frame.is_empty() {
+                match self.file.write(&self.frame) {
+                    Ok(0) => return Err(std::io::Error::from(ErrorKind::WriteZero).into()),
+                    Ok(n) => {
+                        self.written += n as u64;
+                        self.frame.drain(..n);
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        sync_file(&self.file)?;
+        self.sync_names()?;
+        self.synced = self.written;
+        self.last_sync = Instant::now();
+        Ok(())
+    }
+
+    fn sync_names(&mut self) -> Result<()> {
         if let Some(dir) = &self.unsynced_dir {
             #[cfg(unix)]
             {
@@ -168,9 +217,20 @@ impl Writer {
             }
             self.unsynced_dir = None;
         }
-        self.synced = self.written;
-        self.last_sync = Instant::now();
         Ok(())
+    }
+}
+
+// Linux fdatasync persists appended data and lengths without requiring
+// unrelated inode timestamps to reach disk. Names still use directory fsync.
+fn sync_file(file: &File) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        file.sync_data()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        file.sync_all()
     }
 }
 
@@ -198,8 +258,17 @@ pub(super) fn recover(dir: &Path, mut accept: impl FnMut(&[u8]) -> Result<()>) -
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e.into()),
     };
-    let len = file.metadata()?.len();
     let mut reader = BufReader::new(file);
+    if name == JOURNAL && reader.fill_buf()?.starts_with(index::MAGIC) {
+        index::restore(dir, reader)?;
+        reader = BufReader::new(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dir.join(name))?,
+        );
+    }
+    let len = reader.get_ref().metadata()?.len();
     let mut valid = 0;
     let mut payload = Vec::new();
     let mut decoded = Vec::new();
@@ -226,7 +295,9 @@ pub(super) fn recover(dir: &Path, mut accept: impl FnMut(&[u8]) -> Result<()>) -
         reader.read_exact(&mut header[..available])?;
         let prefix = available.min(MAGIC.len());
         ensure!(
-            header[..prefix] == MAGIC[..prefix] || header[..prefix] == ZSTD[..prefix],
+            header[..prefix] == MAGIC[..prefix]
+                || header[..prefix] == ZSTD[..prefix]
+                || (available < 4 && header[..prefix] == index::MAGIC[..prefix]),
             Corrupt("unknown journal format")
         );
         if available < HEADER {
@@ -308,12 +379,16 @@ mod tests {
             serde_json::to_writer(&mut line, row)?;
             line.push(b'\n');
             writer.append(&line)?;
-            writer.periodic_sync(5000, stream)?;
+            if writer.sync_due(5000, stream) {
+                writer.sync()?;
+            }
             assert!(writer.unsynced_dir.is_none());
         }
         assert!(writer.synced > 0 && writer.synced < writer.written);
         writer.last_sync -= Duration::from_secs(5);
-        writer.periodic_sync(5000, stream)?;
+        if writer.sync_due(5000, stream) {
+            writer.sync()?;
+        }
         assert_eq!(writer.synced, writer.written);
         let barrier = writer.last_sync;
         writer.sync()?;
@@ -345,9 +420,10 @@ mod tests {
             let offset = fs::metadata(&path)?.len() as usize;
             writer.append(&expected[start..])?;
             writer.last_sync -= Duration::from_secs(1);
-            writer.periodic_sync(0, "binance-futures-SOLUSDT-trades")?;
+            assert!(!writer.sync_due(0, "binance-futures-SOLUSDT-trades"));
             assert_eq!(writer.synced, 0);
-            writer.periodic_sync(1000, "binance-futures-SOLUSDT-trades")?;
+            assert!(writer.sync_due(1000, "binance-futures-SOLUSDT-trades"));
+            writer.sync()?;
             assert_eq!(writer.synced, writer.written);
             assert!(writer.synced > 0);
             let data = fs::read(&path)?;

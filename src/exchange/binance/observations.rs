@@ -47,6 +47,7 @@ fn book(bids: Levels, asks: Levels, depth: usize) -> Result<MarketData> {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Ticker<'a> {
     e: Option<&'a str>,
     s: &'a str,
@@ -62,6 +63,73 @@ struct Ticker<'a> {
     a: String,
     #[serde(rename = "A")]
     ask_quantity: String,
+}
+
+// Recognize only the two compact bookTicker layouts observed on the wire.
+// New fields, different ordering, whitespace or escapes fall through to Serde.
+// Only the four strings that cross the writer queue need owned storage.
+fn compact_ticker(text: &str) -> Option<Ticker<'_>> {
+    // Never accept a leading plus or redundant zero in a JSON integer.
+    fn number(text: &str) -> Option<u64> {
+        if !text.as_bytes().first()?.is_ascii_digit() || (text.len() > 1 && text.starts_with('0')) {
+            return None;
+        }
+        text.parse().ok()
+    }
+
+    // Match unescaped decimal text. Observation::validate checks the full
+    // amount grammar and rejects empty or zero quotes on both parser paths.
+    fn amount(text: &str) -> Option<(&str, &str)> {
+        let end = text
+            .bytes()
+            .position(|b| !b.is_ascii_digit() && b != b'.')?;
+        let (v, tail) = text.split_at(end);
+        Some((v, tail.strip_prefix('"')?))
+    }
+
+    let (e, rest) = if let Some(rest) = text.strip_prefix(r#"{"e":"bookTicker","u":"#) {
+        (Some("bookTicker"), rest)
+    } else {
+        (None, text.strip_prefix(r#"{"u":"#)?)
+    };
+    let (id, rest) = rest.split_once(',')?;
+    let u = number(id)?;
+    let (s, mut rest) = rest.strip_prefix(r#""s":""#)?.split_once('"')?;
+    if !s.as_bytes().iter().all(u8::is_ascii_alphanumeric) {
+        return None;
+    }
+    if e.is_some() {
+        rest = rest
+            .strip_prefix(r#","ps":""#)?
+            .strip_prefix(s)?
+            .strip_prefix('"')?;
+    }
+    let (b, rest) = amount(rest.strip_prefix(r#","b":""#)?)?;
+    let (bid_quantity, rest) = amount(rest.strip_prefix(r#","B":""#)?)?;
+    let (a, rest) = amount(rest.strip_prefix(r#","a":""#)?)?;
+    let (ask_quantity, rest) = amount(rest.strip_prefix(r#","A":""#)?)?;
+    let (event_ms, transaction_ms, st) = if e.is_some() {
+        let (t, rest) = rest.strip_prefix(r#","T":"#)?.split_once(',')?;
+        let event = rest.strip_prefix(r#""E":"#)?.strip_suffix(r#","st":1}"#)?;
+        (Some(number(event)?), Some(number(t)?), Some(1))
+    } else {
+        if rest != "}" {
+            return None;
+        }
+        (None, None, None)
+    };
+    Some(Ticker {
+        e,
+        s,
+        st,
+        event_ms,
+        transaction_ms,
+        u,
+        b: b.into(),
+        a: a.into(),
+        bid_quantity: bid_quantity.into(),
+        ask_quantity: ask_quantity.into(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -101,13 +169,15 @@ struct Mark<'a> {
     next_funding_ms: Option<u64>,
 }
 
-pub(super) fn parse(bytes: &[u8], config: &Subscription, received_ms: u64) -> Result<Observation> {
+pub(super) fn parse(text: &str, config: &Subscription, received_ms: u64) -> Result<Observation> {
     let symbol = config.symbol.as_str();
     let depth = usize::from(config.depth.unwrap_or(5));
     let (id, source_ms, event_ms, data) = match (config.market, config.feed) {
         (market, Feed::BookTicker) => {
-            let ticker: Ticker<'_> =
-                serde_json::from_slice(bytes).context("Invalid Binance book ticker")?;
+            let ticker = match compact_ticker(text) {
+                Some(ticker) => ticker,
+                None => serde_json::from_str(text).context("Invalid Binance book ticker")?,
+            };
             ensure!(
                 ticker.s == symbol
                     && ticker.st.is_none_or(|st| st == 1)
@@ -133,7 +203,7 @@ pub(super) fn parse(bytes: &[u8], config: &Subscription, received_ms: u64) -> Re
         (Market::Spot, Feed::OrderBook) => {
             // Spot partial books omit both symbol and time. The combined
             // stream name provides the instrument identity.
-            let b: SpotBook = serde_json::from_slice(bytes).context("Invalid Binance Spot book")?;
+            let b: SpotBook = serde_json::from_str(text).context("Invalid Binance Spot book")?;
             (
                 TradeId::Numeric(b.last_update_id),
                 None,
@@ -143,7 +213,7 @@ pub(super) fn parse(bytes: &[u8], config: &Subscription, received_ms: u64) -> Re
         }
         (Market::Futures, Feed::OrderBook) => {
             let b: FuturesBook<'_> =
-                serde_json::from_slice(bytes).context("Invalid Binance USD-M book")?;
+                serde_json::from_str(text).context("Invalid Binance USD-M book")?;
             ensure!(
                 b.e == "depthUpdate" && b.s == symbol && b.st.is_none_or(|st| st == 1),
                 "Unexpected Binance USD-M book"
@@ -159,7 +229,7 @@ pub(super) fn parse(bytes: &[u8], config: &Subscription, received_ms: u64) -> Re
             // Binance reports at most one order per symbol per second.
             // q is the original quantity and z is the cumulative fill.
             let msg: Liquidation<'_> =
-                serde_json::from_slice(bytes).context("Invalid Binance liquidation")?;
+                serde_json::from_str(text).context("Invalid Binance liquidation")?;
             let order = msg.o;
             ensure!(
                 msg.e == "forceOrder" && order.s == symbol && msg.st.is_none_or(|st| st == 1),
@@ -187,7 +257,7 @@ pub(super) fn parse(bytes: &[u8], config: &Subscription, received_ms: u64) -> Re
         }
         (Market::Futures, Feed::MarkPrice) => {
             let mark: Mark<'_> =
-                serde_json::from_slice(bytes).context("Invalid Binance mark price")?;
+                serde_json::from_str(text).context("Invalid Binance mark price")?;
             ensure!(
                 mark.e == "markPriceUpdate" && mark.s == symbol && mark.st.is_none_or(|st| st == 1),
                 "Unexpected Binance mark price"
@@ -256,5 +326,31 @@ impl Binance {
             sink.observe(observation, received).await?;
             sleep_until(next.into()).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_quotes_match_the_full_decoder() -> Result<()> {
+        let schemas: serde_json::Value =
+            serde_json::from_str(include_str!("../../../web/schemas.json"))?;
+        for stream in ["spot.book_ticker", "futures.book_ticker"] {
+            let saved = schemas["binance"][stream]["example"]["original"]
+                .as_str()
+                .unwrap();
+            let expected: Ticker<'_> = serde_json::from_str(saved)?;
+            let text = saved.split_ascii_whitespace().collect::<String>();
+            assert_eq!(compact_ticker(&text).unwrap(), expected);
+            assert!(compact_ticker(saved).is_none());
+            for (end, _) in text.char_indices() {
+                assert!(compact_ticker(&text[..end]).is_none());
+            }
+            // No trailing bytes can be hidden from the full decoder.
+            assert!(compact_ticker(&text.repeat(2)).is_none());
+        }
+        Ok(())
     }
 }

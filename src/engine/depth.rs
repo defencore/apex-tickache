@@ -7,6 +7,10 @@ use std::cmp::Ordering;
 
 type Level = [String; 2];
 
+// Bound both the repeated insertion cost and per-side scratch space.
+const MAX_PATCH: usize = 128;
+const MAX_INDEXED_BATCH: usize = 512;
+
 pub(super) struct Change {
     pub bids: Vec<Level>,
     pub asks: Vec<Level>,
@@ -30,6 +34,10 @@ pub(super) struct Depth {
 struct Side {
     levels: Vec<Level>,
     scratch: Vec<Level>,
+    // Every price is indexed or the whole side uses exact decimal comparisons.
+    ticks: Vec<u64>,
+    // Recycled only for small batches. Dense snapshots can be much larger.
+    batch: Vec<u64>,
     // A finite REST seed leaves prices beyond its last level unknown.
     edge: Option<String>,
 }
@@ -147,10 +155,111 @@ fn price_order(p: &str, bids: bool) -> impl Fn(&str) -> Ordering {
     }
 }
 
+// Keep the venue's decimal text for output and checksums. Common positive
+// prices fit exactly in 10 whole + 8 fractional places. The longest accepted
+// input here has at most 19 digits, which fit in u64 before scaling. A zero
+// key delegates validation and comparison to the general decimal path.
+fn price_ticks(p: &str) -> u64 {
+    if p.len() > 19 {
+        return 0;
+    }
+    let mut dot = p.len();
+    let mut n = 0u64;
+    for (i, b) in p.bytes().enumerate() {
+        if b.is_ascii_digit() {
+            n = n * 10 + u64::from(b - b'0');
+        } else if b == b'.' && dot == p.len() && i > 0 && i + 1 < p.len() {
+            dot = i;
+        } else {
+            return 0;
+        }
+    }
+    let places = p.len().saturating_sub(dot + 1);
+    if dot > 10 || places > 8 {
+        return 0;
+    }
+    const SCALE: [u64; 9] = [
+        100_000_000,
+        10_000_000,
+        1_000_000,
+        100_000,
+        10_000,
+        1_000,
+        100,
+        10,
+        1,
+    ];
+    n * SCALE[places]
+}
+
 impl Side {
-    fn update(&mut self, mut input: Vec<Level>, frame: &Frame, bids: bool) -> Result<Vec<Level>> {
+    fn reindex(&mut self, capacity: usize) {
+        self.ticks.clear();
+        // A sparse patch can temporarily move prices past the retained depth.
+        self.ticks
+            .reserve_exact(capacity + (capacity / 4).min(MAX_PATCH));
+        self.ticks
+            .extend(self.levels.iter().map(|[p, _]| price_ticks(p)));
+        if self.ticks.contains(&0) {
+            self.ticks.clear();
+        }
+    }
+
+    // Most depth feeds deliver strictly ordered changes, sometimes with bids
+    // in ascending order. Validate and filter these in one pass, preserving the
+    // original input order on duplicates so the stable sort can resolve them.
+    fn ordered_batch(&mut self, input: &mut Vec<Level>, bids: bool) -> Result<bool> {
+        let edge = self.edge.as_deref().map(price_ticks);
+        if edge == Some(0) {
+            return Ok(false);
+        }
+        let mut ascending = true;
+        let mut descending = true;
+        let mut count = 0;
+        for i in 0..input.len() {
+            let [p, q] = &input[i];
+            let k = price_ticks(p);
+            if k == 0 {
+                // Keep the retained prefix and any unexamined rows. Every
+                // discarded row has been validated and lies beyond the edge.
+                input.drain(count..i);
+                return Ok(false);
+            }
+            check_amount(q)?;
+            if edge.is_some_and(|e| if bids { k < e } else { k > e }) {
+                continue;
+            }
+            if let Some(&last) = self.batch.last() {
+                ascending &= last < k;
+                descending &= last > k;
+            }
+            self.batch.push(k);
+            input.swap(count, i);
+            count += 1;
+        }
+        input.truncate(count);
+        if !(ascending || descending) {
+            return Ok(false);
+        }
+        if (bids && !descending) || (!bids && !ascending) {
+            self.batch.reverse();
+            input.reverse();
+        }
+        Ok(true)
+    }
+
+    fn prepare(&mut self, input: &mut Vec<Level>, frame: &Frame, bids: bool) -> Result<()> {
+        self.batch.clear();
+        if !frame.snapshot
+            && !self.ticks.is_empty()
+            && input.len() <= MAX_INDEXED_BATCH
+            && self.ordered_batch(input, bids)?
+        {
+            return Ok(());
+        }
+        self.batch.clear();
         let cmp = |a: &str, b: &str| price_order(b, bids)(a);
-        for [p, q] in &input {
+        for [p, q] in input.iter() {
             check_amount(p)?;
             check_amount(q)?;
             ensure!(!zero(p), "Invalid book price");
@@ -180,10 +289,16 @@ impl Side {
             }
             false
         });
+        Ok(())
+    }
+
+    fn update(&mut self, mut input: Vec<Level>, frame: &Frame, bids: bool) -> Result<Vec<Level>> {
+        self.prepare(&mut input, frame, bids)?;
         let delta = if frame.snapshot && frame.emit_snapshot {
             input.retain(|[_, q]| !zero(q));
             self.levels = input;
             self.trim(frame);
+            self.reindex(frame.capacity);
             // A REST join may have accumulated a large buffer of updates.
             // Keep room for the next batch without pinning the whole buffer.
             if self.levels.capacity() > frame.capacity * 2 {
@@ -192,13 +307,21 @@ impl Side {
             Vec::new()
         } else if !frame.snapshot && input.is_empty() {
             Vec::new()
-        } else if !frame.snapshot && input.len() <= (self.levels.len() / 4).min(128) {
+        } else if !frame.snapshot && input.len() <= (self.levels.len() / 4).min(MAX_PATCH) {
             // Bound the cost of insertions into the middle of a dense side.
             // Larger changes use the linear merge, even for deep books.
             self.patch(input, frame, bids)
         } else {
-            self.merge(input, frame, cmp)
+            let delta = self.merge(input, frame, |a, b| price_order(b, bids)(a));
+            if frame.snapshot {
+                // A stream of independent snapshots never needs a search index.
+                self.ticks.clear();
+            } else {
+                self.reindex(frame.capacity);
+            }
+            delta
         };
+        debug_assert!(self.ticks.is_empty() || self.ticks.len() == self.levels.len());
         ensure!(
             !self.levels.is_empty() && (self.edge.is_none() || self.levels.len() >= frame.depth),
             BookFault::Sequence
@@ -226,9 +349,25 @@ impl Side {
                 delta.extend_from_slice(&run[was..now]);
             }
         };
-        for update in input {
+        for (i, update) in input.into_iter().enumerate() {
             let suffix = &self.levels[next..];
-            let (skipped, exists) = {
+            let k = if self.ticks.is_empty() {
+                0
+            } else {
+                self.batch
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| price_ticks(&update[0]))
+            };
+            let (skipped, exists) = if k != 0 {
+                let keys = &self.ticks[next..];
+                let pos = if bids {
+                    keys.partition_point(|&v| v > k)
+                } else {
+                    keys.partition_point(|&v| v < k)
+                };
+                (pos, keys.get(pos) == Some(&k))
+            } else {
                 let order = price_order(&update[0], bids);
                 // Adjacent changes are common in densely traded books.
                 let skipped = if suffix.first().is_some_and(|l| order(&l[0]).is_lt()) {
@@ -248,6 +387,9 @@ impl Side {
             old += usize::from(exists);
             if zero(&update[1]) {
                 if exists {
+                    if !self.ticks.is_empty() {
+                        self.ticks.remove(next);
+                    }
                     let [p, _] = self.levels.remove(next);
                     if was_visible {
                         delta.push([p, "0".into()]);
@@ -277,6 +419,11 @@ impl Side {
                 if next < visible {
                     delta.push(update.clone());
                 }
+                if k == 0 {
+                    self.ticks.clear();
+                } else {
+                    self.ticks.insert(next, k);
+                }
                 self.levels.insert(next, update);
             }
             next += 1;
@@ -289,6 +436,7 @@ impl Side {
     fn trim(&mut self, frame: &Frame) {
         if self.levels.len() > frame.capacity {
             self.levels.truncate(frame.capacity);
+            self.ticks.truncate(frame.capacity);
             if frame.finite_seed {
                 self.edge = Some(self.levels[frame.capacity - 1][0].clone());
             }
@@ -468,6 +616,44 @@ mod tests {
         );
         assert_eq!(side.levels, reference.levels);
         assert_eq!(side.edge, reference.edge);
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_updates_keep_decimal_precision_and_last_write_order() -> Result<()> {
+        let [seed, next] = spot();
+        let mut book = Depth::new(4, 5);
+        book.apply(true, seed.bids.clone(), seed.asks, None, true)?;
+        let ticks = book.bids.ticks.clone();
+        assert_eq!(ticks.len(), seed.bids.len());
+
+        // The last bid in the second capture is beyond the finite seed.
+        // Its first two prices changed size. A ninth fractional digit on
+        // the second price forces the exact decimal fallback mid-batch.
+        let mut changes = next.bids[..2].to_vec();
+        changes[1][0].push('0');
+        assert_eq!(price_ticks(&changes[1][0]), 0);
+        let mut input = vec![next.bids[4].clone()];
+        input.extend(changes.clone());
+        let delta = book.apply(false, input, vec![], None, false)?;
+        assert_eq!(delta.bids, changes);
+        assert!(book.bids.ticks.is_empty());
+
+        // Equivalent decimal scales must share one price. Replay successive
+        // observations of the same price in one batch, preserving the last.
+        let mut shorter = next.bids[0].clone();
+        shorter[0] = shorter[0].trim_end_matches('0').to_owned();
+        assert_eq!(price_ticks(&shorter[0]), ticks[0]);
+        let delta = book.apply(
+            false,
+            vec![seed.bids[0].clone(), shorter.clone()],
+            vec![],
+            None,
+            false,
+        )?;
+        assert_eq!(delta.bids, vec![shorter]);
+        assert_eq!(book.bids.levels.len(), ticks.len());
+        assert_eq!(book.bids.levels[1], changes[1]);
         Ok(())
     }
 

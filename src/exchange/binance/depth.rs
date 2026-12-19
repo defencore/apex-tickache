@@ -11,7 +11,10 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use std::time::{Duration, Instant};
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
 use tokio::{
     sync::SemaphorePermit,
     time::{sleep_until, timeout},
@@ -29,10 +32,14 @@ struct Seed {
     asks: Levels,
 }
 
+// The socket has already validated UTF-8. Borrow the two header strings
+// for routing and keep only owned book changes in the REST join buffer.
 #[derive(Deserialize)]
-struct Diff {
-    e: String,
-    s: String,
+struct WireDiff<'a> {
+    #[serde(borrow)]
+    e: Cow<'a, str>,
+    #[serde(borrow)]
+    s: Cow<'a, str>,
     st: Option<u8>,
     #[serde(rename = "E", deserialize_with = "deserialize_ms")]
     event_ms: u64,
@@ -47,10 +54,20 @@ struct Diff {
     a: Levels,
 }
 
+struct Diff {
+    event_ms: u64,
+    transaction_ms: Option<u64>,
+    first: u64,
+    last: u64,
+    pu: Option<u64>,
+    b: Levels,
+    a: Levels,
+}
+
 impl Diff {
-    fn parse(bytes: &[u8], config: &Subscription) -> Result<Self> {
-        let mut diff: Self =
-            serde_json::from_slice(bytes).context("Invalid Binance depth update")?;
+    fn parse(text: &str, config: &Subscription) -> Result<Self> {
+        let diff: WireDiff<'_> =
+            serde_json::from_str(text).context("Invalid Binance depth update")?;
         ensure!(
             diff.e == "depthUpdate"
                 && diff.s == config.symbol
@@ -58,12 +75,19 @@ impl Diff {
                 && diff.first <= diff.last,
             "Unexpected Binance depth update"
         );
-        diff.transaction_ms = diff.transaction_ms.map(epoch_ms).transpose()?;
         ensure!(
             config.market == Market::Spot || (diff.pu.is_some() && diff.transaction_ms.is_some()),
             "Incomplete Binance USD-M depth update"
         );
-        Ok(diff)
+        Ok(Self {
+            event_ms: diff.event_ms,
+            transaction_ms: diff.transaction_ms.map(epoch_ms).transpose()?,
+            first: diff.first,
+            last: diff.last,
+            pu: diff.pu,
+            b: diff.b,
+            a: diff.a,
+        })
     }
 
     fn row(self, received_ms: u64) -> Observation {
@@ -201,7 +225,7 @@ impl Binance {
             }
         };
         let mut size = first.len();
-        let mut buffer = vec![Diff::parse(first.as_bytes(), config)?];
+        let mut buffer = vec![Diff::parse(&first, config)?];
         drop(first);
         let mut retries = 0;
         let mut seed = loop {
@@ -219,7 +243,7 @@ impl Binance {
                         let (text, _, _) = frame?;
                         size += text.len();
                         ensure!(size <= MAX_BUFFER && buffer.len() < 256, BookFault::Sequence);
-                        buffer.push(Diff::parse(text.as_bytes(), config)?);
+                        buffer.push(Diff::parse(&text, config)?);
                     }
                 }
             };
@@ -255,7 +279,7 @@ impl Binance {
                 let (text, instant, ms) = receive(&mut socket).await?;
                 received = instant;
                 at = ms;
-                Diff::parse(text.as_bytes(), config)?
+                Diff::parse(&text, config)?
             };
             if sequence.accept(&diff)? {
                 seed.bids.append(&mut diff.b);
@@ -276,7 +300,7 @@ impl Binance {
         sink.l2(true, row, None, received).await?;
         loop {
             let (text, received, ms) = receive(&mut socket).await?;
-            let diff = Diff::parse(text.as_bytes(), config)?;
+            let diff = Diff::parse(&text, config)?;
             if sequence.accept(&diff)? {
                 sink.l2(false, diff.row(ms), None, received).await?;
             }
@@ -364,7 +388,7 @@ mod tests {
             assert_eq!(seed.id.number(), Some(sequence.last));
             loop {
                 let (text, _, _) = receive(&mut socket).await?;
-                if sequence.accept(&Diff::parse(text.as_bytes(), config)?)? {
+                if sequence.accept(&Diff::parse(&text, config)?)? {
                     // Keep every connection open until all three have joined.
                     return Ok::<_, anyhow::Error>(socket);
                 }
@@ -396,7 +420,7 @@ mod tests {
                 let mut accepted = 0;
                 loop {
                     let (text, _, _) = receive(&mut socket).await?;
-                    let diff = Diff::parse(text.as_bytes(), &config)?;
+                    let diff = Diff::parse(&text, &config)?;
                     if !sequence.accept(&diff)? {
                         continue;
                     }

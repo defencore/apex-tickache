@@ -99,8 +99,8 @@ struct Frame<'a> {
     st: Option<u8>,
 }
 
-fn parse(bytes: &[u8], symbol: &str, feed: Feed, received_ms: u64) -> Result<Trade> {
-    let frame: Frame<'_> = serde_json::from_slice(bytes).context("Invalid Binance trade frame")?;
+fn parse(text: &str, symbol: &str, feed: Feed, received_ms: u64) -> Result<Trade> {
+    let frame: Frame<'_> = serde_json::from_str(text).context("Invalid Binance trade frame")?;
     ensure!(
         frame.s == symbol && frame.st.is_none_or(|st| st == 1),
         "Unexpected Binance instrument"
@@ -219,7 +219,7 @@ impl Binance {
             sink.connected();
             loop {
                 let (text, received, at) = receive(&mut socket).await?;
-                deliver(text.as_bytes(), received, at, config, sink).await?;
+                deliver(&text, received, at, config, sink).await?;
             }
         }
         let topic = topic(
@@ -242,23 +242,16 @@ impl Binance {
             self.next_socket.clone(),
         )?;
         reader.track(sink);
-        let mut connected = false;
         loop {
-            let event = reader.next().await?;
-            if !connected {
-                sink.connected();
-                connected = true;
-            }
-            let Some((payload, received, received_ms)) = event else {
-                continue;
-            };
-            deliver(&payload, received, received_ms, config, sink).await?;
+            let (payload, received, at) = reader.receive(sink).await?;
+            let text = std::str::from_utf8(&payload)?;
+            deliver(text, received, at, config, sink).await?;
         }
     }
 }
 
 async fn deliver(
-    payload: &[u8],
+    payload: &str,
     received: Instant,
     received_ms: u64,
     config: &Subscription,
@@ -374,9 +367,9 @@ mod tests {
             ("aggregate", Feed::AggTrades, Feed::Trades),
         ] {
             let frame = &data[name]["data"];
-            let bytes = serde_json::to_vec(frame).unwrap();
+            let text = serde_json::to_string(frame).unwrap();
             let ms = data[name]["received_ms"].as_u64().unwrap();
-            let trade = parse(&bytes, "SOLUSDT", feed, ms).unwrap();
+            let trade = parse(&text, "SOLUSDT", feed, ms).unwrap();
             assert_eq!(
                 trade.id.number().unwrap(),
                 frame[if feed == Feed::Trades { "t" } else { "a" }]
@@ -388,8 +381,8 @@ mod tests {
             assert_eq!(trade.first_id, frame["f"].as_u64());
             assert_eq!(trade.last_id, frame["l"].as_u64());
             assert_eq!(trade.received_ms, ms);
-            assert!(parse(&bytes, "BTCUSDT", feed, ms).is_err());
-            assert!(parse(&bytes, "SOLUSDT", other, ms).is_err());
+            assert!(parse(&text, "BTCUSDT", feed, ms).is_err());
+            assert!(parse(&text, "SOLUSDT", other, ms).is_err());
         }
     }
 }

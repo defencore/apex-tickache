@@ -1081,7 +1081,7 @@ components:
         Per-stream disk allocation, writer settings and counters. Cumulative
         write counts exclude repairs, metadata and filesystem overhead. They
         start when the writer opens and persist across cache clears.
-      required: [input_bytes, journal_bytes, archive_bytes, write_bytes_per_second, compression_ratio, last_flush_ms, last_seal_ms, peak_seal_ms, last_publication_lag_ms, peak_publication_lag_ms, peak_queue_depth, journal_format, journal_codec, journal_sync_ms, journal_synced_bytes, compact_snapshots, allocated_bytes, quarantine_bytes, allocation_sample_ms]
+      required: [input_bytes, journal_bytes, archive_bytes, write_bytes_per_second, compression_ratio, last_flush_ms, last_seal_ms, peak_seal_ms, last_publication_lag_ms, peak_publication_lag_ms, peak_queue_depth, journal_format, journal_codec, batch_bytes, adaptive_batching, journal_sync_ms, journal_synced_bytes, compact_snapshots, allocated_bytes, quarantine_bytes, allocation_sample_ms]
       properties:
         allocated_bytes:
           $ref: '#/components/schemas/NullableUInt'
@@ -1104,8 +1104,15 @@ components:
           description: Newly written bytes synced in the current open journal since startup. Excludes restored bytes and returns zero without an active window.
         journal_codec:
           type: string
-          enum: [lz4, zstd]
-          description: Configured codec for new recovery journal blocks.
+          enum: [lz4, zstd, gzip]
+          description: Configured codec for new windows. Gzip uses a binary index of flushed archive ranges.
+        batch_bytes:
+          type: integer
+          enum: [8192, 16384, 32768, 65536]
+          description: Current target batch size. A single larger row is written as its own batch.
+        adaptive_batching:
+          type: boolean
+          description: Whether the writer adjusts the batch target on periodic flushes.
         compact_snapshots:
           type: boolean
           description: Eligible new windows store metadata with the archive. Public downloads still contain only the gzip payload.
@@ -1150,8 +1157,8 @@ components:
           description: Highest queue depth observed by the writer when receiving a row.
         journal_format:
           type: [string, 'null']
-          enum: [lz4, zstd, legacy, null]
-          description: Active journal format or null when no window is open.
+          enum: [lz4, zstd, gzip, legacy, null]
+          description: Active journal format or null when no window is open. After restarting an indexed gzip window the active journal uses a standalone codec until rotation.
     Stream:
       allOf:
         - {$ref: '#/components/schemas/Configuration'}

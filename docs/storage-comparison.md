@@ -1,8 +1,31 @@
 # Journal compression on real market data
 
-For a recorder limited by disk writes, start with `TICKACHE_JOURNAL_CODEC=zstd` and check queue depth and flush time under load. LZ4 used less encoding time in every measured stream. Both codecs already work with the same recovery reader and public gzip downloads.
+For a recorder limited by disk writes, compare `TICKACHE_JOURNAL_CODEC=gzip` with `zstd` on your own volume. Check publication lag, queue depth and flush time as well as byte counts. All three journal options keep the public gzip JSON Lines format.
 
-## Results
+## Single-pass gzip and adaptive batching
+
+The recorder replayed the same one-minute Binance USD-M BTCUSDT capture described below through the window writer. The first column uses the previous 8 KiB batch target. The other two use adaptive batching. Counts include both temporary journal output and the public gzip member. They exclude the compact metadata trailer, file allocation rounding and operating system write amplification.
+
+| Input | Zstd with 8 KiB batches | Adaptive Zstd | Adaptive indexed gzip |
+| --- | ---: | ---: | ---: |
+| Aggregate trades | 33,390 | 33,390 | 16,964 |
+| Best quotes | 779,831 | 712,377 | 416,665 |
+| 20-level snapshots | 112,367 | 112,367 | 58,964 |
+| 100-level L2 | 217,308 | 217,308 | 119,498 |
+| **Total bytes** | **1,142,896** | **1,075,442** | **612,091** |
+
+Indexed gzip reduced combined logical output by 46.4% versus fixed batches and 43.1% versus adaptive Zstd. It stores a binary ATJ3 checkpoint for each flushed range and compresses the rows once. This saves temporary writes. The extra data barrier before committing the index can increase write time. On this Mac, adaptive Zstd completed the timed ingestion passes faster. Size of retained archives, CPU usage and hardware I/O need separate measurements.
+
+The test checks all 29,614 rows after both ordinary publication and restart replay. It uses the receipt seconds to drive batch decisions, groups partial gzip batches up to five seconds and times ingestion through the last journal sync. Intermediate periodic disk syncs are excluded. Use the [live capacity test](performance.md#test-a-release-build) to include real sync scheduling. Review [recovery and downgrade considerations](../README.md#indexed-gzip) before changing formats.
+
+For this test, use four decompressed JSON Lines files from a single UTC minute of Binance Futures BTCUSDT. Name them `agg_trades.jsonl`, `book_ticker.jsonl`, `order_book.jsonl` and `order_book_l2.jsonl`.
+
+```sh
+TICKACHE_BENCH_DIR=target/codec-samples cargo test --release --locked \
+  --bin apex-tickache compare_window_writers -- --ignored --nocapture
+```
+
+## Earlier comparison of standalone journals
 
 A private release recorder captured one UTC minute of Binance USDⓈ-M BTCUSDT on 2026-12-19 from 21:34 to 21:35. It used a dedicated subscription for each stream. Both book feeds requested a 100 ms cadence. The four files contained 29,614 rows and 7,736,408 uncompressed bytes. No subscription reconnected during capture.
 

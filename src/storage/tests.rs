@@ -611,7 +611,7 @@ fn unpublished_packed_index_replays_from_the_journal_after_format_change() -> Re
     let end = begin + cfg.interval_ms();
     let mut store = Store::open(dir, &cfg, begin, IdPolicy::Sequential)?;
     store.settings.compact = true;
-    store.settings.zstd = true;
+    store.settings.codec = Codec::Zstd;
     for row in &rows[..3] {
         assert!(store.append(row)?);
     }
@@ -1023,7 +1023,7 @@ async fn packed_and_mutable_windows_preserve_exact_gzip_downloads() -> Result<()
         let dir = root.path();
         let mut store = Store::open(dir, &cfg, start(&rows[0], &cfg), IdPolicy::Sequential)?;
         store.settings.compact = compact;
-        store.settings.zstd = compact;
+        store.settings.codec = if compact { Codec::Zstd } else { Codec::Lz4 };
         for row in &rows {
             assert!(store.append(row)?);
         }
@@ -1041,10 +1041,13 @@ async fn packed_and_mutable_windows_preserve_exact_gzip_downloads() -> Result<()
         );
         let digest = repair::scan_trades(dir, first, |_, _, _| Ok(()))?;
         assert_eq!(first.sha256.as_deref(), Some(digest.as_str()));
-        let response =
-            crate::download::archive(dir.to_owned(), cfg.id(), store.snapshots().to_vec())
-                .await
-                .unwrap();
+        let response = crate::download::archive(
+            dir.to_owned(),
+            cfg.id(),
+            store.snapshots().iter().map(Snapshot::member).collect(),
+        )
+        .await
+        .unwrap();
         let bytes = to_bytes(response.into_body(), 1 << 20).await?;
         assert_eq!(bytes.len() as u64, first.bytes + second.bytes);
         if compact {
@@ -1098,7 +1101,7 @@ fn simultaneous_window_seals() -> Result<()> {
                 let dir = root.path().join(n.to_string());
                 let mut store = Store::open(&dir, &cfg, begin, IdPolicy::Sequential)?;
                 store.settings.compact = true;
-                store.settings.zstd = true;
+                store.settings.codec = Codec::Zstd;
                 for row in if dirty { prefix } else { &rows } {
                     assert!(store.append_record(row)?);
                 }
@@ -1146,5 +1149,245 @@ fn simultaneous_window_seals() -> Result<()> {
             rows.len()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn indexed_gzip_replays_only_complete_checkpoints() -> Result<()> {
+    let cfg = config();
+    let rows = recorded_trades();
+    let begin = start(&rows[0], &cfg);
+    for compact in [true, false] {
+        for trim in [0, 1, 31, 32] {
+            let root = tempdir()?;
+            let dir = root.path();
+            let mut store = Store::open(dir, &cfg, begin, IdPolicy::Sequential)?;
+            store.settings.compact = compact;
+            store.settings.codec = Codec::Gzip;
+            for row in &rows[..3] {
+                assert!(store.append(row)?);
+                store.shutdown()?;
+            }
+            let status = store.activity();
+            assert_eq!(status.journal_format, Some("gzip"));
+            assert_eq!(status.journal_synced_bytes, 96);
+            let path = dir.join(CURRENT).join(JOURNAL);
+            let archive = dir
+                .join(CURRENT)
+                .join(if compact { packed::FILE } else { ARCHIVE });
+            let n = fs::metadata(&archive)?.len();
+            assert_eq!(n, status.archive_bytes);
+            drop(store);
+            // A killed process has no gzip trailer. Leave a whole or partial
+            // index entry for the last batch as well as uncommitted bytes.
+            OpenOptions::new().write(true).open(&archive)?.set_len(n)?;
+            OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_len(96 - trim)?;
+            let mut restored = Store::open(dir, &cfg, begin, IdPolicy::Sequential)?;
+            assert_eq!(restored.integrity.quarantined_journals, 0);
+            assert_eq!(restored.current_rows(), if trim == 0 { 3 } else { 2 });
+            assert_eq!(restored.append(&rows[2])?, trim != 0);
+            restored.shutdown()?;
+            drop(restored);
+            let closed = Store::open(dir, &cfg, begin + cfg.interval_ms(), IdPolicy::Sequential)?;
+            assert_eq!(
+                serde_json::to_value(read(dir, &closed.snapshots()[0])?)?,
+                serde_json::to_value(&rows[..3])?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn indexed_gzip_preserves_corrupt_payload_or_index_for_inspection() -> Result<()> {
+    let cfg = config();
+    let rows = recorded_trades();
+    let begin = start(&rows[0], &cfg);
+    for name in [ARCHIVE, JOURNAL] {
+        let root = tempdir()?;
+        let dir = root.path();
+        let mut store = Store::open(dir, &cfg, begin, IdPolicy::Sequential)?;
+        store.settings.codec = Codec::Gzip;
+        for row in &rows[..2] {
+            store.append(row)?;
+            store.shutdown()?;
+        }
+        let path = dir.join(CURRENT).join(name);
+        let n = fs::metadata(&path)?.len() as usize;
+        drop(store);
+        let mut damaged = fs::read(&path)?;
+        damaged[n - 2] ^= 1;
+        fs::write(&path, &damaged)?;
+        let restored = Store::open(dir, &cfg, begin, IdPolicy::Sequential)?;
+        assert_eq!(restored.integrity.quarantined_journals, 1);
+        assert_eq!(restored.current_rows(), 0);
+        let evidence = fs::read_dir(dir.join(QUARANTINE))?.next().unwrap()?.path();
+        assert_eq!(fs::read(evidence.join(name))?, damaged);
+    }
+    Ok(())
+}
+
+#[test]
+fn indexed_gzip_keeps_the_resume_key_out_of_public_rows() -> Result<()> {
+    let root = tempdir()?;
+    let dir = root.path();
+    let capture: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/data/venue-trades.json"))?;
+    let captured = capture
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["stream"] == "bybit-futures-BTCUSDT-trades")
+        .unwrap();
+    let rows: Vec<Trade> = serde_json::from_value(captured["trades"].clone())?;
+    let cfg = Subscription {
+        exchange: "bybit".into(),
+        symbol: "BTCUSDT".into(),
+        ..config()
+    };
+    let begin = start(&rows[0], &cfg);
+    let mut store = Store::open(dir, &cfg, begin, IdPolicy::Opaque)?;
+    store.settings.codec = Codec::Gzip;
+    store.append(&rows[0])?;
+    store.interrupt();
+    store.append(&rows[1])?;
+    store.shutdown()?;
+    drop(store);
+    let restored = Store::open(dir, &cfg, begin + cfg.interval_ms(), IdPolicy::Opaque)?;
+    let snap = &restored.snapshots()[0];
+    assert_eq!(snap.interruptions.len(), 1);
+    assert_eq!(snap.interruptions[0].before, rows[0].key());
+    assert_eq!(snap.interruptions[0].after, rows[1].key());
+    assert_eq!(
+        serde_json::to_value(read(dir, snap)?)?,
+        serde_json::to_value(&rows[..2])?
+    );
+    Ok(())
+}
+
+#[test]
+fn indexed_gzip_does_not_commit_a_reference_before_the_data_barrier() -> Result<()> {
+    let cfg = config();
+    let rows = recorded_trades();
+    let root = tempdir()?;
+    let dir = root.path();
+    let begin = start(&rows[0], &cfg);
+    let mut store = Store::open(dir, &cfg, begin, IdPolicy::Sequential)?;
+    store.settings.codec = Codec::Gzip;
+    store.append(&rows[0])?;
+    store.shutdown()?;
+    let index = dir.join(CURRENT).join(JOURNAL);
+    let archive = dir.join(CURRENT).join(ARCHIVE);
+    let durable = fs::read(&index)?;
+    let end = fs::metadata(&archive)?.len();
+    store.append(&rows[1])?;
+    store.active.as_mut().unwrap().flush_batch()?;
+    assert_eq!(durable, fs::read(&index)?);
+    assert!(fs::metadata(&archive)?.len() > end);
+    drop(store);
+    OpenOptions::new().write(true).open(archive)?.set_len(end)?;
+    let recovered = Store::open(dir, &cfg, begin, IdPolicy::Sequential)?;
+    assert_eq!(recovered.integrity.quarantined_journals, 0);
+    assert_eq!(recovered.current_rows(), 1);
+    assert_eq!(recovered.last_id(), rows[0].id.number());
+    Ok(())
+}
+
+#[test]
+#[ignore = "Replays one minute of local BTCUSDT JSONL exports using the actual writer"]
+fn compare_window_writers() -> Result<()> {
+    let Some(source) = std::env::var_os("TICKACHE_BENCH_DIR") else {
+        println!("Set TICKACHE_BENCH_DIR to the four captured UTC minute exports");
+        return Ok(());
+    };
+    let mut totals = [0_u64; 3];
+    for name in ["agg_trades", "book_ticker", "order_book", "order_book_l2"] {
+        let expected = fs::read(Path::new(&source).join(format!("{name}.jsonl")))?;
+        let rows = expected
+            .split_inclusive(|&b| b == b'\n')
+            .map(serde_json::from_slice::<Record>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let feed: Feed = serde_json::from_value(serde_json::json!(name))?;
+        let cfg = Subscription {
+            symbol: "BTCUSDT".into(),
+            feed,
+            ..config()
+        };
+        let policy = if feed.is_trade() {
+            IdPolicy::Sequential
+        } else {
+            IdPolicy::Observation
+        };
+        let begin = rows[0].received_ms() / 60000 * 60000;
+        let end = begin + 60000;
+        ensure!(
+            rows.iter().all(|r| (begin..end).contains(&r.received_ms())),
+            "Expected one UTC minute"
+        );
+        for (i, (codec, batch_bytes)) in [(Codec::Zstd, BATCH), (Codec::Zstd, 0), (Codec::Gzip, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut samples = Vec::new();
+            let mut bytes = 0;
+            for pass in 0..8 {
+                let root = tempdir()?;
+                let dir = root.path();
+                let mut store = Store::open(dir, &cfg, begin, policy)?;
+                store.settings = Settings {
+                    compact: true,
+                    codec,
+                    batch_bytes,
+                    sync_ms: 0,
+                };
+                let mut tick = begin + 1000;
+                let started = Instant::now();
+                for row in &rows {
+                    if row.received_ms() >= tick {
+                        // Replay the five-second batch boundaries. The final
+                        // barrier remains timed, intermediate fsyncs are omitted.
+                        if (tick - begin).is_multiple_of(5000)
+                            && let Some(w) = store.active.as_mut()
+                        {
+                            w.flush_batch()?;
+                        }
+                        store.flush_due(tick)?;
+                        tick = (row.received_ms() / 1000 + 1) * 1000;
+                    }
+                    assert!(store.append_record(row)?);
+                }
+                store.shutdown()?;
+                let elapsed = started.elapsed();
+                if pass == 0 {
+                    // Recover the entire unsealed capture as well as testing
+                    // the normal publication path in all subsequent passes.
+                    drop(store);
+                    store = Store::open(dir, &cfg, end - 1, policy)?;
+                    assert_eq!(store.current_rows(), rows.len() as u64);
+                } else {
+                    samples.push(elapsed.as_secs_f64() * 1000.0);
+                }
+                store.tick(end)?;
+                let snapshot = &store.snapshots()[0];
+                let mut decoded = Vec::new();
+                GzDecoder::new(File::open(archive_path(dir, snapshot))?)
+                    .read_to_end(&mut decoded)?;
+                ensure!(expected == decoded, "Changed public rows for {name}");
+                let a = store.activity();
+                bytes = a.journal_bytes + a.archive_bytes;
+            }
+            samples.sort_by(f64::total_cmp);
+            totals[i] += bytes;
+            println!(
+                "{name} codec={} batch={batch_bytes} logical_bytes={bytes} ingest_median_ms={:.3}",
+                codec.name(),
+                samples[3]
+            );
+        }
+    }
+    println!("Combined journal and archive bytes {totals:?}");
     Ok(())
 }

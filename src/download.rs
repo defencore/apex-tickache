@@ -2,30 +2,28 @@
 //! byte-for-byte identical to their individual files, without re-compressing.
 use crate::{
     api::ApiError,
-    model::{Observation, Record, Snapshot, Trade},
+    model::{ArchiveMember, Observation, Record, Snapshot, Trade},
     storage::{MAX_ROW, archive_path},
 };
 use axum::{
     Json,
-    body::Body,
+    body::{Body, Bytes},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use flate2::read::GzDecoder;
-use futures_util::{StreamExt, stream};
+use futures_util::stream;
 use serde::Serialize;
 use std::{
+    fs::File,
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
 };
-use tokio::{
-    fs::File,
-    sync::{Semaphore, SemaphorePermit},
-};
-use tokio_util::io::ReaderStream;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 static TRANSFERS: Semaphore = Semaphore::const_new(8);
 const CHUNK: usize = 64 * 1024;
+const MEMBERS_PER_CHUNK: usize = 16;
 
 fn permit() -> Result<SemaphorePermit<'static>, ApiError> {
     TRANSFERS.try_acquire().map_err(|_| {
@@ -47,38 +45,71 @@ fn read_error(err: io::Error) -> ApiError {
     }
 }
 
-async fn open_member(
-    dir: &Path,
-    snapshot: &Snapshot,
-) -> io::Result<ReaderStream<tokio::io::Take<File>>> {
-    let file = File::open(archive_path(dir, snapshot)).await?;
-    let length = file.metadata().await?.len();
-    if !snapshot.valid_archive_size(length) {
+fn open_member(dir: &Path, member: ArchiveMember) -> io::Result<File> {
+    let file = File::open(member.path(dir))?;
+    let info = file.metadata()?;
+    if !info.is_file() || !member.valid_archive_size(info.len()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Snapshot size mismatch",
         ));
     }
-    // Limit the stream to the authenticated gzip prefix even on a packed file.
-    Ok(ReaderStream::with_capacity(
-        tokio::io::AsyncReadExt::take(file, snapshot.bytes),
-        CHUNK,
-    ))
+    Ok(file)
 }
 
 struct Download {
     dir: PathBuf,
-    next: std::vec::IntoIter<Snapshot>,
-    reader: ReaderStream<tokio::io::Take<File>>,
+    next: std::vec::IntoIter<ArchiveMember>,
+    file: File,
     remaining: u64,
-    // A slow or disconnected client must occupy a slot until EOF or body drop.
+    // Keep the slot even if the client disconnects during a blocking read.
     _permit: SemaphorePermit<'static>,
+}
+
+impl Download {
+    fn advance(&mut self) -> io::Result<()> {
+        let next = self.next.next().ok_or(io::ErrorKind::UnexpectedEof)?;
+        self.file = open_member(&self.dir, next)?;
+        self.remaining = next.bytes;
+        Ok(())
+    }
+
+    // One blocking job per requested HTTP chunk. Bound both bytes and opens
+    // so cold, fragmented ranges cannot monopolize the blocking pool.
+    fn read_chunk(&mut self) -> io::Result<Bytes> {
+        if self.remaining == 0 {
+            self.advance()?;
+        }
+        let mut size = self.remaining;
+        if size < CHUNK as u64 {
+            for member in self.next.as_slice().iter().take(MEMBERS_PER_CHUNK - 1) {
+                size += member.bytes;
+                if size >= CHUNK as u64 {
+                    break;
+                }
+            }
+        }
+        // Read directly into the outgoing allocation. A packed snapshot can
+        // have a private index immediately after its public gzip prefix.
+        let mut bytes = vec![0; size.min(CHUNK as u64) as usize];
+        let mut dst = bytes.as_mut_slice();
+        while !dst.is_empty() {
+            if self.remaining == 0 {
+                self.advance()?;
+            }
+            let n = self.remaining.min(dst.len() as u64) as usize;
+            self.file.read_exact(&mut dst[..n])?;
+            self.remaining -= n as u64;
+            dst = &mut dst[n..];
+        }
+        Ok(Bytes::from(bytes))
+    }
 }
 
 pub async fn archive(
     dir: PathBuf,
     id: String,
-    snapshots: Vec<Snapshot>,
+    snapshots: Vec<ArchiveMember>,
 ) -> Result<Response, ApiError> {
     let permit = permit()?;
     let length = snapshots
@@ -98,45 +129,32 @@ pub async fn archive(
         filename.push_str(&format!("-{}", last.end_ms));
     }
 
-    // Open the first member before committing successful response headers.
-    let reader = open_member(&dir, &first).await.map_err(read_error)?;
-    let download = Download {
-        dir,
-        next,
-        reader,
-        remaining: first.bytes,
-        _permit: permit,
-    };
+    // Open and stat the first member together before committing successful
+    // headers. The body drives every read, including the first one.
+    let download = tokio::task::spawn_blocking(move || {
+        let file = open_member(&dir, first)?;
+        Ok::<_, io::Error>(Download {
+            dir,
+            next,
+            file,
+            remaining: first.bytes,
+            _permit: permit,
+        })
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map_err(read_error)?;
     let chunks = stream::try_unfold(download, |mut state| async move {
-        loop {
-            if let Some(chunk) = state.reader.next().await {
-                let chunk = chunk?;
-                state.remaining =
-                    state
-                        .remaining
-                        .checked_sub(chunk.len() as u64)
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "Snapshot grew during download",
-                            )
-                        })?;
-                return Ok::<_, io::Error>(Some((chunk, state)));
-            }
-            if state.remaining != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Incomplete snapshot",
-                ));
-            }
-            let Some(next) = state.next.next() else {
-                return Ok(None);
-            };
-            // Never skip members if retention or a cache clear races a bulk
-            // download. A body error and Content-Length make truncation visible.
-            state.reader = open_member(&state.dir, &next).await?;
-            state.remaining = next.bytes;
+        if state.remaining == 0 && state.next.len() == 0 {
+            return Ok::<_, io::Error>(None);
         }
+        // Fail the body if retention or a cache clear removes a member.
+        // Content-Length makes a truncated transfer observable to the client.
+        tokio::task::spawn_blocking(move || {
+            let chunk = state.read_chunk()?;
+            Ok(Some((chunk, state)))
+        })
+        .await?
     });
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "application/gzip")
@@ -254,7 +272,13 @@ mod tests {
         let first = snapshot_path(dir, snapshots[0].start_ms);
         let second = snapshot_path(dir, snapshots[1].start_ms);
         let length = snapshots.iter().map(|s| s.bytes).sum::<u64>();
-        let response = archive(dir.into(), id, snapshots).await.unwrap();
+        let response = archive(
+            dir.into(),
+            id,
+            snapshots.iter().map(Snapshot::member).collect(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             response.headers()[header::CONTENT_LENGTH],
             length.to_string()
@@ -284,12 +308,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn truncation_after_open_still_fails_the_body() {
+        let root = tempfile::tempdir().unwrap();
+        let (id, snapshots, _) = publish(root.path()).unwrap();
+        let first = snapshots[0].member();
+        let response = archive(root.path().into(), id, vec![first]).await.unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(first.path(root.path()))
+            .unwrap();
+        file.set_len(first.bytes - 1).unwrap();
+        assert!(to_bytes(response.into_body(), CHUNK).await.is_err());
+    }
+
+    #[tokio::test]
     async fn concurrent_pruning_cannot_produce_silent_success() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
         let (id, snapshots, _) = publish(dir).unwrap();
         let last = snapshot_path(dir, snapshots[1].start_ms);
-        let response = archive(dir.into(), id, snapshots).await.unwrap();
+        let response = archive(
+            dir.into(),
+            id,
+            snapshots.iter().map(Snapshot::member).collect(),
+        )
+        .await
+        .unwrap();
         std::fs::remove_file(last).unwrap();
         assert!(to_bytes(response.into_body(), CHUNK).await.is_err());
     }

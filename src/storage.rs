@@ -32,6 +32,7 @@ pub(crate) const QUARANTINE: &str = ".quarantine";
 const JOURNAL: &str = "trades.atj";
 const LEGACY_JOURNAL: &str = "trades.jsonl";
 const BATCH: usize = 8 * 1024;
+const MAX_BATCH: usize = 64 * 1024;
 const ACTIVE_RANGES: usize = 64;
 const ARCHIVE: &str = "trades.jsonl.gz";
 const REPLAY_ARCHIVE: &str = ".replaying.gz";
@@ -48,13 +49,19 @@ pub fn snapshot_path(dir: &Path, start_ms: u64) -> PathBuf {
 // The metadata points at a specific file version. A download can never
 // silently switch to different bytes in the middle of an archive transfer.
 pub(crate) fn archive_path(dir: &Path, snapshot: &Snapshot) -> PathBuf {
-    if snapshot.packed {
-        dir.join(snapshot.start_ms.to_string()).join(packed::FILE)
-    } else if snapshot.recovered == 0 {
-        snapshot_path(dir, snapshot.start_ms)
-    } else {
-        dir.join(snapshot.start_ms.to_string())
-            .join(format!("trades.{}.jsonl.gz", snapshot.recovered))
+    snapshot.member().path(dir)
+}
+
+impl crate::model::ArchiveMember {
+    pub(crate) fn path(&self, dir: &Path) -> PathBuf {
+        if self.packed {
+            dir.join(self.start_ms.to_string()).join(packed::FILE)
+        } else if self.recovered == 0 {
+            snapshot_path(dir, self.start_ms)
+        } else {
+            dir.join(self.start_ms.to_string())
+                .join(format!("trades.{}.jsonl.gz", self.recovered))
+        }
     }
 }
 
@@ -66,6 +73,8 @@ struct Window {
     missing: Vec<(u64, u64)>,
     journal: journal::Writer,
     pending: Vec<u8>,
+    batch_bytes: usize,
+    last_tick_bytes: u64,
     encoder: GzEncoder<Archive>,
     archive_name: &'static str,
     last_flush_ms: Option<f64>,
@@ -107,7 +116,11 @@ impl Window {
             }
             Err(e) => return Err(e.into()),
         };
-        let journal = journal::Writer::open(&current, settings.zstd)?;
+        // Reopened windows continue with a self-contained journal. New
+        // indexed windows can point at the gzip bytes as they are written.
+        let indexed = settings.codec == Codec::Gzip && !replay;
+        let mut journal =
+            journal::Writer::open(&current, settings.codec != Codec::Lz4 && !indexed)?;
         // Create the likely final name before the first journal sync makes
         // the directory durable. Nothing under current/ is published.
         let archive_name = if settings.compact {
@@ -129,6 +142,11 @@ impl Window {
             }
             File::create_new(current.join(archive_name))?
         };
+        let indexed = indexed && journal.name == JOURNAL;
+        if indexed {
+            journal.index_archive(&archive)?;
+        }
+        let batch_bytes = settings.batch_bytes.max(BATCH);
         Ok(Self {
             missing: Vec::new(),
             stats: Snapshot {
@@ -152,7 +170,9 @@ impl Window {
             },
             journal,
             pending: Vec::with_capacity(BATCH),
-            encoder: GzEncoder::new(Archive::new(archive), Compression::fast()),
+            last_tick_bytes: 0,
+            batch_bytes,
+            encoder: GzEncoder::new(Archive::for_window(archive, indexed), Compression::fast()),
             archive_name,
             last_flush_ms: None,
         })
@@ -169,10 +189,12 @@ impl Window {
         if replay {
             // The journal already contains this row. Rebuild only the gzip member.
             self.encoder.write_all(line)?;
-        } else if resume.is_some() || line.len() >= BATCH {
+        } else if resume.is_some() || line.len() >= self.batch_bytes {
             self.flush_batch()?;
             let started = Instant::now();
-            if let Some(key) = resume {
+            if self.journal.indexed() {
+                self.journal.checkpoint(&mut self.encoder, line, resume)?;
+            } else if let Some(key) = resume {
                 // Keep the marker and first live trade in one frame. Only
                 // the unwrapped trade is part of the public download.
                 self.pending.extend_from_slice(br#"{"resume_after":"#);
@@ -187,14 +209,16 @@ impl Window {
                 // copying it and growing a second buffer for a single row.
                 self.journal.append(line)?;
             }
-            self.encoder.write_all(line)?;
+            if !self.journal.indexed() {
+                self.encoder.write_all(line)?;
+            }
             self.last_flush_ms = Some(started.elapsed().as_micros() as f64 / 1_000.0);
         } else {
-            if self.pending.len() + line.len() > BATCH {
+            if self.pending.len() + line.len() > self.batch_bytes {
                 self.flush_batch()?;
             }
             self.pending.extend_from_slice(line);
-            if self.pending.len() == BATCH {
+            if self.pending.len() == self.batch_bytes {
                 self.flush_batch()?;
             }
         }
@@ -219,8 +243,13 @@ impl Window {
     fn flush_batch(&mut self) -> Result<()> {
         if !self.pending.is_empty() {
             let started = Instant::now();
-            self.journal.append(&self.pending)?;
-            self.encoder.write_all(&self.pending)?;
+            if self.journal.indexed() {
+                self.journal
+                    .checkpoint(&mut self.encoder, &self.pending, None)?;
+            } else {
+                self.journal.append(&self.pending)?;
+                self.encoder.write_all(&self.pending)?;
+            }
             self.pending.clear();
             self.last_flush_ms = Some(started.elapsed().as_micros() as f64 / 1_000.0);
         }
@@ -286,10 +315,28 @@ impl Recent {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Codec {
+    Lz4,
+    Zstd,
+    Gzip,
+}
+
+impl Codec {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Lz4 => "lz4",
+            Self::Zstd => "zstd",
+            Self::Gzip => "gzip",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Settings {
     compact: bool,
-    zstd: bool,
+    codec: Codec,
+    batch_bytes: usize,
     sync_ms: u64,
 }
 
@@ -307,11 +354,20 @@ impl Settings {
             "1" => true,
             _ => anyhow::bail!("TICKACHE_COMPACT_SNAPSHOTS expects 0 or 1"),
         };
-        let zstd = match setting("TICKACHE_JOURNAL_CODEC", "lz4")?.as_str() {
-            "lz4" => false,
-            "zstd" => true,
-            _ => anyhow::bail!("TICKACHE_JOURNAL_CODEC expects lz4 or zstd"),
+        let codec = match setting("TICKACHE_JOURNAL_CODEC", "lz4")?.as_str() {
+            "lz4" => Codec::Lz4,
+            "zstd" => Codec::Zstd,
+            "gzip" => Codec::Gzip,
+            _ => anyhow::bail!("TICKACHE_JOURNAL_CODEC expects lz4, zstd or gzip"),
         };
+        let batch_bytes = setting("TICKACHE_BATCH_BYTES", "0")?
+            .parse::<usize>()
+            .context("Invalid TICKACHE_BATCH_BYTES")?;
+        ensure!(
+            batch_bytes == 0
+                || ((BATCH..=MAX_BATCH).contains(&batch_bytes) && batch_bytes.is_power_of_two()),
+            "TICKACHE_BATCH_BYTES expects 0, 8192, 16384, 32768 or 65536"
+        );
         let sync_ms = setting("TICKACHE_JOURNAL_SYNC_MS", "5000")?
             .parse::<u64>()
             .context("Invalid TICKACHE_JOURNAL_SYNC_MS")?;
@@ -321,7 +377,8 @@ impl Settings {
         );
         Ok(Self {
             compact,
-            zstd,
+            codec,
+            batch_bytes,
             sync_ms,
         })
     }
@@ -559,6 +616,7 @@ impl Store {
             )?;
             Window::discard_stale_files(&current, Some(window.archive_name))?;
             window.journal.recovered = valid;
+            window.last_tick_bytes = window.stats.bytes;
         }
         Ok(())
     }
@@ -809,10 +867,21 @@ impl Store {
 
     pub fn flush_due(&mut self, now_ms: u64) -> Result<()> {
         if let Some(window) = &mut self.active {
-            window.flush_batch()?;
-            window
-                .journal
-                .periodic_sync(self.settings.sync_ms, &self.stream)?;
+            if self.settings.batch_bytes == 0 {
+                // Target about four writes per busy second.
+                let recent = window.stats.bytes.saturating_sub(window.last_tick_bytes);
+                window.last_tick_bytes = window.stats.bytes;
+                window.batch_bytes = (recent / 4)
+                    .clamp(BATCH as u64, MAX_BATCH as u64)
+                    .next_power_of_two() as usize;
+            }
+            if window.journal.sync_due(self.settings.sync_ms, &self.stream) {
+                window.sync()?;
+            } else if !window.journal.indexed() || window.pending.len() >= window.batch_bytes {
+                // A partial gzip batch cannot be referenced until the next
+                // barrier. Coalesce small updates up to that same deadline.
+                window.flush_batch()?;
+            }
         }
         // Keep the interval overlapping the retention cutoff so no in-range rows are lost.
         let cutoff = now_ms.saturating_sub(self.retention);
@@ -906,6 +975,7 @@ impl Store {
         self.active.as_ref().map_or(0, |w| {
             w.journal.recovered
                 + w.journal.written
+                + w.journal.pending_index() as u64
                 + w.pending.len() as u64
                 + w.encoder.get_ref().bytes
         })
