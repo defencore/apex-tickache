@@ -64,7 +64,7 @@ async fn next(reader: &mut LiveReader, feed: Feed) -> Result<Observation> {
             .await
             .map_err(anyhow::Error::msg)?
             .expect("writer closed");
-        if frame.record {
+        if frame.is_record() {
             let mut value: Value = serde_json::from_slice(&frame.bytes)?;
             let row: Observation = serde_json::from_value(value["data"].take())?;
             row.validate(feed)?;
@@ -82,6 +82,8 @@ async fn check_exchange(exchange: &str) -> Result<()> {
         symbol: "BTCUSDT".into(),
         market: Market::Futures,
         retention_hours: 1,
+        depth: None,
+        update_ms: None,
         interval_minutes: 1,
     };
     let interest = Subscription {

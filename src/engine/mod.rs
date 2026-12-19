@@ -1,11 +1,14 @@
 mod allocation;
+mod book;
+mod depth;
+pub(crate) use book::BookFault;
 pub(crate) mod live;
 mod pressure;
 mod worker;
 use crate::{
     files,
     metrics::Latency,
-    model::{Exchange, Feed, Market, Snapshot, Subscription, TimeBasis},
+    model::{Exchange, Feed, Market, Snapshot, Subscription, TimeBasis, books},
 };
 use anyhow::{Context, Result, ensure};
 use pressure::Pressure;
@@ -120,11 +123,40 @@ impl Engine {
         self.adapters.keys().map(String::as_str).collect()
     }
 
-    pub fn feeds(&self) -> BTreeMap<&str, &'static [Feed]> {
+    fn advertised(adapter: &dyn Exchange) -> impl Iterator<Item = Feed> + '_ {
+        adapter.feeds().iter().copied().flat_map(|feed| {
+            let extra = (feed == Feed::OrderBook).then_some([Feed::OrderBookL2, Feed::BookTicker]);
+            std::iter::once(feed).chain(extra.into_iter().flatten())
+        })
+    }
+
+    pub fn feeds(&self) -> BTreeMap<&str, Vec<Feed>> {
         self.adapters
             .iter()
-            .map(|(name, adapter)| (name.as_str(), adapter.feeds()))
+            .map(|(name, adapter)| (name.as_str(), Self::advertised(&**adapter).collect()))
             .collect()
+    }
+
+    pub fn books(&self) -> serde_json::Value {
+        let mut catalog = serde_json::Map::new();
+        for (exchange, adapter) in &self.adapters {
+            let mut markets = serde_json::Map::new();
+            for (label, market) in [("spot", Market::Spot), ("futures", Market::Futures)] {
+                if !adapter.supports(market, Feed::OrderBook) {
+                    continue;
+                }
+                markets.insert(
+                    label.into(),
+                    serde_json::json!({
+                        "order_book": books::options(exchange, market, Feed::OrderBook),
+                        "order_book_l2": books::options(exchange, market, Feed::OrderBookL2),
+                        "book_ticker": books::options(exchange, market, Feed::BookTicker),
+                    }),
+                );
+            }
+            catalog.insert(exchange.clone(), markets.into());
+        }
+        catalog.into()
     }
 
     pub fn market_feeds(&self) -> BTreeMap<&str, BTreeMap<&str, Vec<Feed>>> {
@@ -134,10 +166,7 @@ impl Engine {
                 let markets = [("spot", Market::Spot), ("futures", Market::Futures)]
                     .into_iter()
                     .map(|(label, market)| {
-                        let feeds = adapter
-                            .feeds()
-                            .iter()
-                            .copied()
+                        let feeds = Self::advertised(&**adapter)
                             .filter(|feed| adapter.supports(market, *feed))
                             .collect();
                         (label, feeds)
@@ -159,7 +188,7 @@ impl Engine {
             return false;
         }
         adapter
-            .stream_limit(config.market, config.feed)
+            .stream_limit(config.market, config.wire_feed())
             .is_none_or(|limit| {
                 workers
                     .values()
@@ -167,7 +196,7 @@ impl Engine {
                         w.enabled
                             && w.config.exchange == config.exchange
                             && w.config.market == config.market
-                            && w.config.feed == config.feed
+                            && w.config.wire_feed() == config.wire_feed()
                     })
                     .count()
                     < limit

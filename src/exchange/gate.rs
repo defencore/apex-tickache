@@ -356,21 +356,26 @@ impl SocketStream for Gate {
         next: &Mutex<Instant>,
         mut output: Output<'_>,
     ) -> Result<()> {
-        let (url, market, book_interval) = match config.market {
-            Market::Spot => ("wss://api.gateio.ws/ws/v4/", "spot", "100ms"),
-            Market::Futures => ("wss://fx-ws.gateio.ws/v4/ws/usdt", "futures", "0"),
+        let (url, market) = match config.market {
+            Market::Spot => ("wss://api.gateio.ws/ws/v4/", "spot"),
+            Market::Futures => ("wss://fx-ws.gateio.ws/v4/ws/usdt", "futures"),
         };
         let channel = match config.feed {
             Feed::Trades => "trades",
             Feed::OrderBook => "order_book",
+            Feed::BookTicker => "book_ticker",
             Feed::MarkPrice | Feed::OpenInterest => "tickers",
             Feed::Liquidations => "public_liquidates",
-            Feed::AggTrades => bail!("Unsupported Gate feed"),
+            _ => bail!("Unsupported Gate feed"),
         };
         let channel = format!("{market}.{channel}");
         let pong = format!("{market}.pong");
         let payload = if config.feed == Feed::OrderBook {
-            json!([pair, "5", book_interval])
+            let interval = match config.market {
+                Market::Spot => format!("{}ms", config.update_ms.unwrap_or(100)),
+                Market::Futures => "0".into(),
+            };
+            json!([pair, config.depth.unwrap_or(5).to_string(), interval])
         } else {
             json!([pair])
         };
@@ -450,7 +455,13 @@ impl SocketStream for Gate {
                     continue;
                 }
             };
-            if config.feed == Feed::Trades {
+            if config.feed == Feed::BookTicker {
+                if let Some(quote) =
+                    observations::quote(result, config.market, &pair, event_ms, received_ms)?
+                {
+                    sink.observe(quote, received).await?;
+                }
+            } else if config.feed == Feed::Trades {
                 let decode =
                     |fill: Fill<'_>| fill.trade(config.market, &pair, Some(event_ms), received_ms);
                 match config.market {
@@ -488,6 +499,8 @@ async fn live_gate_history_cursor() -> Result<()> {
             feed: Feed::Trades,
             interval_minutes: 15,
             retention_hours: 48,
+            depth: None,
+            update_ms: None,
         };
         let recent = gate.history(&cfg, None).await?;
         ensure!(recent.len() >= 2, "Insufficient live Gate history");

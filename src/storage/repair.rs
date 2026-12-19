@@ -302,6 +302,8 @@ mod tests {
             feed: Feed::Trades,
             interval_minutes: 1,
             retention_hours: 48,
+            depth: None,
+            update_ms: None,
         }
     }
 

@@ -131,6 +131,8 @@ mod tests {
             feed: Feed::AggTrades,
             interval_minutes: 15,
             retention_hours: 48,
+            depth: None,
+            update_ms: None,
         };
         let url = format!("{FUTURES_AGG}?symbol={}&limit=24", config.symbol);
         let body = client.get(config.market, &url, 512 << 10).await?;

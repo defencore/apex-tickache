@@ -136,6 +136,7 @@ dialog::backdrop { background: #15263755; }
 dialog p, dialog dl { margin-top: 14px; font-size: 14px; }
 dialog .end { justify-content: flex-end; flex-wrap: wrap; margin-top: 24px; }
 .two { display: grid; gap: 15px; grid-template-columns: repeat(2, minmax(0,1fr)); }
+.book-options:has(> [hidden]) { grid-template-columns: minmax(0,1fr); }
 #pairs { max-height: 136px; overflow-y: auto; border: 1px solid var(--input); border-radius: 5px; margin-top: 4px; }
 #pairs button { width: 100%; justify-content: flex-start; border: 0; min-height: 32px; border-radius: 0; }
 #pairs button[aria-pressed=true] { color: var(--accent); background: #eff5ff; }
@@ -155,6 +156,8 @@ dialog .end { justify-content: flex-end; flex-wrap: wrap; margin-top: 24px; }
 #detail .quality .scroll:focus-visible { outline-offset: 1px; }
 .book-picker { margin-top: 18px; }
 .book dl { margin-top: 12px; }
+.book .scroll { max-height: 45vh; }
+.book thead { position: sticky; top: 0; }
 .book th, .book td { text-align: right; }
 .book th:first-child, .book td:first-child { color: var(--muted); text-align: center; }
 .book th:nth-child(2), .book td:nth-child(2) { color: #116748; background: #eff8f4; font-weight: 550; }

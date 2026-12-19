@@ -462,6 +462,8 @@ mod tests {
             feed: Feed::Trades,
             interval_minutes: 1,
             retention_hours: 1,
+            depth: None,
+            update_ms: None,
         };
         let fills = recorded_trades();
         let now = fills[0].received_ms;

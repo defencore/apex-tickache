@@ -78,7 +78,7 @@ impl Hyperliquid {
             .context("Hyperliquid market no longer available")
     }
 
-    async fn sample_book(&self, coin: &str, sink: &mut Sink) -> Result<()> {
+    async fn sample_book(&self, coin: &str, depth: u16, sink: &mut Sink) -> Result<()> {
         let mut connected = false;
         loop {
             self.reserve(2).await;
@@ -106,7 +106,7 @@ impl Hyperliquid {
                     source_ms: Some(book.time),
                     event_ms: None,
                     received_ms,
-                    data: book.data(),
+                    data: book.data(depth),
                 },
                 received,
             )
@@ -243,12 +243,12 @@ struct Book<'a> {
 }
 
 impl Book<'_> {
-    fn data(self) -> MarketData {
+    fn data(self, depth: u16) -> MarketData {
         // l2Book is a full snapshot. Do not carry levels over from earlier
         // updates or pad a thin side with synthetic quotes.
         let [bids, asks] = self.levels.map(|side| {
             side.into_iter()
-                .take(5)
+                .take(usize::from(depth))
                 .map(|level| [level.px.to_owned(), level.sz.to_owned()])
                 .collect()
         });
@@ -408,7 +408,11 @@ impl Exchange for Hyperliquid {
         let coin = self.coin(config).await?;
         let channel = match (config.market, config.feed) {
             (_, Feed::Trades) => "trades",
-            (_, Feed::OrderBook) => return self.sample_book(&coin, sink).await,
+            (_, Feed::OrderBook) => {
+                return self
+                    .sample_book(&coin, config.depth.unwrap_or(5), sink)
+                    .await;
+            }
             (Market::Futures, Feed::OpenInterest | Feed::MarkPrice) => "activeAssetCtx",
             _ => bail!("Unsupported Hyperliquid market and feed"),
         };
@@ -512,6 +516,8 @@ async fn live_hyperliquid_history() -> Result<()> {
             feed: Feed::Trades,
             interval_minutes: 15,
             retention_hours: 48,
+            depth: None,
+            update_ms: None,
         };
         let start = now_ms();
         let rows = venue.history(&config, None).await?;

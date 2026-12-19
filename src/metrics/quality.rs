@@ -135,7 +135,8 @@ impl Quality {
         // crossed the window boundary. Sparse feeds and batches legitimately
         // have large or zero intervals. They do not imply lost updates.
         let mut receipt_intervals = Vec::with_capacity(rows.len().saturating_sub(1));
-        let mut book = (feed == Feed::OrderBook).then(book::Report::default);
+        let mut book = matches!(feed, Feed::OrderBook | Feed::OrderBookL2 | Feed::BookTicker)
+            .then(book::Report::default);
         let mut ages = Vec::with_capacity(rows.len());
         let mut processing = Vec::new();
         let mut delivery = Vec::new();

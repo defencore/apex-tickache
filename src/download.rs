@@ -3,7 +3,7 @@
 use crate::{
     api::ApiError,
     model::{Observation, Record, Snapshot, Trade},
-    storage::archive_path,
+    storage::{MAX_ROW, archive_path},
 };
 use axum::{
     Json,
@@ -168,12 +168,12 @@ fn read_preview(path: PathBuf) -> io::Result<Preview> {
         line.clear();
         let n = reader
             .by_ref()
-            .take(CHUNK as u64 + 1)
+            .take(MAX_ROW as u64 + 1)
             .read_until(b'\n', &mut line)?;
         if n == 0 && (!trades.is_empty() || !records.is_empty()) {
             break;
         }
-        if n > CHUNK || !line.ends_with(b"\n") {
+        if n > MAX_ROW || !line.ends_with(b"\n") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Invalid snapshot row",
@@ -226,6 +226,8 @@ mod tests {
             feed: Feed::Trades,
             interval_minutes: 1,
             retention_hours: 48,
+            depth: None,
+            update_ms: None,
         };
         let mut rows = recorded_trades();
         let next = rows.partition_point(|row| row.received_ms == rows[0].received_ms);

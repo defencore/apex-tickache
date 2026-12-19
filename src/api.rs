@@ -127,7 +127,7 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
         .route(
             "/exchanges",
             get(|State(app): State<App>| async move {
-                Json(json!({"exchanges":app.engine.exchanges(),"feeds":app.engine.feeds(),"market_feeds":app.engine.market_feeds()}))
+                Json(json!({"exchanges":app.engine.exchanges(),"feeds":app.engine.feeds(),"market_feeds":app.engine.market_feeds(),"books":app.engine.books()}))
             }),
         )
         .route("/pairs", get(pairs))

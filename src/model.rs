@@ -23,6 +23,13 @@ pub(crate) fn check_amount(value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Compare validated, non-negative decimals without rounding.
+pub(crate) fn price(value: &str) -> (usize, &str, &str) {
+    let (integer, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let integer = integer.trim_start_matches('0');
+    (integer.len(), integer, fraction.trim_end_matches('0'))
+}
+
 pub fn normalize_symbol(input: &str) -> Result<String> {
     let mut symbol = String::with_capacity(input.len().min(40));
     for b in input.trim().bytes() {
@@ -50,6 +57,8 @@ pub enum Feed {
     AggTrades,
     #[serde(alias = "orderbook")]
     OrderBook,
+    OrderBookL2,
+    BookTicker,
     Liquidations,
     OpenInterest,
     MarkPrice,
@@ -61,7 +70,9 @@ impl Feed {
     }
 
     pub fn available_on(self, market: Market) -> bool {
-        market == Market::Futures || self.is_trade() || self == Self::OrderBook
+        market == Market::Futures
+            || self.is_trade()
+            || matches!(self, Self::OrderBook | Self::OrderBookL2 | Self::BookTicker)
     }
 
     pub fn policy(self, exchange: &dyn Exchange) -> IdPolicy {
@@ -82,6 +93,10 @@ pub struct Subscription {
     pub feed: Feed,
     pub interval_minutes: u32,
     pub retention_hours: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_ms: Option<u32>,
 }
 
 /// Use one stream key for the display name, the domain and the API identifier.
@@ -114,6 +129,7 @@ impl Subscription {
             self.retention_ms().div_ceil(self.interval_ms()) <= 10_000,
             "Use a larger interval or shorter retention (maximum 10000 snapshots)"
         );
+        self.normalize_book()?;
         Ok(self)
     }
     pub fn id(&self) -> String {
@@ -125,11 +141,15 @@ impl Subscription {
             Feed::Trades => "trades",
             Feed::AggTrades => "agg_trades",
             Feed::OrderBook => "order_book",
+            Feed::OrderBookL2 => "order_book_l2",
+            Feed::BookTicker => "book_ticker",
             Feed::Liquidations => "liquidations",
             Feed::OpenInterest => "open_interest",
             Feed::MarkPrice => "mark_price",
         };
-        format!("{}-{market}-{}-{feed}", self.exchange, self.symbol)
+        let mut name = format!("{}-{market}-{}-{feed}", self.exchange, self.symbol);
+        self.book_suffix(&mut name);
+        name
     }
     pub fn interval_ms(&self) -> u64 {
         self.interval_minutes as u64 * 60_000
@@ -221,8 +241,9 @@ pub struct Trade {
     pub last_id: Option<u64>,
 }
 
+pub(crate) mod books;
 mod observations;
-pub use observations::{MarketData, Observation, Record};
+pub use observations::{BookKind, BookReason, MarketData, Observation, Record};
 
 impl Trade {
     pub fn key(&self) -> TradeKey {
@@ -342,7 +363,11 @@ pub trait Exchange: Send + Sync {
     }
 
     fn supports(&self, market: Market, feed: Feed) -> bool {
-        feed.available_on(market) && self.feeds().contains(&feed)
+        feed.available_on(market)
+            && self.feeds().contains(&match feed {
+                Feed::OrderBookL2 | Feed::BookTicker => Feed::OrderBook,
+                _ => feed,
+            })
     }
 
     /// Polling is part of the observed data age, so it has a separate target.

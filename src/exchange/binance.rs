@@ -1,5 +1,6 @@
 //! Binance market data only. The REST client, discovery cache and connection
 //! budgets are shared between all subscriptions using this adapter.
+mod depth;
 mod observations;
 mod recent;
 mod recovery;

@@ -27,6 +27,54 @@ fn levels(side: Vec<Level>) -> Vec<[String; 2]> {
     side.into_iter().map(|l| [l.p, l.s]).collect()
 }
 
+fn quantity_unit(market: Market) -> String {
+    match market {
+        Market::Spot => "base",
+        Market::Futures => "contracts",
+    }
+    .into()
+}
+
+pub(super) fn quote(
+    result: &str,
+    market: Market,
+    pair: &str,
+    event_ms: u64,
+    received_ms: u64,
+) -> Result<Option<Observation>> {
+    #[derive(Deserialize)]
+    struct Quote<'a> {
+        t: u64,
+        u: u64,
+        s: &'a str,
+        b: String,
+        a: String,
+        #[serde(borrow, rename = "B")]
+        bid_size: &'a RawValue,
+        #[serde(borrow, rename = "A")]
+        ask_size: &'a RawValue,
+    }
+    let row: Quote<'_> = serde_json::from_str(result)?;
+    ensure!(row.s == pair, "Unexpected Gate book ticker");
+    // Gate reports an empty string when a side has no quote.
+    if row.b.is_empty() || row.a.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Observation {
+        id: TradeId::Text(row.u.to_string()),
+        source_ms: Some(epoch_ms(row.t)?),
+        event_ms: Some(event_ms),
+        received_ms,
+        data: MarketData::BookTicker {
+            best_bid: row.b,
+            best_ask: row.a,
+            best_bid_qty: decimal(row.bid_size.get())?,
+            best_ask_qty: decimal(row.ask_size.get())?,
+            quantity_unit: quantity_unit(market),
+        },
+    }))
+}
+
 #[derive(Deserialize)]
 struct Ticker<'a> {
     contract: &'a str,
@@ -72,12 +120,7 @@ pub(super) fn decode(
                 MarketData::OrderBook {
                     bids: levels(book.bids),
                     asks: levels(book.asks),
-                    quantity_unit: if config.market == Market::Spot {
-                        "base"
-                    } else {
-                        "contracts"
-                    }
-                    .into(),
+                    quantity_unit: quantity_unit(config.market),
                 },
             )])
         }

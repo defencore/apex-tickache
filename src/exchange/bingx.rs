@@ -314,10 +314,10 @@ impl Exchange for Bingx {
             .cloned()
             .context("Inactive BingX symbol")?;
         let symbol = symbol.as_str();
-        let channel = match config.feed {
-            Feed::Trades => "trade",
-            Feed::OrderBook => "depth5",
-            Feed::MarkPrice => "markPrice",
+        let topic = match config.feed {
+            Feed::Trades => format!("{symbol}@trade"),
+            Feed::OrderBook => format!("{symbol}@depth{}", config.depth.unwrap_or(5)),
+            Feed::MarkPrice => format!("{symbol}@markPrice"),
             Feed::OpenInterest => return self.interest(config, symbol, sink).await,
             _ => bail!("Unsupported BingX subscription"),
         };
@@ -325,7 +325,6 @@ impl Exchange for Bingx {
             Market::Spot => "wss://open-api-ws.bingx.com/market",
             Market::Futures => "wss://open-api-swap.bingx.com/swap-market",
         };
-        let topic = format!("{symbol}@{channel}");
         pace(&self.next_connection, Duration::from_millis(350)).await;
         let mut socket = Socket::connect(url).await?;
         socket

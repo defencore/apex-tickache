@@ -3,7 +3,7 @@
 use super::super::ticker::Tick;
 use super::{
     Feed, Instant, Instruments, Market, MarketData, Observation, Output, Pairs, Print, Result,
-    Trade, TradeId, decimal, epoch_ms,
+    Subscription, Trade, TradeId, decimal, epoch_ms,
 };
 use anyhow::{Context, ensure};
 use serde::{Deserialize, de::IgnoredAny};
@@ -108,8 +108,8 @@ struct Book<'a> {
     cts: Option<u64>,
 }
 
-fn levels(rows: Vec<Level<'_>>) -> Result<Vec<[String; 2]>> {
-    ensure!(rows.len() <= 5, "Oversized MEXC perpetual order book");
+fn levels(rows: Vec<Level<'_>>, depth: usize) -> Result<Vec<[String; 2]>> {
+    ensure!(rows.len() <= depth, "Oversized MEXC perpetual order book");
     rows.into_iter()
         .map(|(price, quantity, _)| Ok([decimal(price.get())?, decimal(quantity.get())?]))
         .collect()
@@ -135,7 +135,7 @@ impl Frame<'_> {
     pub async fn publish(
         self,
         wire: &str,
-        feed: Feed,
+        config: &Subscription,
         received: Instant,
         received_ms: u64,
         output: &mut Output<'_>,
@@ -170,7 +170,7 @@ impl Frame<'_> {
                 return Ok(());
             }
         };
-        if feed == Feed::Trades {
+        if config.feed == Feed::Trades {
             let rows: Vec<Deal<'_>> = serde_json::from_str(data)?;
             // The socket and REST both return each batch newest first.
             for row in rows.into_iter().rev() {
@@ -180,6 +180,7 @@ impl Frame<'_> {
             return Ok(());
         }
         let book: Book<'_> = serde_json::from_str(data)?;
+        let depth = usize::from(config.depth.unwrap_or(5));
         let source = book.cts.filter(|t| *t != 0).map(epoch_ms).transpose()?;
         sink.observe(
             Observation {
@@ -188,8 +189,8 @@ impl Frame<'_> {
                 event_ms: source.map(|_| sent),
                 received_ms,
                 data: MarketData::OrderBook {
-                    bids: levels(book.bids)?,
-                    asks: levels(book.asks)?,
+                    bids: levels(book.bids, depth)?,
+                    asks: levels(book.asks, depth)?,
                     quantity_unit: "contracts".into(),
                 },
             },

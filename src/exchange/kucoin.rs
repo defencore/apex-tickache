@@ -175,9 +175,12 @@ struct Book<'a> {
 }
 
 impl Book<'_> {
-    fn snapshot(self, market: Market, received_ms: u64) -> Result<Observation> {
+    fn snapshot(self, cfg: &Subscription, received_ms: u64) -> Result<Observation> {
         let levels = |rows: Vec<(String, &RawValue)>| -> Result<Vec<[String; 2]>> {
-            ensure!(rows.len() <= 5, "Unexpected KuCoin book depth");
+            ensure!(
+                rows.len() <= usize::from(cfg.depth.unwrap_or(5)),
+                "Unexpected KuCoin book depth"
+            );
             rows.into_iter()
                 .map(|(p, q)| Ok([p, decimal(q.get())?]))
                 .collect()
@@ -192,7 +195,7 @@ impl Book<'_> {
             data: MarketData::OrderBook {
                 bids: levels(self.bids)?,
                 asks: levels(self.asks)?,
-                quantity_unit: match market {
+                quantity_unit: match cfg.market {
                     Market::Spot => "base",
                     Market::Futures => "contracts",
                 }
@@ -433,14 +436,18 @@ impl Exchange for Kucoin {
         let wire = self.wire(cfg).await?;
         let prefix = match (cfg.market, cfg.feed) {
             (Market::Spot, Feed::Trades) => "/market/match",
-            (Market::Spot, Feed::OrderBook) => "/spotMarket/level2Depth5",
+            (Market::Spot, Feed::OrderBook) => "/spotMarket/level2Depth",
             (Market::Futures, Feed::Trades) => "/contractMarket/execution",
-            (Market::Futures, Feed::OrderBook) => "/contractMarket/level2Depth5",
+            (Market::Futures, Feed::OrderBook) => "/contractMarket/level2Depth",
             (Market::Futures, Feed::MarkPrice) => "/contract/instrument",
             (Market::Futures, Feed::OpenInterest) => return self.interest(&wire, sink).await,
             _ => bail!("Unsupported KuCoin market or feed"),
         };
-        let topic = format!("{prefix}:{wire}");
+        let topic = if cfg.feed == Feed::OrderBook {
+            format!("{prefix}{}:{wire}", cfg.depth.unwrap_or(5))
+        } else {
+            format!("{prefix}:{wire}")
+        };
         let (mut socket, interval, pong_timeout) = self.socket(cfg.market).await?;
         socket
             .send(json!({"id":"1", "type":"subscribe", "topic":topic, "response":true}).to_string())
@@ -494,7 +501,7 @@ impl Exchange for Kucoin {
                 }
                 (Feed::OrderBook, Some("level2")) => {
                     let book: Book = serde_json::from_str(data)?;
-                    sink.observe(book.snapshot(cfg.market, received_ms)?, received)
+                    sink.observe(book.snapshot(cfg, received_ms)?, received)
                         .await?;
                 }
                 (Feed::MarkPrice, Some("mark.index.price")) => {

@@ -26,9 +26,9 @@ const apiGuide = (() => {
   const groups = [
     ["Explore", [
       ["status", "GET", "Service status", "/status", "Check your role, CPU, memory, disk allocation, stream health and snapshot integrity. All timestamps are Unix milliseconds in UTC. Latencies are in milliseconds, including fractional values for local delays."],
-      ["venues", "GET", "Exchanges", "/exchanges", "Use market_feeds to find valid feeds for each exchange and market. The feeds list combines all markets on each exchange."],
+      ["venues", "GET", "Exchanges", "/exchanges", "Use market_feeds to find valid feeds for each exchange and market. Look up books[exchange][market][feed] for delivery mode, depths per side and update_ms choices. The first entry is the default. Omit options with an empty list."],
       ["pairs", "GET", "Trading pairs", "/pairs", "List active symbols in a market. Use a symbol from the response when subscribing."],
-      ["streams", "GET", "List streams", "/subscriptions", "Find saved streams, including paused ones. Use id to access snapshots. Check recovery_mode and recovery.state for automatic trade recovery."],
+      ["streams", "GET", "List streams", "/subscriptions", "Find saved streams, including paused ones. Use id to access snapshots. Check recovery_mode and recovery.state for automatic trade recovery. For L2, inspect book_sync for the current state, sequence gaps, resynchronizations and checksum errors."],
       ["live", "GET", "Live records", "/subscriptions/{id}/live", "Read one JSON event per line. Save each cursor after processing its event. On reset or an expired cursor, reconnect without a cursor and then check retained snapshots for missed data."],
       ["health", "GET", "Health check", "/healthz", "Probe the service and its writers without a token. HTTP 503 signals a problem. Use Service status for individual exchange connections."],
     ]],
@@ -196,6 +196,11 @@ const apiGuide = (() => {
       description.id = "api-feed-info";
       feed.setAttribute("aria-describedby", description.id);
       inputs.append(description);
+      const bookRow = pair();
+      bookRow.classList.add("book-options");
+      const depth = control(bookRow, "Depth per side", "depth");
+      const speed = control(bookRow, "Update interval", "update-ms");
+      const book = bookPickers(depth, speed);
       const settings = pair();
       const interval = control(settings, "Window (minutes)", "interval", "number");
       const retention = control(settings, "Retention (hours)", "retention", "number");
@@ -213,13 +218,18 @@ const apiGuide = (() => {
           return setRequest(null, "The window must be a positive whole number of minutes that divides 1,440 evenly.");
         if (!retention.checkValidity() || !Number.isInteger(hours) || hours * 60 < minutes || hours * 60 > 10000 * minutes)
           return setRequest(null, "Use 1 to 720 whole hours covering at least one window and at most 10,000 windows.");
-        const body = {...params(), symbol: symbol.value, feed: feed.value, interval_minutes: minutes, retention_hours: hours};
+        const body = {...params(), symbol: symbol.value, feed: feed.value, ...book.values(), interval_minutes: minutes, retention_hours: hours};
         setRequest({method, path, body}, "HTTP 204 confirms the subscription. Check List streams for its ID and connection state.");
       }
-      for (const node of [symbol, feed, interval, retention]) node.oninput = build;
+      for (const node of [symbol, depth, speed, interval, retention]) node.oninput = build;
+      feed.oninput = () => {
+        book.configure(exchange.value, market.value, feed.value);
+        build();
+      };
       update = async () => {
         const revision = ++generation;
         configureFeedPicker(exchange.value, market.value, feed, feed.value || "trades");
+        book.configure(exchange.value, market.value, feed.value);
         description.textContent = feedInfo(exchange.value, market.value, feed.value);
         symbol.replaceChildren();
         symbol.disabled = true;
@@ -264,6 +274,10 @@ const apiGuide = (() => {
     };
     const id = stream.value;
     const selectedStream = streams.find(s => s.id === id);
+    if (selectedStream.feed === "order_book_l2" && ["live", "file", "range", "preview"].includes(operation)) {
+      $("#api-description").textContent += " Replace both sides on a snapshot. Apply each delta in order by price. Size is absolute and zero removes a level. After any gap, wait for a fresh snapshot.";
+      if (operation === "live") $("#api-description").textContent += " Connecting without a cursor requests a checkpoint. Start with data.kind=snapshot. An event with type=snapshot only announces a closed file.";
+    }
     if (operation === "preview") {
       const key = isTradeFeed(selectedStream.feed) ? "trades" : "records";
       const note = canRecover(selectedStream)

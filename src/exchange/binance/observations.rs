@@ -1,4 +1,4 @@
-//! Independent five-level books and USD-M market observations. Preserve actual
+//! Independent partial books, best quotes and USD-M observations. Preserve actual
 //! venue update IDs and timestamps without turning them into trade sequences.
 use super::{Binance, deserialize_ms, epoch_ms, pace};
 use crate::{
@@ -34,9 +34,9 @@ struct FuturesBook<'a> {
     a: Levels,
 }
 
-fn book(bids: Levels, asks: Levels) -> Result<MarketData> {
+fn book(bids: Levels, asks: Levels, depth: usize) -> Result<MarketData> {
     ensure!(
-        bids.len() <= 5 && asks.len() <= 5,
+        bids.len() <= depth && asks.len() <= depth,
         "Unexpected Binance book depth"
     );
     Ok(MarketData::OrderBook {
@@ -44,6 +44,24 @@ fn book(bids: Levels, asks: Levels) -> Result<MarketData> {
         asks,
         quantity_unit: "base".into(),
     })
+}
+
+#[derive(Deserialize)]
+struct Ticker<'a> {
+    e: Option<&'a str>,
+    s: &'a str,
+    st: Option<u8>,
+    #[serde(rename = "E")]
+    event_ms: Option<u64>,
+    #[serde(rename = "T")]
+    transaction_ms: Option<u64>,
+    u: u64,
+    b: String,
+    #[serde(rename = "B")]
+    bid_quantity: String,
+    a: String,
+    #[serde(rename = "A")]
+    ask_quantity: String,
 }
 
 #[derive(Deserialize)]
@@ -85,7 +103,33 @@ struct Mark<'a> {
 
 pub(super) fn parse(bytes: &[u8], config: &Subscription, received_ms: u64) -> Result<Observation> {
     let symbol = config.symbol.as_str();
+    let depth = usize::from(config.depth.unwrap_or(5));
     let (id, source_ms, event_ms, data) = match (config.market, config.feed) {
+        (market, Feed::BookTicker) => {
+            let ticker: Ticker<'_> =
+                serde_json::from_slice(bytes).context("Invalid Binance book ticker")?;
+            ensure!(
+                ticker.s == symbol
+                    && ticker.st.is_none_or(|st| st == 1)
+                    && (ticker.e == Some("bookTicker")
+                        || (market == Market::Spot && ticker.e.is_none())),
+                "Unexpected Binance book ticker"
+            );
+            // Spot sends no source or event timestamp. Do not substitute the
+            // local receipt time when measuring exchange delivery latency.
+            (
+                TradeId::Numeric(ticker.u),
+                ticker.transaction_ms.map(epoch_ms).transpose()?,
+                ticker.event_ms.map(epoch_ms).transpose()?,
+                MarketData::BookTicker {
+                    best_bid: ticker.b,
+                    best_bid_qty: ticker.bid_quantity,
+                    best_ask: ticker.a,
+                    best_ask_qty: ticker.ask_quantity,
+                    quantity_unit: "base".into(),
+                },
+            )
+        }
         (Market::Spot, Feed::OrderBook) => {
             // Spot partial books omit both symbol and time. The dedicated
             // single-symbol connection provides the instrument identity.
@@ -94,7 +138,7 @@ pub(super) fn parse(bytes: &[u8], config: &Subscription, received_ms: u64) -> Re
                 TradeId::Numeric(b.last_update_id),
                 None,
                 None,
-                book(b.bids, b.asks)?,
+                book(b.bids, b.asks, depth)?,
             )
         }
         (Market::Futures, Feed::OrderBook) => {
@@ -108,7 +152,7 @@ pub(super) fn parse(bytes: &[u8], config: &Subscription, received_ms: u64) -> Re
                 TradeId::Numeric(b.u),
                 Some(b.transaction_ms),
                 Some(b.event_ms),
-                book(b.b, b.a)?,
+                book(b.b, b.a, depth)?,
             )
         }
         (Market::Futures, Feed::Liquidations) => {

@@ -10,7 +10,7 @@ const schemaGuide = (() => {
   const content = $("#schema-content");
   const definition = $("#schema-definition");
   const panel = $("#schema-definition-panel");
-  const types = ["trades", "agg_trades", "order_book", "liquidations", "open_interest", "mark_price"];
+  const types = ["trades", "agg_trades", "order_book", "order_book_l2", "book_ticker", "liquidations", "open_interest", "mark_price"];
   let catalog;
   let pending;
   let initialized = false;
@@ -20,12 +20,12 @@ const schemaGuide = (() => {
   const nullableInteger = {...timestamp, type: ["integer", "null"]};
   const decimal = {type: "string", pattern: "^[0-9]+(\\.[0-9]+)?$"};
   const levels = {
-    type: "array", maxItems: 5,
+    type: "array",
     items: {type: "array", minItems: 2, maxItems: 2, items: decimal},
   };
   const tradeId = {type: ["integer", "string"], minimum: 0, minLength: 1};
   const optional = new Set(["trade_count", "quote_quantity", "is_rpi_trade", "recovered",
-    "average_price", "filled_quantity", "index_price", "funding_rate", "next_funding_ms"]);
+    "average_price", "filled_quantity", "index_price", "funding_rate", "next_funding_ms", "reason", "gap"]);
   const choices = (...values) => ({type: "string", enum: values});
 
   // Each entry defines both the field reference and the copyable JSON Schema.
@@ -60,11 +60,28 @@ const schemaGuide = (() => {
       ...times,
       feed: [{type: "string", const: type}, "Observation type stored in each row."],
     };
+    const quote = {
+      best_bid: [decimal, "Highest bid price after this update."],
+      best_bid_qty: [decimal, "Available size at the highest bid."],
+      best_ask: [decimal, "Lowest ask price after this update."],
+      best_ask_qty: [decimal, "Available size at the lowest ask."],
+      quantity_unit: [choices("base", "contracts"), "Size unit for both sides of the book."],
+    };
     const data = {
       order_book: {
-        bids: [levels, "Buy levels, highest price first. Each pair is [price, quantity]."],
-        asks: [levels, "Sell levels, lowest price first. Each pair is [price, quantity]."],
-        quantity_unit: [choices("base", "contracts"), "Size unit for both sides of the book."],
+        bids: [{...levels, maxItems: 200}, "Buy levels, highest price first. Each pair is [price, quantity]."],
+        asks: [{...levels, maxItems: 200}, "Sell levels, lowest price first. Each pair is [price, quantity]."],
+        quantity_unit: quote.quantity_unit,
+      },
+      book_ticker: quote,
+      order_book_l2: {
+        kind: [choices("snapshot", "delta"), "Replace both sides on a snapshot. Apply deltas in recording order."],
+        reason: [choices("sync", "resync", "window", "checkpoint", "reset"), "Why a full snapshot was recorded."],
+        gap: [{type: "boolean", const: true}, "Present on a fresh snapshot after a reconnect or exchange reset. Intermediate changes remain unknown."],
+        depth: [{type: "integer", minimum: 1, maximum: 500}, "Maximum visible price levels per side after applying all changes."],
+        bids: [{...levels, maxItems: 1000}, "Bid [price, quantity] pairs. Set the absolute quantity at each price. Zero removes that level."],
+        asks: [{...levels, maxItems: 1000}, "Ask [price, quantity] pairs. A delta may change only one side."],
+        ...quote,
       },
       liquidations: {
         side: [choices("buy", "sell"), "Closing order side. A sell closes a long position."],
@@ -105,6 +122,15 @@ const schemaGuide = (() => {
       recovered: exchange.value === "bingx" || (exchange.value === "mexc" && market.value === "spot") ||
         (exchange.value === "okx" && feed.value === "agg_trades") ? "Omitted" : "Recorder recovery status",
     };
+    if (feed.value === "order_book_l2") {
+      const side = {minItems: 1, maxItems: 500};
+      const snapshot = {kind: {const: "snapshot"}, bids: side, asks: side};
+      schema.oneOf = [
+        {properties: {...snapshot, reason: choices("sync", "window", "checkpoint"), gap: false}, required: ["reason"]},
+        {properties: {...snapshot, reason: choices("resync", "reset")}, required: ["reason", "gap"]},
+        {properties: {kind: {const: "delta"}, reason: false, gap: false}},
+      ];
+    }
     const rows = [];
     for (const [key, [rule, description]] of Object.entries(fields(feed.value))) {
       const required = !optional.has(key) && !(key === "quantity_unit" && isTradeFeed(feed.value));
@@ -172,7 +198,8 @@ const schemaGuide = (() => {
       if (view !== "schemas") return;
       const active = streams.find(stream => stream.id === selected);
       saved = active ?? {exchange: "binance", market: "spot", feed: "trades"};
-      select(feed, types, feedName, saved.feed);
+      const present = new Set(Object.values(catalog).flatMap(sources => Object.keys(sources).map(key => key.split(".")[1])));
+      select(feed, types.filter(type => present.has(type)), feedName, saved.feed);
       changeExchangeOptions();
       initialized = true;
       content.hidden = false;

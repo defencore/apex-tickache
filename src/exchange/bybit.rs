@@ -7,7 +7,7 @@ pub(super) use samples::ticker as captured_ticker;
 use super::common::{Catalog, Client, Socket, check_amount, deserialize_ms, epoch_ms, pace};
 use super::ticker::Tickers;
 use crate::{
-    engine::Sink,
+    engine::{BookFault, Sink},
     model::{
         Exchange, Feed, HistoryMode, Market, MarketData, Observation, Subscription, Trade, TradeId,
         normalize_symbol, now_ms,
@@ -15,7 +15,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, value::RawValue};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -223,8 +223,41 @@ struct Frame<'a> {
     #[serde(rename = "type")]
     kind: Option<&'a str>,
     ts: Option<u64>,
+    cts: Option<u64>,
     #[serde(borrow)]
-    data: Option<Vec<Fill<'a>>>,
+    data: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct Depth<'a> {
+    s: &'a str,
+    u: u64,
+    b: Vec<[String; 2]>,
+    a: Vec<[String; 2]>,
+}
+
+impl Depth<'_> {
+    fn check(&self, kind: Option<&str>, previous: Option<u64>, depth: u16) -> Result<bool> {
+        // Only u counts updates on this exact channel. The cross sequence
+        // (seq) spans other depths. Any new snapshot replaces the whole book.
+        match kind {
+            Some("snapshot") => {
+                ensure!(
+                    self.b.len().max(self.a.len()) <= usize::from(depth),
+                    "Oversized Bybit order book snapshot"
+                );
+                Ok(true)
+            }
+            Some("delta") if depth > 1 => {
+                ensure!(
+                    self.u != 1 && previous.and_then(|u| u.checked_add(1)) == Some(self.u),
+                    BookFault::Sequence
+                );
+                Ok(false)
+            }
+            _ => bail!("Unexpected Bybit depth message type"),
+        }
+    }
 }
 
 fn page_url(market: Market, cursor: Option<&str>) -> Result<reqwest::Url> {
@@ -409,13 +442,19 @@ impl Exchange for Bybit {
 
     async fn stream(&self, config: &Subscription, sink: &mut Sink) -> Result<()> {
         ensure!(
-            self.feeds().contains(&config.feed) && config.feed.available_on(config.market),
+            self.supports(config.market, config.feed),
             "Unsupported Bybit market or feed"
         );
         let wire = self.wire_symbol(config).await?;
+        let depth = match config.feed {
+            Feed::OrderBookL2 => config.depth.unwrap_or(50),
+            Feed::BookTicker => 1,
+            _ => 0,
+        };
         let topic = match config.feed {
             Feed::Trades => format!("publicTrade.{wire}"),
             Feed::Liquidations => format!("allLiquidation.{wire}"),
+            Feed::OrderBookL2 | Feed::BookTicker => format!("orderbook.{depth}.{wire}"),
             Feed::OrderBook | Feed::OpenInterest | Feed::MarkPrice => {
                 return self.sample(config, &wire, sink).await;
             }
@@ -432,13 +471,14 @@ impl Exchange for Bybit {
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut subscribed = false;
         let mut pending_ping = false;
+        let mut last_update = None;
         let deadline = sleep(RESPONSE_TIMEOUT);
         tokio::pin!(deadline);
         loop {
             let (text, received, received_ms) = tokio::select! {
                 biased;
-                _ = &mut deadline, if !subscribed || pending_ping => {
-                    bail!("Bybit {} timed out", if subscribed {"heartbeat"} else {"subscription"});
+                _ = &mut deadline, if !subscribed || pending_ping || (depth > 0 && last_update.is_none()) => {
+                    bail!("Bybit {} timed out", if pending_ping {"heartbeat"} else {"subscription or initial snapshot"});
                 }
                 _ = heartbeat.tick() => {
                     socket.send(r#"{"op":"ping"}"#).await?;
@@ -479,11 +519,40 @@ impl Exchange for Bybit {
                 None => (),
             }
             ensure!(
-                frame.topic == Some(topic.as_str()) && frame.kind == Some("snapshot"),
-                "Unexpected Bybit topic or message type"
+                frame.topic == Some(topic.as_str()),
+                "Unexpected Bybit topic"
             );
             let event_ms = epoch_ms(frame.ts.context("Missing Bybit event timestamp")?)?;
-            let fills = frame.data.context("Missing Bybit fill batch")?;
+            let data = frame.data.context("Missing Bybit stream payload")?.get();
+            if depth > 0 {
+                let book: Depth = serde_json::from_str(data)?;
+                ensure!(book.s == wire, "Unexpected Bybit order book symbol");
+                let snapshot = book.check(frame.kind, last_update, depth)?;
+                last_update = Some(book.u);
+                let matching = frame.cts.filter(|&ms| ms != 0).map(epoch_ms).transpose()?;
+                let row = Observation {
+                    id: TradeId::Numeric(book.u),
+                    source_ms: Some(matching.unwrap_or(event_ms)),
+                    event_ms: matching.map(|_| event_ms),
+                    received_ms,
+                    data: MarketData::OrderBook {
+                        bids: book.b,
+                        asks: book.a,
+                        quantity_unit: "base".into(),
+                    },
+                };
+                if config.feed == Feed::BookTicker {
+                    sink.observe(row, received).await?;
+                } else {
+                    sink.l2(snapshot, row, None, received).await?;
+                }
+                continue;
+            }
+            ensure!(
+                frame.kind == Some("snapshot"),
+                "Unexpected Bybit fill message type"
+            );
+            let fills: Vec<Fill> = serde_json::from_str(data)?;
             ensure!(fills.len() <= 1024, "Oversized Bybit fill batch");
             for fill in fills {
                 if config.feed == Feed::Liquidations {
@@ -500,6 +569,35 @@ impl Exchange for Bybit {
 
 #[cfg(test)]
 #[tokio::test]
+#[ignore = "Withholds a real Bybit order book delta from a second cursor"]
+async fn live_bybit_l2_continuity() -> Result<()> {
+    let mut socket = Bybit::new()?.connect(Market::Futures).await?;
+    socket
+        .send(json!({"op":"subscribe","args":["orderbook.50.BTCUSDT"]}).to_string())
+        .await?;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let (mut current, mut behind) = (None, None);
+    loop {
+        let (text, _, _) = tokio::time::timeout_at(deadline, socket.receive()).await??;
+        let frame: Frame = serde_json::from_str(&text)?;
+        if frame.op.is_some() {
+            continue;
+        }
+        let book: Depth = serde_json::from_str(frame.data.context("Missing depth")?.get())?;
+        let snapshot = book.check(frame.kind, current, 50)?;
+        if snapshot {
+            behind = Some(book.u);
+        } else if behind != current {
+            let error = book.check(frame.kind, behind, 50).unwrap_err();
+            assert!(matches!(error.downcast_ref(), Some(BookFault::Sequence)));
+            return Ok(());
+        }
+        current = Some(book.u);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
 #[ignore = "Uses the live Bybit spot and linear public trade history"]
 async fn live_bybit_history() -> Result<()> {
     let venue = Bybit::new()?;
@@ -511,6 +609,8 @@ async fn live_bybit_history() -> Result<()> {
             feed: Feed::Trades,
             interval_minutes: 15,
             retention_hours: 48,
+            depth: None,
+            update_ms: None,
         };
         let start = now_ms();
         let rows = venue.history(&config, None).await?;

@@ -2,7 +2,7 @@
 use super::common::{Catalog, Client, Instruments, Pairs, Socket, check_amount, epoch_ms, pace};
 use super::ticker::{Channels, Output, SocketStream, Tick};
 use crate::{
-    engine::Sink,
+    engine::{BookFault, Sink},
     model::{
         Exchange, Feed, HistoryMode, Market, MarketData, Observation, Subscription, Trade, TradeId,
         now_ms,
@@ -159,7 +159,47 @@ struct Book<'a> {
     a: Vec<[String; 2]>,
     b: Vec<[String; 2]>,
     ts: &'a str,
-    seq: u64,
+    // The V3 reference lists strings while live channels also send integers.
+    // Keep the original text for the archive without a floating point conversion.
+    #[serde(borrow)]
+    seq: &'a RawValue,
+    #[serde(borrow)]
+    pseq: Option<&'a RawValue>,
+}
+
+#[derive(Default)]
+struct BookSequence {
+    last: Option<u64>,
+    after_snapshot: bool,
+}
+
+impl BookSequence {
+    fn accept(&mut self, snapshot: bool, book: &Book<'_>) -> Result<bool> {
+        let seq = book.seq.get().trim_matches('"').parse::<u64>()?;
+        if !snapshot {
+            let last = self.last.context(BookFault::Sequence)?;
+            let previous = book
+                .pseq
+                .context(BookFault::Sequence)?
+                .get()
+                .trim_matches('"')
+                .parse::<u64>()?;
+            // The first delta can overlap the initial snapshot. Subsequent
+            // updates must link exactly. A service reset requires a fresh seed.
+            if self.after_snapshot {
+                ensure!(previous <= last && last <= seq, BookFault::Sequence);
+            } else {
+                ensure!(previous == last && seq > last, BookFault::Sequence);
+            }
+            if seq == last {
+                self.after_snapshot = false;
+                return Ok(false);
+            }
+        }
+        self.last = Some(seq);
+        self.after_snapshot = snapshot;
+        Ok(true)
+    }
 }
 
 #[derive(Deserialize)]
@@ -188,6 +228,7 @@ async fn deliver(
     frame: Frame<'_>,
     received: Instant,
     received_ms: u64,
+    sequence: &mut BookSequence,
 ) -> Result<()> {
     let data = frame.data.context("Missing Bitget stream payload")?.get();
     let event = epoch_ms(frame.ts.context("Missing Bitget publication time")?)?;
@@ -237,27 +278,44 @@ async fn deliver(
                     .await?;
             }
         }
-        Feed::OrderBook => {
-            ensure!(
-                frame.action == Some("snapshot"),
-                "Expected complete Bitget books5 snapshot"
-            );
+        Feed::OrderBook | Feed::OrderBookL2 | Feed::BookTicker => {
+            let snapshot = match frame.action {
+                Some("snapshot") => true,
+                Some("update") if config.feed == Feed::OrderBookL2 => false,
+                _ => bail!("Unexpected Bitget depth action"),
+            };
             let [book]: [Book; 1] = serde_json::from_str(data)?;
-            sink.observe(
-                Observation {
-                    id: TradeId::Text(book.seq.to_string()),
-                    source_ms: Some(epoch_ms(book.ts.parse()?)?),
-                    event_ms: Some(event),
-                    received_ms,
-                    data: MarketData::OrderBook {
-                        bids: book.b,
-                        asks: book.a,
-                        quantity_unit: "base".into(),
-                    },
+            if snapshot {
+                let depth = match config.feed {
+                    Feed::BookTicker => 1,
+                    Feed::OrderBook => 5,
+                    Feed::OrderBookL2 if config.depth == Some(200) => 1000,
+                    _ => 50,
+                };
+                ensure!(
+                    book.b.len().max(book.a.len()) <= depth,
+                    "Oversized Bitget book snapshot"
+                );
+            }
+            if !sequence.accept(snapshot, &book)? {
+                return Ok(());
+            }
+            let row = Observation {
+                id: TradeId::Text(book.seq.get().trim_matches('"').into()),
+                source_ms: Some(epoch_ms(book.ts.parse()?)?),
+                event_ms: Some(event),
+                received_ms,
+                data: MarketData::OrderBook {
+                    bids: book.b,
+                    asks: book.a,
+                    quantity_unit: "base".into(),
                 },
-                received,
-            )
-            .await?;
+            };
+            if config.feed == Feed::OrderBookL2 {
+                sink.l2(snapshot, row, None, received).await?;
+            } else {
+                sink.observe(row, received).await?;
+            }
         }
         Feed::Liquidations => {
             // This product-wide channel reports at most one liquidation per
@@ -434,6 +492,9 @@ impl SocketStream for Bitget {
         let topic = match config.feed {
             Feed::Trades => "publicTrade",
             Feed::OrderBook => "books5",
+            Feed::OrderBookL2 if config.depth == Some(200) => "books",
+            Feed::OrderBookL2 => "books50",
+            Feed::BookTicker => "books1",
             Feed::OpenInterest | Feed::MarkPrice => "ticker",
             Feed::Liquidations => "liquidation",
             _ => bail!("Unsupported Bitget feed"),
@@ -460,10 +521,12 @@ impl SocketStream for Bitget {
         let deadline = sleep(response);
         tokio::pin!(deadline);
         let (mut subscribed, mut waiting) = (false, false);
+        let mut sequence = BookSequence::default();
+        let needs_snapshot = matches!(config.feed, Feed::OrderBookL2 | Feed::BookTicker);
         loop {
             let (text, received, received_ms) = tokio::select! {
                 biased;
-                _ = &mut deadline, if !subscribed || waiting => bail!("Bitget subscription or heartbeat timed out"),
+                _ = &mut deadline, if !subscribed || waiting || (needs_snapshot && sequence.last.is_none()) => bail!("Bitget subscription, initial snapshot or heartbeat timed out"),
                 _ = heartbeat.tick() => {
                     socket.send("ping").await?;
                     waiting = true;
@@ -495,7 +558,16 @@ impl SocketStream for Bitget {
                     subscribed && frame.event.is_none(),
                     "Unexpected Bitget message"
                 );
-                deliver(&mut output, config, &wire, frame, received, received_ms).await?;
+                deliver(
+                    &mut output,
+                    config,
+                    &wire,
+                    frame,
+                    received,
+                    received_ms,
+                    &mut sequence,
+                )
+                .await?;
             }
         }
     }
@@ -504,6 +576,41 @@ impl SocketStream for Bitget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "Withholds a real Bitget order book delta from a second cursor"]
+    async fn live_bitget_l2_continuity() -> Result<()> {
+        let mut socket = Socket::connect(PUBLIC).await?;
+        let channel = Channel {
+            inst_type: "spot",
+            topic: "books50",
+            symbol: Some("BTCUSDT"),
+        };
+        socket
+            .send(json!({"op":"subscribe","args":[channel]}).to_string())
+            .await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        let (mut current, mut behind) = (BookSequence::default(), BookSequence::default());
+        loop {
+            let (text, _, _) = tokio::time::timeout_at(deadline, socket.receive()).await??;
+            let frame: Frame = serde_json::from_str(&text)?;
+            if frame.event == Some("subscribe") {
+                continue;
+            }
+            let [book]: [Book; 1] =
+                serde_json::from_str(frame.data.context("Missing depth")?.get())?;
+            let snapshot = frame.action == Some("snapshot");
+            let before = current.last;
+            current.accept(snapshot, &book)?;
+            if snapshot || behind.after_snapshot {
+                behind.accept(snapshot, &book)?;
+            } else if behind.last != before {
+                let error = behind.accept(false, &book).unwrap_err();
+                assert!(matches!(error.downcast_ref(), Some(BookFault::Sequence)));
+                return Ok(());
+            }
+        }
+    }
 
     #[tokio::test]
     #[ignore = "Uses public Bitget spot and perpetual execution history"]
@@ -517,6 +624,8 @@ mod tests {
                 feed: Feed::Trades,
                 interval_minutes: 1,
                 retention_hours: 1,
+                depth: None,
+                update_ms: None,
             };
             let page = client.history(&config, None).await?;
             ensure!(

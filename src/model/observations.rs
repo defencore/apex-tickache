@@ -12,6 +12,19 @@ pub enum Record {
 }
 
 impl Record {
+    pub(crate) fn is_book_delta(&self) -> bool {
+        matches!(
+            self,
+            Self::Observation(Observation {
+                data: MarketData::OrderBookL2 {
+                    kind: BookKind::Delta,
+                    ..
+                },
+                ..
+            })
+        )
+    }
+
     pub fn id(&self) -> &TradeId {
         match self {
             Self::Trade(t) => &t.id,
@@ -37,12 +50,51 @@ pub struct Observation {
     pub data: MarketData,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BookKind {
+    Snapshot,
+    Delta,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BookReason {
+    Sync,
+    Resync,
+    Window,
+    Checkpoint,
+    Reset,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "feed", rename_all = "snake_case")]
 pub enum MarketData {
     OrderBook {
         bids: Vec<[String; 2]>,
         asks: Vec<[String; 2]>,
+        quantity_unit: String,
+    },
+    OrderBookL2 {
+        kind: BookKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<BookReason>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gap: bool,
+        depth: u16,
+        bids: Vec<[String; 2]>,
+        asks: Vec<[String; 2]>,
+        best_bid: String,
+        best_ask: String,
+        best_bid_qty: String,
+        best_ask_qty: String,
+        quantity_unit: String,
+    },
+    BookTicker {
+        best_bid: String,
+        best_ask: String,
+        best_bid_qty: String,
+        best_ask_qty: String,
         quantity_unit: String,
     },
     Liquidations {
@@ -83,6 +135,17 @@ fn unit(feed: Feed, value: &str) -> Result<()> {
     Ok(())
 }
 
+fn quotes(bid: &str, ask: &str, bid_qty: &str, ask_qty: &str) -> Result<()> {
+    for value in [bid, ask, bid_qty, ask_qty] {
+        check_amount(value)?;
+        ensure!(
+            value.bytes().any(|b| matches!(b, b'1'..=b'9')),
+            "Empty top of book"
+        );
+    }
+    Ok(())
+}
+
 impl Observation {
     pub fn validate(&self, feed: Feed) -> Result<()> {
         ensure!(
@@ -101,11 +164,73 @@ impl Observation {
                 },
                 Feed::OrderBook,
             ) => {
-                ensure!(bids.len() <= 5 && asks.len() <= 5, "Unexpected book depth");
+                ensure!(
+                    bids.len() <= 200 && asks.len() <= 200,
+                    "Unexpected book depth"
+                );
                 for [price, quantity] in bids.iter().chain(asks) {
                     check_amount(price)?;
                     check_amount(quantity)?;
                 }
+                unit(feed, quantity_unit)
+            }
+            (
+                MarketData::OrderBookL2 {
+                    kind,
+                    reason,
+                    gap,
+                    depth,
+                    bids,
+                    asks,
+                    best_bid,
+                    best_ask,
+                    best_bid_qty,
+                    best_ask_qty,
+                    quantity_unit,
+                },
+                Feed::OrderBookL2,
+            ) => {
+                let snapshot = *kind == BookKind::Snapshot;
+                ensure!(
+                    snapshot == reason.is_some()
+                        && *gap == matches!(reason, Some(BookReason::Resync | BookReason::Reset)),
+                    "Invalid L2 checkpoint"
+                );
+                ensure!((1..=500).contains(depth), "Invalid L2 depth");
+                // A delta can evict every old level and insert an entirely new side.
+                let limit = usize::from(*depth) * if snapshot { 1 } else { 2 };
+                ensure!(
+                    bids.len() <= limit && asks.len() <= limit,
+                    "Unexpected L2 levels"
+                );
+                if snapshot {
+                    ensure!(
+                        bids.first()
+                            .is_some_and(|[p, q]| p == best_bid && q == best_bid_qty)
+                            && asks
+                                .first()
+                                .is_some_and(|[p, q]| p == best_ask && q == best_ask_qty),
+                        "L2 checkpoint does not match its best quotes"
+                    );
+                }
+                for [price, quantity] in bids.iter().chain(asks) {
+                    check_amount(price)?;
+                    check_amount(quantity)?;
+                }
+                quotes(best_bid, best_ask, best_bid_qty, best_ask_qty)?;
+                unit(feed, quantity_unit)
+            }
+            (
+                MarketData::BookTicker {
+                    best_bid,
+                    best_ask,
+                    best_bid_qty,
+                    best_ask_qty,
+                    quantity_unit,
+                },
+                Feed::BookTicker,
+            ) => {
+                quotes(best_bid, best_ask, best_bid_qty, best_ask_qty)?;
                 unit(feed, quantity_unit)
             }
             (

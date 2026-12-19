@@ -227,6 +227,10 @@
       <label for="feed">Feed</label>
       <select id="feed" required aria-describedby="feed-info"></select>
       <p class="hint" id="feed-info" aria-live="polite"></p>
+      <div class="two book-options" hidden>
+        <div><label for="depth">Depth per side</label><select id="depth"></select></div>
+        <div><label for="update-ms">Update interval</label><select id="update-ms"></select></div>
+      </div>
       <div class="two">
         <div><label for="interval">Window (minutes)</label><input required id="interval" type="number" min="1" max="1440" step="1" list="windows" value="15"><datalist id="windows"><option>1</option><option>5</option><option>15</option><option>30</option><option>60</option><option>240</option><option>1440</option></datalist></div>
         <div><label for="retention">Retention (hours)</label><input required id="retention" type="number" min="1" max="720" step="1" value="48"></div>

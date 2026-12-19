@@ -13,7 +13,6 @@ use tokio::time::sleep_until;
 
 const ORDER_BOOK: &str = "https://api.bybit.com/v5/market/orderbook";
 const TICKERS: &str = "https://api.bybit.com/v5/market/tickers";
-const DEPTH: usize = 5;
 
 #[derive(Deserialize)]
 struct Book {
@@ -43,11 +42,11 @@ struct Ticker {
     next_funding_time: Option<String>,
 }
 
-fn order_book(bytes: &[u8], wire: &str, received_ms: u64) -> Result<Observation> {
+fn order_book(bytes: &[u8], wire: &str, depth: usize, received_ms: u64) -> Result<Observation> {
     let (book, _) = decode::<Book>(bytes)?;
     ensure!(book.s == wire, "Unexpected Bybit order book symbol");
     ensure!(
-        book.b.len() <= DEPTH && book.a.len() <= DEPTH,
+        book.b.len() <= depth && book.a.len() <= depth,
         "Oversized Bybit order book"
     );
     let matching = book.cts.filter(|&ms| ms != 0).map(epoch_ms).transpose()?;
@@ -114,26 +113,33 @@ impl Bybit {
         sink: &mut Sink,
     ) -> Result<()> {
         let is_book = config.feed == Feed::OrderBook;
+        let depth = usize::from(config.depth.unwrap_or(5));
         let mut url = reqwest::Url::parse(if is_book { ORDER_BOOK } else { TICKERS })?;
         url.query_pairs_mut()
             .append_pair("category", category(config.market))
             .append_pair("symbol", wire);
         if is_book {
             url.query_pairs_mut()
-                .append_pair("limit", &DEPTH.to_string());
-            return poll(&self.rest, &url, wire, Output::Direct(sink)).await;
+                .append_pair("limit", &depth.to_string());
+            return poll(&self.rest, &url, wire, depth, Output::Direct(sink)).await;
         }
         self.tickers
             .follow(config, wire, sink, |publisher| {
                 let rest = self.rest.clone();
                 let wire = wire.to_owned();
-                async move { poll(&rest, &url, &wire, Output::Ticker(publisher)).await }
+                async move { poll(&rest, &url, &wire, depth, Output::Ticker(publisher)).await }
             })
             .await
     }
 }
 
-async fn poll(rest: &Rest, url: &reqwest::Url, wire: &str, mut output: Output<'_>) -> Result<()> {
+async fn poll(
+    rest: &Rest,
+    url: &reqwest::Url,
+    wire: &str,
+    depth: usize,
+    mut output: Output<'_>,
+) -> Result<()> {
     let mut first = true;
     loop {
         let next = Instant::now() + Duration::from_secs(1);
@@ -143,7 +149,7 @@ async fn poll(rest: &Rest, url: &reqwest::Url, wire: &str, mut output: Output<'_
         ensure!(body.len() <= 64 * 1024, "Oversized Bybit snapshot");
         match &mut output {
             Output::Direct(sink) => {
-                let row = order_book(&body, wire, received_ms)?;
+                let row = order_book(&body, wire, depth, received_ms)?;
                 if first {
                     sink.connected();
                     first = false;

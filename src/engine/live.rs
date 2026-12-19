@@ -47,7 +47,20 @@ impl Cursor {
 #[derive(Clone)]
 pub(crate) struct Frame {
     pub bytes: Bytes,
-    pub record: bool,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Control,
+    Record,
+    Delta,
+}
+
+impl Frame {
+    pub(crate) fn is_record(&self) -> bool {
+        self.kind != Kind::Control
+    }
 }
 
 struct Ring {
@@ -110,13 +123,14 @@ impl Hub {
             )
         })?;
         Ok(Reader {
+            waiting_for_base: after.is_none(),
             cursor,
             ring: bus.ring.clone(),
             changed: bus.changed.subscribe(),
         })
     }
 
-    fn send(&self, size: usize, record: bool, encode: impl FnOnce(&mut Vec<u8>, Cursor)) {
+    fn send(&self, size: usize, kind: Kind, encode: impl FnOnce(&mut Vec<u8>, Cursor)) {
         let Some(bus) = self.0.get() else { return };
         let mut ring = bus.ring.lock().unwrap();
         ring.head.position += 1;
@@ -134,14 +148,14 @@ impl Hub {
             ring.bytes += bytes.len();
             ring.entries.push_back(Frame {
                 bytes: bytes.into(),
-                record,
+                kind,
             });
         }
         drop(ring);
         bus.changed.send_replace(());
     }
 
-    pub fn record(&self, store: &Store) {
+    pub fn record(&self, store: &Store, delta: bool) {
         if self.0.get().is_none() {
             return;
         }
@@ -150,26 +164,30 @@ impl Hub {
             .current_start_ms()
             .expect("accepted row has an open window");
         let line = store.last_line();
-        self.send(line.len(), true, |out, cursor| {
-            write!(
-                out,
-                r#"{{"type":"record","cursor":"{cursor}","window_start_ms":{start},"data":"#
-            )
-            .unwrap();
-            out.extend_from_slice(&line[..line.len() - 1]);
-            out.push(b'}');
-        });
+        self.send(
+            line.len(),
+            if delta { Kind::Delta } else { Kind::Record },
+            |out, cursor| {
+                write!(
+                    out,
+                    r#"{{"type":"record","cursor":"{cursor}","window_start_ms":{start},"data":"#
+                )
+                .unwrap();
+                out.extend_from_slice(&line[..line.len() - 1]);
+                out.push(b'}');
+            },
+        );
     }
 
     pub fn snapshot(&self, start: u64, revised: bool) {
         let change = if revised { "revised" } else { "sealed" };
-        self.send(0, false, |out, cursor| {
+        self.send(0, Kind::Control, |out, cursor| {
             write!(out, r#"{{"type":"snapshot","cursor":"{cursor}","start_ms":{start},"change":"{change}"}}"#).unwrap();
         });
     }
 
     pub fn interrupted(&self) {
-        self.send(0, false, |out, cursor| {
+        self.send(0, Kind::Control, |out, cursor| {
             write!(out, r#"{{"type":"interrupted","cursor":"{cursor}"}}"#).unwrap();
         });
     }
@@ -190,6 +208,7 @@ impl Hub {
 }
 
 pub(crate) struct Reader {
+    waiting_for_base: bool,
     pub cursor: Cursor,
     ring: Arc<Mutex<Ring>>,
     changed: watch::Receiver<()>,
@@ -203,6 +222,14 @@ impl Reader {
                 let offset = ring.offset(self.cursor)?;
                 if let Some(frame) = ring.entries.get(offset) {
                     self.cursor.position += 1;
+                    // A fresh L2 consumer has no baseline. Resume cursors, in
+                    // contrast, acknowledge previously applied book state.
+                    if self.waiting_for_base && frame.kind == Kind::Delta {
+                        continue;
+                    }
+                    if frame.is_record() {
+                        self.waiting_for_base = false;
+                    }
                     return Ok(Some(frame.clone()));
                 }
                 if ring.closed {
@@ -269,7 +296,9 @@ mod tests {
         let mut reader = hub.subscribe(None).unwrap();
         let bytes = include_bytes!("../../tests/data/market-records.json");
         for _ in 0..=MAX_BYTES / bytes.len() {
-            hub.send(bytes.len(), true, |out, _| out.extend_from_slice(bytes));
+            hub.send(bytes.len(), Kind::Record, |out, _| {
+                out.extend_from_slice(bytes)
+            });
         }
         assert!(matches!(reader.next().await, Err("lagged")));
         let ring = reader.ring.lock().unwrap();

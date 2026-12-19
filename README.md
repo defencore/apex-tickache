@@ -1,6 +1,6 @@
 # APEX Tickache
 
-A Rust service for caching trades, order books, liquidation reports, open interest and mark prices from [ten exchanges](#exchanges-and-feeds) on a small VPS. One binary serves a REST API, live NDJSON streams and a browser dashboard. The [hosted dashboard](https://apex.tickache.defencore.com/) connects directly to the API address you select. All market data comes from live public endpoints. No exchange credentials are needed.
+A Rust service for caching trades, order books, best quotes, liquidation reports, open interest and mark prices from [ten exchanges](#exchanges-and-feeds) on a small VPS. One binary serves a REST API, live NDJSON streams and a browser dashboard. The [hosted dashboard](https://apex.tickache.defencore.com/) connects directly to the API address you select. All market data comes from live public endpoints. No exchange credentials are needed.
 
 ## How it works
 
@@ -89,17 +89,55 @@ Order books cover both Spot and Futures. Liquidations, open interest and mark pr
 | KuCoin | `level2Depth5` | Unavailable | REST, about 5 s | `mark.index.price` |
 | MEXC | Spot `limit.depth`, Futures `depth.full` | Unavailable | `ticker` hold volume | `ticker` fair price |
 
-Order books contain **up to five best levels per side**. Each sample stands alone. Changes between samples and deeper levels cannot be reconstructed. Bybit and Hyperliquid polling is paced across streams. The Hyperliquid adapter issues at most eight book requests per second in total. The service caps concurrent open interest streams at 12 for Binance, 5 for BingX and 16 for KuCoin. BingX shares one open interest request per second across streams.
+The table shows the default five-level snapshot channels. [Select a different depth or record changes](#order-book-depth-and-replay) in the stream form. Bybit and Hyperliquid polling is paced across streams. The Hyperliquid adapter issues at most eight book requests per second in total. The service caps concurrent open interest streams at 12 for Binance, 5 for BingX and 16 for KuCoin. BingX shares one open interest request per second across streams.
 
 Liquidations appear only when the exchange reports an event. Empty windows produce no archive. Binance reports at most the largest liquidation order per symbol per second. Bitget reports at most one event per symbol and position side per second. OKX publishes a subset of reports. This data cannot establish a complete count. The dashboard shows **Waiting** during quiet periods. Order books, liquidations, mark prices and open interest are observations. The service never invents historical observations between samples.
 
 For source details see [Binance liquidation snapshots](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/market), [Bybit liquidations](https://bybit-exchange.github.io/docs/v5/websocket/public/all-liquidation), [Bybit books](https://bybit-exchange.github.io/docs/v5/market/orderbook), [OKX liquidation orders](https://www.okx.com/docs-v5/en/#public-data-websocket-liquidation-orders-channel) and [Hyperliquid book snapshots](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint).
 
+### Order book depth and replay
+
+Choose an exchange, market and pair in **Streams → New stream**. When only the spread matters, choose **Best bid / ask**. A fast native quote feed can publish far more rows than sampled depth. Measure bytes per second before setting retention.
+
+- **Order book** (`order_book`) records independent, best-first snapshots. Existing subscriptions keep five levels per side and their stream IDs.
+- **Order book L2** (`order_book_l2`) records a complete book followed by changes to the selected levels. Each row also includes the resulting best prices and sizes.
+- **Best bid / ask** (`book_ticker`) records just the best prices and sizes with their source metadata. It has no depth or cadence parameters. This is a separate subscription if you need an independent quote stream.
+
+The API publishes the recorder's supported choices under `books[exchange][market][feed]` in `GET /api/v1/exchanges`. `depths` and `update_ms` list allowed values, default first. Omit a setting when its list is empty. A depth is a maximum on each side. An instrument can have fewer orders, including on KuCoin Futures. Limits reflect the selected public channel and the recorder's memory budget.
+
+| Exchange | Snapshot depth, Spot / Futures | L2 depth, Spot / Futures | L2 source | Best quotes |
+| --- | --- | --- | --- | --- |
+| Binance | 5, 10, 20 | 5, 10, 20, 50, 100, 500 | Incremental | Native |
+| Bybit | 5, 10, 20, 50, 100, 200 | 50, 200 | Incremental | Native |
+| OKX | 5 | 400 | Incremental | Native |
+| Bitget | 5 | 50, 200 | Incremental | Native |
+| Gate.io | 5, 10, 20, 50, 100 plus 1 on Futures | Same as snapshots | Snapshot differences | Native |
+| HTX | 5, 10, 20 / 5, 20, 150 | Same as snapshots | Snapshot differences | Native |
+| BingX | 5, 10, 20, 50, 100 | Same as snapshots | Snapshot differences | Derived |
+| Hyperliquid | 5, 10, 20 | Same as snapshots | Snapshot differences | Derived |
+| KuCoin | 5, 50 | Same as snapshots | Snapshot differences | Derived |
+| MEXC | 5, 10, 20 / 5, 10, 20, 50, 200 | Same as snapshots | Snapshot differences | Derived |
+
+A single list applies to both markets. Binance Spot accepts 100 or 1,000 ms and USDⓈ-M accepts 100, 250 or 500 ms. Gate.io Spot accepts 100 or 1,000 ms. Other channels set their cadence upstream. The API returns the effective settings, `book_mode` and stream ID in `GET /api/v1/subscriptions`. Non-default options append `-d{depth}` and then `-u{update_ms}` to the ID. Different settings can run concurrently.
+
+In `incremental` mode, Binance joins a 1,000-level REST seed to buffered WebSocket ranges. The recorder checks Spot update ranges and the Futures previous update ID. Bybit uses the channel update ID, OKX links previous sequence IDs, and Bitget checks previous sequence IDs with an initial overlap allowance. On a failed check the recorder discards the untrusted state and reconnects. The first accepted replacement book has `gap: true` and the affected window is partial. In `snapshot_diff` mode the recorder compares successive complete samples. It cannot observe changes between samples. A `derived` quote uses the best prices and sizes in the same kind of sample. A `native` quote uses a dedicated exchange channel.
+
+#### Replay L2 in a consumer
+
+1. Read files in window order and records in file order. Preserve decimal strings and use exact decimal price keys. The first row of each nonempty file is a post-update `kind: "snapshot"`. Replace both sides entirely on every snapshot.
+2. For a `kind: "delta"`, set each listed price to its **absolute** quantity. Zero deletes that price. Leave unlisted prices unchanged. Process the entire row before reading the result. The recorder includes removals for prices leaving the selected depth and inserts newly visible levels. An empty side means no changes on that side.
+3. Check the highest bid and lowest ask against `best_bid`, `best_ask`, `best_bid_qty` and `best_ask_qty`. Read `quantity_unit` before interpreting size. Native IDs may repeat or jump. The recorder keeps the venue's last update ID where available.
+4. On `interrupted`, loss of a live cursor or `gap: true`, discard previous state. A new snapshot restores the current book. **Changes during the outage remain unknown.** No levels are generated for intervals with no source data.
+
+Snapshot reasons are `sync` for initialization, `resync` for a restart or reconnect with previous data, `reset` for a new upstream snapshot, `window` for rotation and `checkpoint` for a periodic or reader-requested snapshot. A running book gets a checkpoint on the next update after 60 seconds. Connecting to `/live` without `after` requests an earlier checkpoint and waits for a snapshot as the first L2 record. Requests coalesce, with a one-second minimum between reader-triggered checkpoints. Resume with `after` only when you also have the matching book state. The live envelope `type: "snapshot"` announces a file. Only a `type: "record"` envelope contains book levels.
+
+Use `book_sync.sync_state`, `sequence_gaps`, `resync_count` and `checksum_errors` to monitor L2. Checksum verification applies only to feeds supplying a usable checksum. The current incremental adapters use update and sequence IDs. Trade ID gap counts and trade backfills are separate.
+
 ### Browse data schemas
 
 Open [Data schemas](https://apex.tickache.defencore.com/#schemas) or the [local reference](http://127.0.0.1:8787/#schemas) without signing in. The same tab is available after connecting. Choose a stream type, exchange and market to compare a normalized archive row with the public message that produced it. The field table explains source paths, conversions, optional fields and units. **View JSON Schema** shows a copyable schema for one stored row of the selected type across all exchanges.
 
-The [reference captures](web/schemas.json) cover all 70 supported combinations. They were recorded from public production feeds on 2026-12-19 UTC. Each example shows its actual receipt time. The recorder writes one JSON object per line, using schema v1 for trades and aggregates and v2 for other observations. The viewer adds indentation for readability. It keeps original timestamp precision on the exchange side and shows normalized UTC milliseconds on the stored side.
+The [reference captures](web/schemas.json) cover all 110 supported combinations. They were recorded from public production feeds on 2026-12-19 UTC. Each example shows its actual receipt time. Sampled L2 and derived quote examples use recorded snapshots. Native L2 delta examples show the resulting quotes after applying the message to a synchronized book. The recorder writes one JSON object per line, using schema v1 for trades and aggregates and v2 for other observations. The viewer adds indentation for readability. It keeps original timestamp precision on the exchange side and shows normalized UTC milliseconds on the stored side.
 
 The reference uses decoded messages. MEXC Spot Protobuf frames appear as JSON. Notes identify shortened batches, five-level book excerpts and omitted participant identifiers. Copies preserve numeric text, including nanosecond timestamps larger than a JavaScript safe integer. Browsing the reference never starts a subscription or requests cached user data.
 
@@ -151,6 +189,23 @@ tickache_api --json '{
 tickache_api "$API/subscriptions/binance-futures-SOLUSDT-order_book/snapshots"
 ```
 
+The following requests create a 20-level SOLUSDT book at 250 ms and a separate best quote stream. The L2 stream already contains both quotes if its cadence is sufficient.
+
+```sh
+tickache_api --json '{
+  "exchange": "binance", "market": "futures", "symbol": "SOLUSDT",
+  "feed": "order_book_l2", "depth": 20, "update_ms": 250,
+  "interval_minutes": 15, "retention_hours": 48
+}' "$API/subscriptions"
+tickache_api --json '{
+  "exchange": "binance", "market": "futures", "symbol": "SOLUSDT",
+  "feed": "book_ticker", "interval_minutes": 15, "retention_hours": 48
+}' "$API/subscriptions"
+BOOK=binance-futures-SOLUSDT-order_book_l2-d20-u250
+tickache_api --no-buffer "$API/subscriptions/$BOOK/live?limit=5"
+tickache_api --no-buffer "$API/subscriptions/binance-futures-SOLUSDT-book_ticker/live?limit=5"
+```
+
 After the first window closes, download all retained trade windows. Check the gzip file before importing it. A download can be interrupted by expiry, cache deletion or shutdown.
 
 ```sh
@@ -160,7 +215,7 @@ tickache_api --output SOLUSDT.ndjson.gz "$API/subscriptions/$ID/download" &&
 
 | Method and path under `/api/v1` | Effect |
 | --- | --- |
-| `GET /exchanges` | List registered adapters and their supported feeds |
+| `GET /exchanges` | List registered adapters, feeds, book sources, depths and cadences |
 | `GET /pairs?exchange=binance&market=spot` | List tradable pairs for Spot or Futures |
 | `GET /status` | Read CPU, RAM, disk space, [storage limits](#storage-limits), latency and per-stream state |
 | `GET /subscriptions` | List all streams, including paused and suspended ones, with timing and write metrics |
@@ -282,6 +337,8 @@ tickache_api --header "If-Match: \"$SHA256\"" --output "$FILE.part" \
 
 Trade manifests retain `schema_version: 1` with a `trades` preview array. Other manifests use `schema_version: 2` and a `records` preview array. Each new row includes `feed`, `id`, `source_ms`, `event_ms`, and `received_ms`. Unknown IDs and timestamps are null. The source time is the venue's data timestamp or the message timestamp when that is the only time supplied. Bybit REST tickers use the response timestamp. Binance Spot partial books and Hyperliquid asset contexts provide no source time. Separate publication time appears in `event_ms` when available.
 
+- `book_ticker` stores `best_bid`, `best_ask`, `best_bid_qty`, `best_ask_qty` and `quantity_unit`. Binance Spot omits source time on this channel.
+- `order_book_l2` adds the projected sides, `depth` and `kind` to those quote fields. See [replay instructions](#replay-l2-in-a-consumer).
 - `order_book` has `bids` and `asks` arrays of decimal-string pairs `[price, quantity]`, best first. Native update IDs can repeat or jump. A repeated snapshot is a new observation.
 - `liquidations` uses `side` for the liquidation order direction. The adapter inverts the closed-position side on Bybit and Bitget. The `price_type` is `order` for Binance and Gate.io, `bankruptcy` for Bybit and HTX, `liquidation_mark` for OKX and `liquidation` for Bitget. Binance preserves original `quantity`, optional `average_price` and `filled_quantity`. Bybit reports the executed quantity.
 - `open_interest` contains the exchange's decimal-string position size. Gate.io preserves the ticker's `total_size` across both sides. BingX supplies no unit, so the record carries `quantity_unit: "unspecified"`.
@@ -390,7 +447,7 @@ curl -i -X OPTIONS http://127.0.0.1:8787/api/v1/status \
 
 ## Operations and performance
 
-The async runtime uses two worker threads. Each saved subscription has an independent disk writer and a bounded queue of 2,048 messages. A full queue slows the producer. Process CPU counts 100% per occupied logical core. Host CPU is measured across cores.
+The async runtime uses two worker threads. Each saved subscription has an independent disk writer and a bounded queue. It holds 2,048 messages by default, 128 at depths 20–99 and 32 at depths of 100 or more. Status exposes `queue_capacity` and `queue_depth`. A full queue slows the producer. Process CPU counts 100% per occupied logical core. Host CPU is measured across cores.
 
 On Bitget, Gate.io, MEXC and Bybit, Mark Price and Open Interest on the same instrument share a ticker source. The first reader starts the connection or polling loop and the last reader releases it. Each subscriber receives the original timestamps and has an independent 32-update buffer. A reader that falls behind reconnects and reports the interruption. Pausing one stream leaves the other running.
 
@@ -473,7 +530,7 @@ Open **Streams → Manage → Performance and data quality**. The panel refreshe
 
 For market records, the API uses `last_source_ms`, `since_source_ms`, `source_age_ms` and `source_age_p999_ms` in place of their trade equivalents. **No timestamp** means only local receipt and queue measurements are available. Source age can reflect exchange publication cadence and snapshot age even on a fast connection.
 
-The `receipt_interval_ms` distribution and `max_receipt_interval_ms` show the spacing of consecutive receipts, including batches with zero spacing. A long interval can reflect a quiet market. For order books, `quality.order_book` counts unordered levels, locked or crossed best prices, missing sides, repeated source timestamps and source time regressions. The service retains the original levels. These diagnostics do not assume consecutive exchange update IDs or synthesize missing data.
+The `receipt_interval_ms` distribution and `max_receipt_interval_ms` show the spacing of consecutive receipts, including batches with zero spacing. A long interval can reflect a quiet market. For order books, `quality.order_book` counts unordered levels, locked or crossed best prices, missing sides, repeated source timestamps and source time regressions. Independent snapshots preserve the received levels. L2 and best quote checks use the resulting best prices. Sequence diagnostics are reported separately in `book_sync`.
 
 **The 2 ms p99.9 target measures local admission latency.** Timing begins when a complete WebSocket message or REST response body is available and ends when the decoded row enters the writer queue, including any queue wait. A REST page shares one starting timestamp. `receive_p999_ms` covers accepted rows since startup, in milliseconds with up to three decimal places. `trade_age_p999_ms` estimates receipt time minus exchange trade time and includes polling, network delay and clock skew. Keep the server clock synchronized. Neither metric measures durable publication time.
 
@@ -488,6 +545,9 @@ node --check web/schemas.js
 # Live integration checks for Bitget, BingX, Gate.io, HTX, KuCoin and MEXC
 cargo test --release --locked --test service live_public_ -- --ignored --test-threads=6
 
+# Rebuild L2 across UTC windows and check quotes on both markets of all ten venues
+cargo test --release --locked --test service live_depth_ -- --ignored --test-threads=5
+
 # Live exchange checks, including UTC rotation, previews and gzip downloads
 cargo test --release --locked --test service -- --include-ignored --test-threads=3
 
@@ -495,7 +555,7 @@ cargo test --release --locked --test service -- --include-ignored --test-threads
 cargo test --release --locked --bin apex-tickache -- --ignored --test-threads=1
 ```
 
-Offline tests use [recorded production data](tests/data/README.md). Network tests use temporary data directories and need access to the public endpoints. The service tests also bind private loopback listeners. The `live_public_` checks subscribe to every advertised feed on both markets and wait for a UTC minute boundary. Liquidation archives are checked only when events arrive. Replace `live_public_` with a single test name such as `live_public_gate` to isolate one exchange.
+Offline tests use [recorded production data](tests/data/README.md). Network tests use temporary data directories and need access to the public endpoints. The service tests also bind private loopback listeners. The `live_public_` checks exercise standard feeds on both markets. The `live_depth_` checks cover selectable snapshots, L2 and best quotes, including a private recorder restart. Liquidation archives are checked only when events arrive. Replace `live_public_` with a single test name such as `live_public_gate` to isolate one exchange.
 
 A 62-second release check on macOS used 12 BTCUSDT streams across Binance and Bybit, four live readers and 12 verified archive downloads. With compact snapshots and LZ4 journals, 3,811 records reached the queues at a local p99.9 of 0.068 ms. Peak sampled process memory was 29.3 MiB and the largest observed queue depth was 73 out of 2,048. This run measured local admission under that particular workload.
 

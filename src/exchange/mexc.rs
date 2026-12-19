@@ -62,7 +62,12 @@ impl Mexc {
         };
         cache
             .load(async {
-                let body = self.get(url).await?;
+                // The contract catalog can exceed the short trade-history
+                // timeout. Request gzip and allow one paced transport retry.
+                let body = self
+                    .client
+                    .get_catalog(url, &self.next_rest, Duration::from_millis(150))
+                    .await?;
                 tokio::task::spawn_blocking(move || match market {
                     Market::Spot => spot::pairs(&body),
                     Market::Futures => futures::pairs(&body),
@@ -169,11 +174,12 @@ impl SocketStream for Mexc {
         mut output: Output<'_>,
     ) -> Result<()> {
         let feed = config.feed;
+        let depth = config.depth.unwrap_or(5);
         let (url, channel, request, ping) = match config.market {
             Market::Spot => {
                 let topic = match feed {
                     Feed::Trades => format!("spot@public.aggre.deals.v3.api.pb@50ms@{wire}"),
-                    Feed::OrderBook => format!("spot@public.limit.depth.v3.api.pb@{wire}@5"),
+                    Feed::OrderBook => format!("spot@public.limit.depth.v3.api.pb@{wire}@{depth}"),
                     _ => bail!("Unsupported MEXC Spot feed"),
                 };
                 let request = json!({"method":"SUBSCRIPTION","params":[topic]});
@@ -187,7 +193,7 @@ impl SocketStream for Mexc {
             Market::Futures => {
                 let (topic, param) = match feed {
                     Feed::Trades => ("deal", json!({"symbol":wire})),
-                    Feed::OrderBook => ("depth.full", json!({"symbol":wire,"limit":5})),
+                    Feed::OrderBook => ("depth.full", json!({"symbol":wire,"limit":depth})),
                     Feed::MarkPrice | Feed::OpenInterest => ("ticker", json!({"symbol":wire})),
                     _ => bail!("Unsupported MEXC perpetual feed"),
                 };
@@ -258,7 +264,7 @@ impl SocketStream for Mexc {
                     }
                     if frame.channel.strip_prefix("push.") == Some(&channel) && connected {
                         frame
-                            .publish(&wire, feed, received, received_ms, &mut output)
+                            .publish(&wire, config, received, received_ms, &mut output)
                             .await?;
                         continue;
                     }

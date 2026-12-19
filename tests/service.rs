@@ -1,4 +1,7 @@
 //! Black-box checks against a private, temporary service and data directory.
+#[path = "service/depth.rs"]
+mod depth;
+
 use anyhow::{Result, bail, ensure};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
@@ -1253,6 +1256,24 @@ fn observation_payload(row: &Value, stream: &Value) {
     let venue = stream["exchange"].as_str().unwrap();
     let market = stream["market"].as_str().unwrap();
     let feed = stream["feed"].as_str().unwrap();
+    if matches!(feed, "book_ticker" | "order_book_l2") {
+        for key in ["best_bid", "best_ask", "best_bid_qty", "best_ask_qty"] {
+            decimal(&row[key]);
+        }
+        assert_eq!(
+            row["quantity_unit"],
+            if in_contracts(venue, market) {
+                "contracts"
+            } else {
+                "base"
+            }
+        );
+        if feed == "order_book_l2" {
+            assert_eq!(row["depth"], stream["depth"]);
+            assert!(matches!(row["kind"].as_str(), Some("snapshot" | "delta")));
+        }
+        return;
+    }
     match (venue, market, feed) {
         ("binance" | "bybit", _, "order_book") => assert!(row["id"].is_u64()),
         ("okx", _, "order_book") => assert!(row["id"].is_null() || row["id"].is_u64()),
@@ -1282,7 +1303,8 @@ fn observation_payload(row: &Value, stream: &Value) {
         "order_book" => {
             for side in ["bids", "asks"] {
                 let levels = row[side].as_array().unwrap();
-                assert!((1..=5).contains(&levels.len()));
+                let depth = stream["depth"].as_u64().unwrap_or(5) as usize;
+                assert!((1..=depth).contains(&levels.len()));
                 for pair in levels.windows(2) {
                     let price = |level: &Value| level[0].as_str().unwrap().parse::<f64>().unwrap();
                     let (a, b) = (price(&pair[0]), price(&pair[1]));
@@ -1488,6 +1510,10 @@ async fn check_public_feeds(exchange: &str) -> Result<()> {
             .as_array()
             .unwrap()
         {
+            // The depth suite checks these by replaying full windows independently.
+            if matches!(feed.as_str(), Some("order_book_l2" | "book_ticker")) {
+                continue;
+            }
             subscriptions.push(subscribe_market(
                 &service,
                 exchange,

@@ -266,13 +266,13 @@ struct Book<'a> {
 }
 
 impl Book<'_> {
-    fn observation(self, market: Market, event: u64, received_ms: u64) -> Result<Observation> {
-        fn levels(rows: Vec<[&RawValue; 2]>) -> Result<Vec<[String; 2]>> {
+    fn observation(self, cfg: &Subscription, event: u64, received_ms: u64) -> Result<Observation> {
+        let levels = |rows: Vec<[&RawValue; 2]>| -> Result<Vec<[String; 2]>> {
             rows.into_iter()
-                .take(5)
+                .take(usize::from(cfg.depth.unwrap_or(5)))
                 .map(|[p, q]| Ok([decimal(p.get())?, decimal(q.get())?]))
                 .collect()
-        }
+        };
         let source = self.ts.map(epoch_ms).transpose()?;
         Ok(Observation {
             id: TradeId::Text(self.sequence.to_string()),
@@ -282,7 +282,7 @@ impl Book<'_> {
             data: MarketData::OrderBook {
                 bids: levels(self.bids)?,
                 asks: levels(self.asks)?,
-                quantity_unit: if market == Market::Spot {
+                quantity_unit: if cfg.market == Market::Spot {
                     "base"
                 } else {
                     "contracts"
@@ -291,6 +291,65 @@ impl Book<'_> {
             },
         })
     }
+}
+
+fn quote(
+    market: Market,
+    wire: &str,
+    tick: &str,
+    event_ms: u64,
+    received_ms: u64,
+) -> Result<Observation> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Spot<'a> {
+        symbol: &'a str,
+        seq_id: u64,
+        quote_time: u64,
+        #[serde(borrow)]
+        bid: &'a RawValue,
+        ask: &'a RawValue,
+        bid_size: &'a RawValue,
+        ask_size: &'a RawValue,
+    }
+    #[derive(Deserialize)]
+    struct Swap<'a> {
+        mrid: u64,
+        ts: u64,
+        #[serde(borrow)]
+        bid: [&'a RawValue; 2],
+        ask: [&'a RawValue; 2],
+    }
+    let (id, time, bid, ask, unit) = match market {
+        Market::Spot => {
+            let row: Spot<'_> = serde_json::from_str(tick)?;
+            ensure!(row.symbol == wire, "Unexpected HTX book ticker symbol");
+            (
+                row.seq_id,
+                row.quote_time,
+                [row.bid, row.bid_size],
+                [row.ask, row.ask_size],
+                "base",
+            )
+        }
+        Market::Futures => {
+            let row: Swap<'_> = serde_json::from_str(tick)?;
+            (row.mrid, row.ts, row.bid, row.ask, "contracts")
+        }
+    };
+    Ok(Observation {
+        id: TradeId::Text(id.to_string()),
+        source_ms: Some(epoch_ms(time)?),
+        event_ms: Some(event_ms),
+        received_ms,
+        data: MarketData::BookTicker {
+            best_bid: decimal(bid[0].get())?,
+            best_ask: decimal(ask[0].get())?,
+            best_bid_qty: decimal(bid[1].get())?,
+            best_ask_qty: decimal(ask[1].get())?,
+            quantity_unit: unit.into(),
+        },
+    })
 }
 
 #[derive(Deserialize)]
@@ -371,8 +430,17 @@ impl Exchange for Htx {
         let (url, topic) = match (cfg.market, cfg.feed) {
             (Market::Spot, Feed::Trades) => (SPOT_WS, format!("market.{wire}.trade.detail")),
             (Market::Futures, Feed::Trades) => (SWAP_WS, format!("market.{wire}.trade.detail")),
-            (Market::Spot, Feed::OrderBook) => (SPOT_WS, format!("market.{wire}.mbp.refresh.5")),
-            (Market::Futures, Feed::OrderBook) => (SWAP_WS, format!("market.{wire}.depth.step6")),
+            (Market::Spot, Feed::BookTicker) => (SPOT_WS, format!("market.{wire}.bbo")),
+            (Market::Futures, Feed::BookTicker) => (SWAP_WS, format!("market.{wire}.bbo")),
+            (Market::Spot, Feed::OrderBook) => (
+                SPOT_WS,
+                format!("market.{wire}.mbp.refresh.{}", cfg.depth.unwrap_or(5)),
+            ),
+            (Market::Futures, Feed::OrderBook) => {
+                // Only step6 (short book) and step0 (150) preserve raw prices.
+                let step = if cfg.depth == Some(150) { 0 } else { 6 };
+                (SWAP_WS, format!("market.{wire}.depth.step{step}"))
+            }
             (Market::Futures, Feed::MarkPrice) => {
                 (INDEX_WS, format!("market.{wire}.mark_price.1min"))
             }
@@ -508,8 +576,15 @@ impl Exchange for Htx {
                 }
                 Feed::OrderBook => {
                     let book: Book<'_> = serde_json::from_str(tick)?;
-                    sink.observe(book.observation(cfg.market, event, received_ms)?, received)
+                    sink.observe(book.observation(cfg, event, received_ms)?, received)
                         .await?;
+                }
+                Feed::BookTicker => {
+                    sink.observe(
+                        quote(cfg.market, &wire, tick, event, received_ms)?,
+                        received,
+                    )
+                    .await?;
                 }
                 Feed::MarkPrice => {
                     #[derive(Deserialize)]

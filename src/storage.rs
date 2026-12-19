@@ -35,7 +35,9 @@ const BATCH: usize = 8 * 1024;
 const ACTIVE_RANGES: usize = 64;
 const ARCHIVE: &str = "trades.jsonl.gz";
 const META: &str = "snapshot.json";
-const MAX_ROW: usize = 64 * 1024;
+// A complete 500-level replacement can evict 1000 prices and add 1000
+// [price, quantity] pairs. This stays below the live ring's single-frame limit.
+pub(crate) const MAX_ROW: usize = 224 * 1024;
 
 pub fn snapshot_path(dir: &Path, start_ms: u64) -> PathBuf {
     dir.join(start_ms.to_string()).join(ARCHIVE)
@@ -501,6 +503,7 @@ impl Store {
             ensure!(self.line.len() <= MAX_ROW, "oversized record");
         }
         if self.active.is_none() {
+            ensure!(!row.is_book_delta(), "L2 window must start with a snapshot");
             self.active = Some(Window::begin(
                 &self.dir,
                 start,
@@ -520,7 +523,12 @@ impl Store {
         active.write(row.id(), missing, &self.line, replay, resume.as_ref())?;
         let source = match row {
             Record::Trade(t) => Some(t.trade_ms),
-            Record::Observation(o) => o.source_ms,
+            Record::Observation(o) => {
+                if let crate::model::MarketData::OrderBookL2 { gap: true, .. } = &o.data {
+                    active.stats.partial = true;
+                }
+                o.source_ms
+            }
         };
         if let Some(ms) = source {
             active.stats.note_source(ms);

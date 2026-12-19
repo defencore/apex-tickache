@@ -54,8 +54,20 @@ const exchanges = new Map([
 ]);
 const exchangeName = exchange => exchanges.get(exchange)?.name ?? capitalize(exchange);
 const marketName = (exchange, market) => market === "futures" ? exchanges.get(exchange)?.futures ?? "Futures" : capitalize(market);
-const feedName = feed => feed === "agg_trades" ? "Aggregate trades" : capitalize(feed.replaceAll("_", " "));
-const streamName = s => [s.symbol, exchangeName(s.exchange), marketName(s.exchange, s.market), feedName(s.feed)].join(" · ");
+function feedName(feed) {
+  if (feed === "agg_trades") return "Aggregate trades";
+  if (feed === "order_book_l2") return "Order book L2";
+  if (feed === "book_ticker") return "Best bid / ask";
+  return capitalize(feed.replaceAll("_", " "));
+}
+const bookOptions = (exchange, market, feed) => session?.books?.[exchange]?.[market]?.[feed];
+function bookLabel(s) {
+  const options = bookOptions(s.exchange, s.market, s.feed);
+  const depth = s.depth ?? options?.depths?.[0];
+  const speed = s.update_ms ?? options?.update_ms?.[0];
+  return [depth && counted(depth, "level"), speed && speed + " ms"].filter(Boolean).join(" · ");
+}
+const streamName = s => [s.symbol, exchangeName(s.exchange), marketName(s.exchange, s.market), feedName(s.feed), bookLabel(s)].filter(Boolean).join(" · ");
 const isTradeFeed = feed => feed === "trades" || feed === "agg_trades";
 // Older servers advertised recovery only for Binance trade streams.
 const recoveryMode = s => s.recovery_mode ?? (s.exchange === "binance" && isTradeFeed(s.feed) ? "sequential" : "none");
@@ -94,6 +106,33 @@ function configureFeedPicker(exchange, market, picker, preferred) {
   picker.replaceChildren(...feeds.map(feed => new Option(feedName(feed), feed)));
   if (feeds.includes(preferred)) picker.value = preferred;
   picker.disabled = feeds.length <= 1;
+}
+
+// Both subscription entry points use the defaults and valid choices from
+// this server. Older servers provide no book settings.
+function bookPickers(depth, speed) {
+  const group = depth.closest(".book-options");
+  function choose(node, options = [], label, value) {
+    node.replaceChildren(...options.map(n => new Option(label(n), n)));
+    if (options.includes(value)) node.value = String(value);
+    node.parentElement.hidden = !options.length;
+    node.disabled = options.length <= 1;
+  }
+  function configure(exchange, market, feed, saved) {
+    const options = bookOptions(exchange, market, feed);
+    choose(depth, options?.depths, n => counted(n, "level"), saved?.depth);
+    choose(speed, options?.update_ms, n => n + " ms", saved?.update_ms);
+    group.hidden = !depth.value && !speed.value;
+    // Changing either setting can create a different stream ID.
+    if (saved) depth.disabled = speed.disabled = true;
+  }
+  function values() {
+    return {
+      ...(depth.value && {depth: Number(depth.value)}),
+      ...(speed.value && {update_ms: Number(speed.value)}),
+    };
+  }
+  return {configure, values};
 }
 function bytes(value) {
   if (value == null) return "—";
@@ -224,6 +263,7 @@ $("#connect").onsubmit = async event => {
     const [status, catalog] = await Promise.all([request("/status"), request("/exchanges")]);
     if (!Array.isArray(catalog?.exchanges)) throw new Error("Exchange catalog unavailable.");
     session.feeds = feedCatalog(catalog);
+    session.books = catalog.books;
     if (!session.feeds.size) throw new Error("No exchange feeds available.");
     $("#exchange").replaceChildren(...Array.from(session.feeds.keys(), name => new Option(exchangeName(name), name)));
     if (!Array.isArray(status?.subscriptions)) throw new Error("This address did not return Tickache service data.");
@@ -439,14 +479,17 @@ function renderStreams() {
   }
   const rows = visible.map(s => {
     const status = element("div", "", element("span", "dot " + s.state, capitalize(s.state)));
+    const book = bookLabel(s);
     if (s.integrity?.quarantined_windows) status.append(element("span", "sub failed", number(s.integrity.quarantined_windows) + " quarantined"));
     else if (s.last_error) status.append(element("span", "sub failed", "See details"));
-    else if ((hasSequence(s) && s.gaps) || incompleteCheck(s) || s.recovery?.last_error || s.late_rows) status.append(element("span", "sub caution", "Check coverage"));
+    else if (s.book_sync?.sync_state === "syncing") status.append(element("span", "sub", "Syncing book"));
+    else if ((hasSequence(s) && s.gaps) || incompleteCheck(s) || s.recovery?.last_error || s.late_rows ||
+        s.book_sync?.sequence_gaps || s.book_sync?.checksum_errors) status.append(element("span", "sub caution", "Check coverage"));
     else if (s.pending_checks) status.append(element("span", "sub", counted(s.pending_checks, "pending check")));
     else if (s.recovered) status.append(element("span", "sub", number(s.recovered) + " recovered"));
     return [
       element("div", "", element("strong", "", s.symbol), element("span", "sub", exchangeName(s.exchange) + " · " + marketName(s.exchange, s.market))),
-      feedName(s.feed),
+      book ? element("div", "", feedName(s.feed), element("span", "sub", book)) : feedName(s.feed),
       status,
       element("div", "", s.interval_minutes + " min", element("span", "sub", "Keep " + s.retention_hours + " h")),
       element("div", "", bytes(s.cache_bytes), element("span", "sub", counted(s.snapshot_count, "snapshot"))),
@@ -562,13 +605,22 @@ function timingPanel(initial, modal, summary) {
   function update(s) {
     const age = s[source + "_age_p999_ms"];
     totals.replaceChildren(details({
-      "Received": number(s.received), "Queue depth": number(s.queue_depth),
+      "Received": number(s.received), "Queue depth": number(s.queue_depth) + (s.queue_capacity ? " / " + number(s.queue_capacity) : ""),
       "Reconnects": number(s.reconnects), "Late rows": number(s.late_rows),
       "Overall receive p99.9": latency(s.receive_p999_ms),
       ["Overall " + source + " age p99.9"]: age == null ? "—" : number(age) + " ms",
     }));
     const q = s.quality;
     if (!q) throw new Error("Timing data unavailable for this stream.");
+    if (s.book_sync) {
+      const sync = s.book_sync;
+      totals.append(element("h3", "", "Book synchronization"), details({
+        "State": capitalize(sync.sync_state.replaceAll("_", " ")),
+        "Resynchronizations": number(sync.resync_count),
+        "Sequence gaps": number(sync.sequence_gaps),
+        "Checksum errors": number(sync.checksum_errors),
+      }), element("p", "hint", "Checks depend on the exchange feed. A fresh snapshot restores the current book. Changes during an interruption remain unknown."));
+    }
     const book = q.order_book;
     if (book) {
       totals.append(element("h3", "", "Order book checks"), details({
@@ -724,8 +776,9 @@ function streamDetail(s) {
 
 let symbols = [];
 let pairRequest = 0;
-function config({exchange, market, symbol, feed, interval_minutes, retention_hours}) {
-  return {exchange, market, symbol, feed, interval_minutes, retention_hours};
+const bookSettings = bookPickers($("#depth"), $("#update-ms"));
+function config({exchange, market, symbol, feed, interval_minutes, retention_hours, depth, update_ms}) {
+  return {exchange, market, symbol, feed, interval_minutes, retention_hours, depth, update_ms};
 }
 function normalize(value) {
   return value.toUpperCase().replace(/[-/_\s]/g, "");
@@ -760,10 +813,11 @@ function filterPairs() {
   }));
   $("#pairs").scrollTop = 0;
 }
-function configureFeeds(preferred) {
+function configureFeeds(preferred, saved) {
   const exchange = $("#exchange").value;
   configureMarket(exchange, $("#market"));
   configureFeedPicker(exchange, $("#market").value, $("#feed"), preferred);
+  bookSettings.configure(exchange, $("#market").value, $("#feed").value, saved);
   if ($("#exchange").disabled) $("#feed").disabled = true;
 }
 function feedInfo(exchange, market, feed) {
@@ -774,14 +828,23 @@ function feedInfo(exchange, market, feed) {
     return "Liquidation reports can be sparse or partial. Side refers to the closing order." + detail;
   }
   if (!isTradeFeed(feed)) {
+    const book = bookOptions(exchange, market, feed);
     const notes = {
-      order_book: "Sampled order book with up to five bid and five ask levels. Changes between samples are omitted.",
+      order_book: book ? "Complete samples up to the selected depth per side. Changes between samples are omitted."
+        : "Sampled order book with up to five bid and five ask levels. Changes between samples are omitted.",
+      order_book_l2: (book?.mode === "snapshot_diff"
+        ? "Deltas between sampled books. Changes between samples are omitted."
+        : "Deltas from the exchange’s incremental feed.") + " Each window starts with a snapshot. Includes best bid and ask with sizes.",
+      book_ticker: book?.mode === "native" ? "Best bid and ask with sizes from the exchange’s quote stream."
+        : "Best bid and ask with sizes from each sampled book. Changes between samples are omitted.",
       mark_price: "Mark price with index price and funding details when available.",
       open_interest: "Outstanding position size for the instrument at each sample.",
     };
     const hints = [notes[feed] ?? feedName(feed)];
-    if (exchange === "bybit" || (exchange === "hyperliquid" && feed === "order_book")) hints.push("REST polling about once a second.");
-    if (exchange === "bybit" && feed !== "order_book") hints.push("Source time is the exchange response time.");
+    const sampledBook = feed === "order_book" || ["snapshot_diff", "derived"].includes(book?.mode);
+    const bybitTicker = exchange === "bybit" && ["mark_price", "open_interest"].includes(feed);
+    if (bybitTicker || (sampledBook && ["bybit", "hyperliquid"].includes(exchange))) hints.push("REST polling about once a second.");
+    if (bybitTicker) hints.push("Source time is the exchange response time.");
     if (feed === "open_interest") {
       if (["binance", "bingx", "htx", "kucoin"].includes(exchange)) hints.push("REST polling about every five seconds.");
       if (exchange === "bingx") hints.push("BingX returns this amount without a unit.");
@@ -789,7 +852,7 @@ function feedInfo(exchange, market, feed) {
     }
     if (exchange === "htx" && feed === "mark_price") hints.push("Uses the latest close of the live one-minute mark price candle.");
     if ((exchange === "hyperliquid" && ["mark_price", "open_interest"].includes(feed)) ||
-        (exchange === "binance" && market === "spot" && feed === "order_book")) {
+        (exchange === "binance" && market === "spot" && ["order_book", "book_ticker"].includes(feed))) {
       hints.push("Only local receipt time is available.");
     }
     return hints.join(" ") + (feed === "mark_price" ? "" : sizeNote);
@@ -818,7 +881,9 @@ function estimate() {
   const exchange = $("#exchange").value;
   const feed = $("#feed").value;
   $("#settings .primary").disabled = !!invalid || !supportsFeed(exchange, $("#market").value, feed) || !symbols.includes(normalize($("#pair").value));
-  $("#feed-info").textContent = feedInfo(exchange, $("#market").value, feed);
+  const locked = $("#exchange").disabled && !$("#settings .book-options").hidden;
+  $("#feed-info").textContent = feedInfo(exchange, $("#market").value, feed) +
+    (locked ? " Choose New stream to use different book settings." : "");
 }
 async function loadPairs() {
   const id = ++pairRequest;
@@ -857,7 +922,7 @@ function subscription(s) {
     $("#interval").value = s.interval_minutes;
     $("#retention").value = s.retention_hours;
   }
-  configureFeeds(s?.feed ?? "trades");
+  configureFeeds(s?.feed ?? "trades", s);
   $("#interval").disabled = !!s && !!(s.snapshot_count || s.current_rows);
   $("#interval").title = $("#interval").disabled ? "Clear cached data to change the window." : "";
   $("#browse").hidden = !!s;
@@ -876,7 +941,11 @@ $("#pair").oninput = () => {
   if ($("#pair").value) browsePairs(true);
   else { browsePairs(false); filterPairs(); }
 };
-for (const field of ["feed", "interval", "retention"]) $("#" + field).oninput = estimate;
+$("#feed").oninput = () => {
+  bookSettings.configure($("#exchange").value, $("#market").value, $("#feed").value);
+  estimate();
+};
+for (const field of ["interval", "retention"]) $("#" + field).oninput = estimate;
 $("#settings").onsubmit = async event => {
   event.preventDefault();
   const submit = $("#settings .primary");
@@ -888,6 +957,7 @@ $("#settings").onsubmit = async event => {
       market: $("#market").value,
       symbol: normalize($("#pair").value),
       feed: $("#feed").value,
+      ...bookSettings.values(),
       interval_minutes: Number($("#interval").value),
       retention_hours: Number($("#retention").value),
     };
@@ -1004,32 +1074,70 @@ function quantityUnit(unit) {
   return unit === "unspecified" ? "(unit unspecified)" : unit;
 }
 
+// Rebuild only the preview prefix. Use exact decimal prices as keys so a
+// change in padding matches the same level, even beyond Number precision.
+function replayBook(records, end) {
+  const bids = new Map();
+  const asks = new Map();
+  function apply(side, changes) {
+    for (const level of changes) {
+      const [whole, fraction = ""] = level[0].split(".");
+      const key = whole.padStart(64, "0") + fraction.replace(/0+$/, "");
+      if (/^0+(\.0+)?$/.test(level[1])) side.delete(key);
+      else side.set(key, level);
+    }
+  }
+  let start = end;
+  while (start >= 0 && records[start].kind !== "snapshot") start--;
+  if (start < 0) return null;
+  for (let i = start; i <= end; i++) {
+    const row = records[i];
+    if (i !== start && (row.gap || row.kind !== "delta")) return null;
+    apply(bids, row.bids);
+    apply(asks, row.asks);
+  }
+  return {
+    bids: [...bids.keys()].sort().reverse().map(key => bids.get(key)),
+    asks: [...asks.keys()].sort().map(key => asks.get(key)),
+  };
+}
+
 function bookPreview(records) {
   const picker = element("select");
   picker.id = "book-sample";
-  const label = element("label", "", "Sample by receipt time (UTC)");
+  const label = element("label", "", "Book by receipt time (UTC)");
   label.htmlFor = picker.id;
   for (const [index, item] of records.entries()) {
-    picker.add(new Option((index + 1) + " · " + preciseStamp(item.received_ms), String(index)));
+    const kind = item.kind && capitalize(item.kind) + (item.reason ? " · " + item.reason : "");
+    picker.add(new Option([index + 1, preciseStamp(item.received_ms), kind].filter(Boolean).join(" · "), String(index)));
   }
   const book = element("div", "book");
   function show() {
     const item = records[picker.selectedIndex];
-    const size = Math.max(item.bids.length, item.asks.length);
+    const state = item.kind ? replayBook(records, picker.selectedIndex) : item;
+    if (!state) {
+      book.replaceChildren(element("p", "caution", "A new snapshot is needed before these deltas can be replayed."));
+      return;
+    }
+    const size = Math.max(state.bids.length, state.asks.length);
     const rows = Array.from({length: size}, (_, index) => {
-      const [bid, bidSize] = item.bids[index] ?? [];
-      const [ask, askSize] = item.asks[index] ?? [];
+      const [bid, bidSize] = state.bids[index] ?? [];
+      const [ask, askSize] = state.asks[index] ?? [];
       return [index + 1, bid ?? "—", bidSize ?? "—", ask ?? "—", askSize ?? "—"];
     });
     const levels = table(["Level", "Bid price", "Bid size", "Ask price", "Ask size"], rows, false);
     levels.tabIndex = 0;
-    levels.setAttribute("aria-label", "Sampled order book levels");
+    levels.setAttribute("aria-label", "Order book levels");
     book.replaceChildren(details({
       "Size unit": quantityUnit(item.quantity_unit),
+      ...(item.kind ? {"Best bid": item.best_bid, "Best ask": item.best_ask} : {}),
       ...(item.id != null ? {"Update ID": item.id} : {}),
       ...(item.source_ms != null ? {"Source (UTC)": preciseStamp(item.source_ms)} : {}),
       ...(item.event_ms != null ? {"Event (UTC)": preciseStamp(item.event_ms)} : {}),
-    }), levels);
+    }));
+    if (item.gap) book.append(element("p", "caution", "Fresh snapshot after a reconnect or exchange reset. Changes during the gap are unknown."));
+    if (item.kind === "delta") book.append(element("p", "hint", "Book after applying this delta. View JSON Lines for the recorded changes."));
+    book.append(levels);
   }
   picker.onchange = show;
   show();
@@ -1037,7 +1145,7 @@ function bookPreview(records) {
 }
 
 function recordPreview(feed, records) {
-  if (feed === "order_book") return bookPreview(records);
+  if (feed === "order_book" || feed === "order_book_l2") return bookPreview(records);
   const columns = [];
   function field(title, key, format = value => value, optional = false) {
     if (optional && !records.some(item => item[key] != null)) return;
@@ -1049,7 +1157,13 @@ function recordPreview(feed, records) {
   }
   const quantity = (value, item) => item.quantity_unit ? value + " " + quantityUnit(item.quantity_unit) : value;
   field("Receipt (UTC)", "received_ms", time);
-  if (feed === "liquidations") {
+  if (feed === "book_ticker") {
+    field("Best bid", "best_bid");
+    field("Bid size", "best_bid_qty");
+    field("Best ask", "best_ask");
+    field("Ask size", "best_ask_qty");
+    field("Size unit", "quantity_unit", quantityUnit);
+  } else if (feed === "liquidations") {
     field("Order side", "side", capitalize);
     field("Price", "price");
     field("Price type", "price_type", type => capitalize(type.replaceAll("_", " ")));
@@ -1141,7 +1255,7 @@ $("#period").onsubmit = event => {
 };
 async function download(s, from, to, single) {
   const path = streamPath(s) + (single ? "/snapshots/" + from : "/download?from_ms=" + from + "&to_ms=" + to);
-  const name = [s.exchange, s.market, s.symbol, s.feed, from, to].join("-") + ".ndjson.gz";
+  const name = [s.id, from, to].join("-") + ".ndjson.gz";
   const current = session;
   try {
     const target = window.showSaveFilePicker && await window.showSaveFilePicker({suggestedName: name});

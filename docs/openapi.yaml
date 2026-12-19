@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: APEX Tickache
-  version: 1.5.0
+  version: 1.6.0
   description: |
     The service generates the admin bearer token in the token file on first
     start. An admin can issue a separate reader token in the reader-token file.
@@ -54,11 +54,14 @@ paths:
           description: |
             Select an exchange, then a market in market_feeds to find valid
             subscriptions. The feeds map combines both markets for each exchange.
+            For book feeds, read books[exchange][market][feed]. For each
+            nonempty list, the first value is the default. Leave a setting
+            out of the request when its list is empty.
           content:
             application/json:
               schema:
                 type: object
-                required: [exchanges, feeds, market_feeds]
+                required: [exchanges, feeds, market_feeds, books]
                 properties:
                   exchanges:
                     type: array
@@ -77,50 +80,36 @@ paths:
                       properties:
                         spot: {$ref: '#/components/schemas/FeedList'}
                         futures: {$ref: '#/components/schemas/FeedList'}
-              example:
-                exchanges: [binance, bingx, bitget, bybit, gate, htx, hyperliquid, kucoin, mexc, okx]
-                feeds:
-                  binance: [trades, agg_trades, order_book, liquidations, open_interest, mark_price]
-                  bingx: [trades, order_book, open_interest, mark_price]
-                  bitget: [trades, order_book, liquidations, open_interest, mark_price]
-                  bybit: [trades, order_book, liquidations, open_interest, mark_price]
-                  gate: [trades, order_book, liquidations, open_interest, mark_price]
-                  htx: [trades, order_book, liquidations, open_interest, mark_price]
-                  hyperliquid: [trades, order_book, open_interest, mark_price]
-                  kucoin: [trades, order_book, open_interest, mark_price]
-                  mexc: [trades, order_book, open_interest, mark_price]
-                  okx: [trades, agg_trades, order_book, liquidations, open_interest, mark_price]
-                market_feeds:
-                  binance:
-                    spot: [trades, agg_trades, order_book]
-                    futures: [trades, agg_trades, order_book, liquidations, open_interest, mark_price]
-                  bingx:
-                    spot: [trades, order_book]
-                    futures: [trades, order_book, open_interest, mark_price]
-                  bitget:
-                    spot: [trades, order_book]
-                    futures: [trades, order_book, liquidations, open_interest, mark_price]
-                  bybit:
-                    spot: [trades, order_book]
-                    futures: [trades, order_book, liquidations, open_interest, mark_price]
-                  gate:
-                    spot: [trades, order_book]
-                    futures: [trades, order_book, liquidations, open_interest, mark_price]
-                  htx:
-                    spot: [trades, order_book]
-                    futures: [trades, order_book, liquidations, open_interest, mark_price]
-                  hyperliquid:
-                    spot: [trades, order_book]
-                    futures: [trades, order_book, open_interest, mark_price]
-                  kucoin:
-                    spot: [trades, order_book]
-                    futures: [trades, order_book, open_interest, mark_price]
-                  mexc:
-                    spot: [trades, order_book]
-                    futures: [trades, order_book, open_interest, mark_price]
-                  okx:
-                    spot: [trades, agg_trades, order_book]
-                    futures: [trades, agg_trades, order_book, liquidations, open_interest, mark_price]
+                  books:
+                    type: object
+                    propertyNames: {$ref: '#/components/schemas/Exchange'}
+                    additionalProperties:
+                      type: object
+                      required: [spot, futures]
+                      properties:
+                        spot: {$ref: '#/components/schemas/BookCatalog'}
+                        futures: {$ref: '#/components/schemas/BookCatalog'}
+              examples:
+                binance:
+                  summary: Binance excerpt from the exchange catalog
+                  value:
+                    exchanges: [binance]
+                    feeds:
+                      binance: [trades, agg_trades, order_book, order_book_l2, book_ticker, liquidations, open_interest, mark_price]
+                    market_feeds:
+                      binance:
+                        spot: [trades, agg_trades, order_book, order_book_l2, book_ticker]
+                        futures: [trades, agg_trades, order_book, order_book_l2, book_ticker, liquidations, open_interest, mark_price]
+                    books:
+                      binance:
+                        spot:
+                          order_book: {mode: snapshot, depths: [5, 10, 20], update_ms: [1000, 100]}
+                          order_book_l2: {mode: incremental, depths: [5, 10, 20, 50, 100, 500], update_ms: [100, 1000]}
+                          book_ticker: {mode: native, depths: [], update_ms: []}
+                        futures:
+                          order_book: {mode: snapshot, depths: [5, 10, 20], update_ms: [500, 100, 250]}
+                          order_book_l2: {mode: incremental, depths: [5, 10, 20, 50, 100, 500], update_ms: [100, 250, 500]}
+                          book_ticker: {mode: native, depths: [], update_ms: []}
         '401': {$ref: '#/components/responses/Unauthorized'}
   /api/v1/pairs:
     get:
@@ -169,10 +158,15 @@ paths:
       operationId: subscribe
       summary: Create, resume or reconfigure a stream
       description: |
-        The exchange, market, canonical symbol and feed identify a stream.
+        The exchange, market, canonical symbol, feed and any non-default
+        depth or update_ms identify a stream. Changing the depth or cadence
+        creates a separate subscription. Use GET /api/v1/subscriptions to
+        read the canonical ID and effective settings after subscribing.
         Reposting an active configuration is idempotent. Pause before changing
         settings and clear cached data before changing the interval.
         Select a feed from market_feeds[exchange][market] in GET /api/v1/exchanges.
+        Choose depth and update_ms from books[exchange][market][feed].
+        Unsupported combinations return HTTP 400 before market discovery.
         The service accepts up to 32 saved streams. Enabled open_interest
         subscriptions are limited to 5 on BingX, 12 on Binance and 16 on KuCoin.
         Binance Futures allows 4 enabled trades subscriptions. Hyperliquid
@@ -188,13 +182,15 @@ paths:
               allOf:
                 - {$ref: '#/components/schemas/Configuration'}
               unevaluatedProperties: false
-            example:
-              exchange: binance
-              market: futures
-              symbol: SOLUSDT
-              feed: trades
-              interval_minutes: 15
-              retention_hours: 48
+            examples:
+              trades:
+                value: {exchange: binance, market: futures, symbol: SOLUSDT, feed: trades, interval_minutes: 15, retention_hours: 48}
+              snapshot:
+                value: {exchange: binance, market: spot, symbol: BTCUSDT, feed: order_book, depth: 20, interval_minutes: 15, retention_hours: 48}
+              level2:
+                value: {exchange: binance, market: futures, symbol: SOLUSDT, feed: order_book_l2, depth: 50, update_ms: 250, interval_minutes: 15, retention_hours: 48}
+              bestQuotes:
+                value: {exchange: binance, market: futures, symbol: SOLUSDT, feed: book_ticker, interval_minutes: 15, retention_hours: 48}
       responses:
         '204': {description: Configuration saved and ingestion enabled}
         '400': {$ref: '#/components/responses/BadRequest'}
@@ -248,6 +244,13 @@ paths:
         without after and reconcile retained snapshots. Heartbeats continue
         during a pause or storage suspension. Revocation or rotation of the
         current token, shutdown and forgetting a subscription end the connection.
+        For order_book_l2, start replay at a record whose data.kind is snapshot.
+        Joining without after requests a checkpoint on a real update at
+        least one second after the previous snapshot. Requests may coalesce.
+        A new reader receives a snapshot as its first L2 record. Resume
+        with after only when the matching book state is available.
+        Discard local state on interruption, reset or cursor loss. A type
+        of snapshot announces a sealed or revised file and carries no levels.
       parameters:
         - {$ref: '#/components/parameters/Id'}
         - in: query
@@ -346,8 +349,8 @@ paths:
       summary: Read up to ten rows from the beginning of a published window
       description: |
         Individual and aggregate trade feeds return a trades array. Order books,
-        liquidations, open interest and mark prices return a records array.
-        The decoder reads at most 2 MiB of compressed input and 64 KiB per row.
+        best quotes, liquidations, open interest and mark prices return a records array.
+        The decoder reads at most 2 MiB of compressed input and 224 KiB per row.
       parameters:
         - {$ref: '#/components/parameters/Id'}
         - {$ref: '#/components/parameters/Start'}
@@ -474,7 +477,10 @@ components:
       name: id
       in: path
       required: true
-      description: Exact stream ID returned by listSubscriptions.
+      description: |
+        Exact stream ID returned by listSubscriptions. Non-default book options
+        append -d plus the depth and -u plus the update interval in milliseconds,
+        in that order. Default settings leave the original ID unchanged.
       schema: {type: string}
       example: binance-futures-SOLUSDT-trades
     Start:
@@ -510,6 +516,8 @@ components:
         Gzip attachment with one member per window and one JSON object per line.
         The manifest schema_version selects the row schema. Version 1 contains
         Trade rows and version 2 contains MarketRecord rows.
+        Each order_book_l2 window starts with a complete snapshot. Replay
+        from this first row in file order before filtering to a later time.
       headers:
         Content-Length: {schema: {$ref: '#/components/schemas/UInt'}}
         Content-Disposition: {schema: {type: string}}
@@ -646,13 +654,16 @@ components:
         for example BTCUSDT on KuCoin Futures and BTCUSD on Hyperliquid Futures.
     Feed:
       type: string
-      enum: [trades, agg_trades, order_book, liquidations, open_interest, mark_price]
+      enum: [trades, agg_trades, order_book, order_book_l2, book_ticker, liquidations, open_interest, mark_price]
       description: |
         trades delivers individual fills on all exchanges. Binance USDⓈ-M
         polls recent trades about once a second with a maximum page of 1,000
         fills and may miss IDs during outages or bursts. Other individual
         trade feeds use WebSockets. Binance and OKX also support agg_trades.
-        All exchanges offer order_book on Spot and Futures. Futures markets
+        All exchanges offer independent order_book snapshots, replayable
+        order_book_l2 updates and book_ticker quotes on Spot and Futures.
+        Read books in GET /api/v1/exchanges to identify the data source,
+        supported depths and selectable cadences for each market. Futures markets
         also offer open_interest and mark_price. BingX, HTX and KuCoin poll
         open interest about every five seconds. Binance, Bitget, Bybit,
         Gate.io, HTX and OKX provide liquidations on Futures.
@@ -661,6 +672,81 @@ components:
       minItems: 1
       uniqueItems: true
       items: {$ref: '#/components/schemas/Feed'}
+    BookDepth:
+      type: integer
+      minimum: 1
+      maximum: 500
+      description: Maximum levels per side. Only values in the selected feed's depths list are valid.
+    BookUpdateMs:
+      type: integer
+      minimum: 1
+      description: Requested source cadence in milliseconds. Only values in the selected feed's update_ms list are valid. Actual receipt intervals can vary.
+    BookMode:
+      type: string
+      enum: [snapshot, incremental, snapshot_diff, native, derived]
+      description: |
+        snapshot records each independent book. incremental builds a local
+        book from a venue snapshot and native updates, then publishes changes
+        to the selected levels. snapshot_diff compares consecutive complete
+        samples. Changes between samples cannot be recovered. For book_ticker,
+        native uses an exchange top-of-book feed and derived extracts both
+        quotes from sampled books.
+    BookOptions:
+      type: object
+      required: [mode, depths, update_ms]
+      properties:
+        mode: {$ref: '#/components/schemas/BookMode'}
+        depths:
+          type: array
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/BookDepth'}
+          description: Supported depth values, default first. Empty for book_ticker.
+        update_ms:
+          type: array
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/BookUpdateMs'}
+          description: Selectable cadences, default first. Empty when the source fixes the cadence.
+    BookCatalog:
+      type: object
+      required: [order_book, order_book_l2, book_ticker]
+      properties:
+        order_book:
+          $ref: '#/components/schemas/BookOptions'
+          properties:
+            mode: {const: snapshot}
+            depths: {minItems: 1}
+        order_book_l2:
+          $ref: '#/components/schemas/BookOptions'
+          properties:
+            mode: {enum: [incremental, snapshot_diff]}
+            depths: {minItems: 1}
+        book_ticker:
+          $ref: '#/components/schemas/BookOptions'
+          properties:
+            mode: {enum: [native, derived]}
+            depths: {maxItems: 0}
+            update_ms: {maxItems: 0}
+    BookSync:
+      type: object
+      description: |
+        Runtime order_book_l2 synchronization state. These counters are
+        independent of trade ID recovery. A fresh snapshot restores current
+        depth but cannot recreate intervening updates.
+      required: [sync_state, sequence_gaps, resync_count, checksum_errors]
+      properties:
+        sync_state:
+          type: string
+          enum: [synced, syncing, paused, suspended, failed]
+          description: Synced means the recorder accepted a current book. A sampled feed can still omit intermediate changes.
+        sequence_gaps:
+          $ref: '#/components/schemas/UInt'
+          description: Detected continuity failures requiring a fresh snapshot. Sequence checks depend on the source.
+        resync_count:
+          $ref: '#/components/schemas/UInt'
+          description: Accepted replacement snapshots marked with a gap after a disconnect or reset.
+        checksum_errors:
+          $ref: '#/components/schemas/UInt'
+          description: Failed checksum validations where the venue supplies a supported checksum.
     Configuration:
       type: object
       required: [exchange, market, symbol, feed, interval_minutes, retention_hours]
@@ -672,6 +758,8 @@ components:
           description: Normalized to 2–40 uppercase ASCII letters and digits. Spaces, slashes, underscores and hyphens are stripped.
           examples: [SOLUSDT, sol/usdt]
         feed: {$ref: '#/components/schemas/Feed'}
+        depth: {$ref: '#/components/schemas/BookDepth'}
+        update_ms: {$ref: '#/components/schemas/BookUpdateMs'}
         interval_minutes:
           type: integer
           minimum: 1
@@ -688,7 +776,14 @@ components:
               market: {const: spot}
           then:
             properties:
-              feed: {enum: [trades, agg_trades, order_book]}
+              feed: {enum: [trades, agg_trades, order_book, order_book_l2, book_ticker]}
+        - if:
+            anyOf:
+              - required: [depth]
+              - required: [update_ms]
+          then:
+            properties:
+              feed: {enum: [order_book, order_book_l2]}
         - if:
             properties:
               feed: {const: agg_trades}
@@ -740,7 +835,7 @@ components:
     BookChecks:
       type: object
       description: |
-        Counts of order book snapshots in the rolling quality window. A row
+        Counts of order book and quote observations in the rolling quality window. A row
         can contribute to several counts. The checks preserve every record
         and are independent of the timing assessment.
       required: [unordered, locked, crossed, missing_side, source_repeats, source_regressions]
@@ -816,7 +911,7 @@ components:
           description: Largest signed interval between receipts or null if no pair is available.
         order_book:
           $ref: '#/components/schemas/BookChecks'
-          description: Present only on order book streams.
+          description: Present for order_book, order_book_l2 and book_ticker.
         thresholds: {$ref: '#/components/schemas/QualityThresholds'}
     TradeQuality:
       allOf:
@@ -980,18 +1075,40 @@ components:
     Stream:
       allOf:
         - {$ref: '#/components/schemas/Configuration'}
+        - if:
+            properties:
+              feed: {enum: [order_book, order_book_l2]}
+          then:
+            required: [depth, book_mode]
+        - if:
+            properties:
+              feed: {const: order_book_l2}
+          then:
+            required: [book_sync]
+        - if:
+            properties:
+              feed: {const: book_ticker}
+          then:
+            required: [book_mode]
         - type: object
-          required: [id, state, last_error, last_received_ms, received, receive_p999_ms, queue_depth, current_rows, next_close_ms, snapshot_count, cache_bytes, storage, integrity, gaps, recovered, recovery_mode, recovery, late_rows, reconnects]
+          required: [id, state, last_error, last_received_ms, received, receive_p999_ms, queue_depth, queue_capacity, current_rows, next_close_ms, snapshot_count, cache_bytes, storage, integrity, gaps, recovered, recovery_mode, recovery, late_rows, reconnects]
           properties:
-            id: {type: string, examples: [binance-futures-SOLUSDT-trades]}
+            id: {type: string, examples: [binance-futures-SOLUSDT-trades, binance-futures-SOLUSDT-order_book_l2-d50-u250]}
             exchange: {$ref: '#/components/schemas/Exchange'}
             symbol: {$ref: '#/components/schemas/Symbol'}
+            book_mode: {$ref: '#/components/schemas/BookMode'}
+            book_sync: {$ref: '#/components/schemas/BookSync'}
             state: {type: string, enum: [connecting, live, retrying, paused, suspended, failed]}
             last_error: {type: [string, 'null']}
             last_received_ms: {$ref: '#/components/schemas/NullableUInt'}
             received: {$ref: '#/components/schemas/UInt'}
             receive_p999_ms: {$ref: '#/components/schemas/ReceiveLatency'}
             queue_depth: {type: integer, minimum: 0, maximum: 2048}
+            queue_capacity:
+              type: integer
+              minimum: 1
+              maximum: 2048
+              description: Maximum queued writer commands for this stream. Deep books use smaller queues to bound memory.
             current_rows: {$ref: '#/components/schemas/UInt'}
             next_close_ms: {$ref: '#/components/schemas/UInt'}
             snapshot_count: {$ref: '#/components/schemas/UInt'}
@@ -1110,7 +1227,7 @@ components:
     RowSchemaVersion:
       type: integer
       enum: [1, 2]
-      description: Version 1 covers trades and agg_trades. Version 2 covers order_book, liquidations, open_interest and mark_price.
+      description: Version 1 covers trades and agg_trades. Version 2 covers order_book, order_book_l2, book_ticker, liquidations, open_interest and mark_price.
     Manifest:
       type: object
       required: [schema_version, format, time_basis, selection_basis, snapshots]
@@ -1192,6 +1309,70 @@ components:
       minItems: 2
       maxItems: 2
       items: {$ref: '#/components/schemas/Decimal'}
+    BestQuotes:
+      type: object
+      required: [best_bid, best_ask, best_bid_qty, best_ask_qty, quantity_unit]
+      properties:
+        best_bid: {$ref: '#/components/schemas/Decimal', description: Highest bid price.}
+        best_ask: {$ref: '#/components/schemas/Decimal', description: Lowest ask price.}
+        best_bid_qty: {$ref: '#/components/schemas/Decimal', description: Size at the highest bid.}
+        best_ask_qty: {$ref: '#/components/schemas/Decimal', description: Size at the lowest ask.}
+        quantity_unit: {$ref: '#/components/schemas/QuantityUnit', enum: [base, contracts]}
+    BookL2:
+      type: object
+      description: |
+        Apply rows in file or live cursor order. Replace both sides on a
+        snapshot. Each delta contains absolute quantities keyed by side and
+        decimal price. A zero quantity removes that price. An empty array
+        leaves that side unchanged. Apply both arrays before reading the
+        result. A price leaving the requested depth also generates a removal.
+        The four best quote fields describe the book after this row.
+        The first real update in each nonempty UTC window is a snapshot.
+        During continuous recording, a checkpoint is emitted on the next
+        update after 60 seconds since the last snapshot. A live reader
+        can trigger an earlier checkpoint.
+      allOf:
+        - {$ref: '#/components/schemas/BestQuotes'}
+      required: [feed, depth, kind, bids, asks]
+      properties:
+        feed: {const: order_book_l2}
+        depth: {$ref: '#/components/schemas/BookDepth'}
+        kind: {type: string, enum: [snapshot, delta]}
+        bids: {type: array, maxItems: 1000, items: {$ref: '#/components/schemas/BookLevel'}}
+        asks: {type: array, maxItems: 1000, items: {$ref: '#/components/schemas/BookLevel'}}
+        reason:
+          type: string
+          enum: [sync, resync, reset, window, checkpoint]
+          description: |
+            sync starts a new book. resync follows an interruption. reset
+            marks a fresh snapshot supplied by the incremental source.
+            window opens a receipt window. checkpoint refreshes a running book.
+        gap:
+          type: boolean
+          default: false
+          description: True on resync and reset. The missing changes before this snapshot are unknown.
+      if:
+        properties:
+          kind: {const: snapshot}
+      then:
+        required: [reason]
+        properties:
+          bids: {minItems: 1, maxItems: 500, description: Up to depth levels in descending price order.}
+          asks: {minItems: 1, maxItems: 500, description: Up to depth levels in ascending price order.}
+        if:
+          properties:
+            reason: {enum: [resync, reset]}
+        then:
+          required: [gap]
+          properties:
+            gap: {const: true}
+        else:
+          properties:
+            gap: {const: false}
+      else:
+        properties:
+          reason: false
+          gap: {const: false}
     MarketRecord:
       type: object
       description: |
@@ -1200,7 +1381,7 @@ components:
         Repeated prices, timestamps or IDs can represent distinct observations.
       required: [feed, id, source_ms, event_ms, received_ms]
       properties:
-        feed: {type: string, enum: [order_book, liquidations, open_interest, mark_price]}
+        feed: {type: string, enum: [order_book, order_book_l2, book_ticker, liquidations, open_interest, mark_price]}
         id: {$ref: '#/components/schemas/NullableId'}
         source_ms:
           $ref: '#/components/schemas/NullableUInt'
@@ -1213,13 +1394,20 @@ components:
           description: Local receipt time used to assign the record to a window.
       oneOf:
         - type: object
-          description: An independent book snapshot with up to five levels on each side.
+          description: An independent snapshot with up to the configured depth on each side. Defaults to five.
           required: [bids, asks, quantity_unit]
           properties:
             feed: {const: order_book}
-            bids: {type: array, maxItems: 5, items: {$ref: '#/components/schemas/BookLevel'}}
-            asks: {type: array, maxItems: 5, items: {$ref: '#/components/schemas/BookLevel'}}
+            bids: {type: array, maxItems: 200, items: {$ref: '#/components/schemas/BookLevel'}}
+            asks: {type: array, maxItems: 200, items: {$ref: '#/components/schemas/BookLevel'}}
             quantity_unit: {$ref: '#/components/schemas/QuantityUnit', enum: [base, contracts]}
+        - {$ref: '#/components/schemas/BookL2'}
+        - type: object
+          description: One independent best bid and ask observation. See book_mode for the quote source.
+          allOf:
+            - {$ref: '#/components/schemas/BestQuotes'}
+          properties:
+            feed: {const: book_ticker}
         - type: object
           description: |
             A liquidation reported by the exchange. Public feeds may omit orders

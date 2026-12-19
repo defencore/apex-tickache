@@ -144,6 +144,8 @@ mod tests {
                 feed: Feed::Trades,
                 interval_minutes: 1,
                 retention_hours: 48,
+                depth: None,
+                update_ms: None,
             };
             let capture = captures.iter().find(|c| c.stream == cfg.id()).unwrap();
             let rows = &capture.trades;

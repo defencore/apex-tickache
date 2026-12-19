@@ -54,7 +54,7 @@ impl Connection {
             _ = self.revoked.cancelled() => None,
             result = self.reader.next() => match result {
                 Ok(Some(frame)) => {
-                    if frame.record && let Some(left) = &mut self.remaining {
+                    if frame.is_record() && let Some(left) = &mut self.remaining {
                         *left -= 1;
                     }
                     Some(frame.bytes)

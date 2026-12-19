@@ -185,6 +185,8 @@ mod tests {
             feed: Feed::OrderBook,
             interval_minutes: 15,
             retention_hours: 48,
+            depth: None,
+            update_ms: None,
         };
         let saved = serde_json::to_vec(&[Saved {
             config: config.clone(),

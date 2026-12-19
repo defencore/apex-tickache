@@ -1,4 +1,4 @@
-use super::live;
+use super::{book, live};
 mod reconcile;
 mod recovery;
 
@@ -115,6 +115,7 @@ struct Health {
 
 struct Stats {
     live: live::Hub,
+    sync: book::SyncStats,
     latency: Latency,
     age: Latency,
     quality: Quality,
@@ -133,6 +134,7 @@ impl Stats {
         cache.update(store, 0);
         Self {
             live: live::Hub::default(),
+            sync: book::SyncStats::default(),
             latency: Latency::default(),
             age: Latency::default(),
             quality: Quality::default(),
@@ -196,6 +198,8 @@ pub struct Sink {
     cursor: Option<u64>,
     policy: IdPolicy,
     feed: Feed,
+    depth: Option<u16>,
+    book: Option<book::Book>,
     started: u64,
 }
 
@@ -233,7 +237,41 @@ impl Sink {
         self.enqueue(Record::Trade(trade), received, id).await
     }
 
-    pub async fn observe(&mut self, row: Observation, received: Instant) -> Result<()> {
+    pub async fn l2(
+        &mut self,
+        snapshot: bool,
+        mut row: Observation,
+        checksum: Option<i32>,
+        received: Instant,
+    ) -> Result<()> {
+        let gap = self.book.as_mut().context("Unexpected L2 data")?.project(
+            snapshot,
+            &mut row,
+            checksum,
+            &self.stats.sync,
+        )?;
+        row.validate(self.feed)?;
+        self.enqueue(Record::Observation(row), received, None)
+            .await?;
+        self.stats.sync.accepted(gap);
+        Ok(())
+    }
+
+    pub async fn observe(&mut self, mut row: Observation, received: Instant) -> Result<()> {
+        if let Some(depth) = self.depth
+            && let crate::model::MarketData::OrderBook { bids, asks, .. } = &row.data
+        {
+            let limit = usize::from(depth);
+            anyhow::ensure!(
+                bids.len() <= limit && asks.len() <= limit,
+                "Snapshot exceeds requested depth"
+            );
+        }
+        match self.feed {
+            Feed::BookTicker => book::ticker(&mut row)?,
+            Feed::OrderBookL2 => return self.l2(true, row, None, received).await,
+            _ => {}
+        }
         row.validate(self.feed)?;
         self.enqueue(Record::Observation(row), received, None).await
     }
@@ -265,18 +303,26 @@ impl Sink {
         Ok(())
     }
 
-    async fn supervise(mut self, adapter: Arc<dyn Exchange>, config: Subscription) {
+    async fn supervise(mut self, adapter: Arc<dyn Exchange>, mut config: Subscription) {
+        let stream_id = config.id();
+        config.feed = config.wire_feed();
         let mut backoff = 1;
         loop {
             let since = Instant::now();
             let result = adapter.stream(&config, &mut self).await;
+            if let Some(book) = &mut self.book {
+                book.disconnected();
+                self.stats
+                    .sync
+                    .invalidate(result.as_ref().err().and_then(|e| e.downcast_ref()));
+            }
             let error = result
                 .err()
                 .map_or_else(|| "Stream ended".into(), |e| format!("{e:#}"));
             if self.tx.send(Command::Interrupted).await.is_err() {
                 return;
             }
-            tracing::warn!(stream=%config.id(),%error,"Reconnecting");
+            tracing::warn!(stream=%stream_id,%error,"Reconnecting");
             self.stats.state("retrying", Some(error));
             self.stats.retries.fetch_add(1, Relaxed);
             if since.elapsed() > Duration::from_secs(60) {
@@ -297,6 +343,7 @@ fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) 
         let old_len = store.snapshots().len();
         let old_last = store.snapshots().last().map(|s| s.start_ms);
         let mut accepted = false;
+        let mut delta = false;
         let mut new_gap = false;
         let mut cleared = false;
         let old_count = store.active_checks().map_or(0, |(_, gaps)| gaps.len());
@@ -304,6 +351,7 @@ fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) 
             Command::Row(row) => {
                 peak = peak.max((rx.len() + 1).min(CAPACITY));
                 let previous_gaps = store.current_gaps();
+                delta = row.is_book_delta();
                 accepted = store.append_record(&row)?;
                 new_gap = store.current_gaps() > previous_gaps;
                 if !accepted && store.is_late(&row) {
@@ -321,7 +369,7 @@ fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) 
                     && old_count == store.active_checks().map_or(0, |(_, gaps)| gaps.len())
                 {
                     if accepted {
-                        stats.live.record(&store);
+                        stats.live.record(&store, delta);
                     }
                     continue;
                 }
@@ -419,7 +467,7 @@ fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) 
             stats.live.snapshot(last.start_ms, false);
         }
         if accepted {
-            stats.live.record(&store);
+            stats.live.record(&store, delta);
         }
         if new_gap
             || old_last != store.snapshots().last().map(|s| s.start_ms)
@@ -489,7 +537,7 @@ pub(super) struct Worker {
 impl Worker {
     pub async fn open(dir: PathBuf, config: Subscription, adapter: &dyn Exchange) -> Result<Self> {
         let policy = config.feed.policy(adapter);
-        let polling = adapter.polls(config.market, config.feed);
+        let polling = adapter.polls(config.market, config.wire_feed());
         let history_mode = adapter.history_mode(config.market, config.feed);
         let recovery_mode = match history_mode {
             HistoryMode::None if policy == IdPolicy::Sequential => "sequential",
@@ -511,7 +559,13 @@ impl Worker {
         .await??;
         let restored_id = store.last_id();
         let stats = Arc::new(Stats::new(&store));
-        let (tx, rx) = mpsc::channel(CAPACITY);
+        // Bound backpressure memory for streams carrying hundreds of levels.
+        let capacity = match config.depth.unwrap_or(1) {
+            100.. => 32,
+            20.. => 128,
+            _ => CAPACITY,
+        };
+        let (tx, rx) = mpsc::channel(capacity);
         let (done, result) = oneshot::channel();
         let info = stats.clone();
         let id = config.id();
@@ -563,6 +617,7 @@ impl Worker {
     pub fn start(&mut self, adapter: Arc<dyn Exchange>, total: Arc<Latency>) {
         self.enabled = true;
         self.stats.state("connecting", None);
+        self.stats.sync.invalidate(None);
         self.stats.quality.reset();
         let policy = self.config.feed.policy(&*adapter);
         if policy == IdPolicy::Sequential {
@@ -590,6 +645,9 @@ impl Worker {
             cursor: self.restored_id.take().filter(|_| !self.empty()),
             policy,
             feed: self.config.feed,
+            depth: self.config.depth,
+            book: (self.config.feed == Feed::OrderBookL2)
+                .then(|| book::Book::new(&self.config, !self.empty())),
             started: now_ms(),
         };
         let closed = self.tx.clone();
@@ -676,6 +734,10 @@ impl Worker {
 
     pub(super) fn reader(&self, after: Option<live::Cursor>) -> Result<live::Reader, super::Error> {
         let reader = self.stats.live.subscribe(after)?;
+        if self.config.feed == Feed::OrderBookL2 && after.is_none() {
+            // Coalesce joins into one real checkpoint, capped at one per second.
+            self.stats.sync.request_checkpoint.store(true, Relaxed);
+        }
         if self.tx.is_closed() {
             return Err(super::Error::Conflict("Writer unavailable"));
         }
@@ -703,11 +765,17 @@ impl Worker {
             "last_received_ms":(received>0).then_some(received),
             "received":self.stats.latency.samples(),"receive_p999_ms":self.stats.latency.p999_ms(),
             (if self.config.feed.is_trade() { "trade_age_p999_ms" } else { "source_age_p999_ms" }):self.stats.age.p999_ms().map(|n| n as u64),
-            "queue_depth":CAPACITY-self.tx.capacity(),"current_rows":cache.current_rows,
+            "queue_depth":self.tx.max_capacity()-self.tx.capacity(),"queue_capacity":self.tx.max_capacity(),"current_rows":cache.current_rows,
             "next_close_ms":(now_ms()/interval+1)*interval,"snapshot_count":cache.snapshots.len(),
             "cache_bytes":cache.bytes+cache.current_bytes,"gaps":cache.gaps+cache.current_gaps,
             "late_rows":self.stats.late.load(Relaxed),"reconnects":self.stats.retries.load(Relaxed),
         });
+        if let Some(options) = self.config.book_options() {
+            value["book_mode"] = json!(options.mode);
+        }
+        if self.config.feed == Feed::OrderBookL2 {
+            value["book_sync"] = self.stats.sync.report(state);
+        }
         let allocation = *self.allocation.borrow();
         value["storage"]["allocated_bytes"] = json!(allocation.allocated_bytes);
         value["storage"]["quarantine_bytes"] = json!(allocation.quarantine_bytes);
@@ -762,6 +830,8 @@ mod tests {
             feed: Feed::Trades,
             interval_minutes: 1,
             retention_hours: 48,
+            depth: None,
+            update_ms: None,
         };
         let rows = recorded_trades();
         let mut store = Store::open(
@@ -808,6 +878,8 @@ mod tests {
             feed: Feed::Trades,
             interval_minutes: 1,
             retention_hours: 48,
+            depth: None,
+            update_ms: None,
         };
         let rows = recorded_trades();
         let store = Store::open(
@@ -848,7 +920,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let event: Value = serde_json::from_slice(&frame.bytes)?;
-            if frame.record {
+            if frame.is_record() {
                 assert_eq!(event["type"], "record");
                 let received = event["data"]["received_ms"].as_u64().unwrap();
                 let start = received / config.interval_ms() * config.interval_ms();

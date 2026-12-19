@@ -486,7 +486,7 @@ async fn validates_options_and_request_limits_before_creating_streams() {
     ];
     assert_eq!(catalog["exchanges"], json!(venues));
     for venue in venues {
-        let mut spot = vec!["trades", "order_book"];
+        let mut spot = vec!["trades", "order_book", "order_book_l2", "book_ticker"];
         if matches!(venue, "binance" | "okx") {
             spot.insert(1, "agg_trades");
         }

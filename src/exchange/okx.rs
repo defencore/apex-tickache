@@ -1,5 +1,5 @@
 //! OKX V5 uses the business endpoint for individual fills and the public
-//! endpoint for aggregates, five-level books and swap market data.
+//! endpoint for aggregates, order books and swap market data.
 mod observations;
 
 use super::common::{Catalog, Client, Socket, check_amount, epoch_ms, pace};
@@ -33,6 +33,8 @@ fn endpoint(feed: Feed) -> (&'static str, &'static str) {
         Feed::Trades => ("wss://ws.okx.com/ws/v5/business", "trades-all"),
         Feed::AggTrades => (PUBLIC, "trades"),
         Feed::OrderBook => (PUBLIC, "books5"),
+        Feed::OrderBookL2 => (PUBLIC, "books"),
+        Feed::BookTicker => (PUBLIC, "bbo-tbt"),
         Feed::Liquidations => (PUBLIC, "liquidation-orders"),
         Feed::OpenInterest => (PUBLIC, "open-interest"),
         Feed::MarkPrice => (PUBLIC, "mark-price"),
@@ -137,7 +139,11 @@ struct Packet<'a, T> {
     data: Vec<T>,
 }
 
-fn packet<'a, T: Deserialize<'a>>(bytes: &'a [u8], feed: Feed, instrument: &str) -> Result<Vec<T>> {
+fn packet<'a, T: Deserialize<'a>>(
+    bytes: &'a [u8],
+    feed: Feed,
+    instrument: &str,
+) -> Result<Packet<'a, T>> {
     let packet: Packet<'_, T> =
         serde_json::from_slice(bytes).context("Invalid OKX WebSocket message")?;
     match packet.event {
@@ -162,8 +168,8 @@ fn packet<'a, T: Deserialize<'a>>(bytes: &'a [u8], feed: Feed, instrument: &str)
     } else {
         ensure!(arg.inst_id == Some(instrument), "Mismatched OKX instrument");
     }
-    if feed == Feed::OrderBook {
-        // books5 is snapshot-only. Some frames omit the action field.
+    if matches!(feed, Feed::OrderBook | Feed::BookTicker) {
+        // books5 and bbo-tbt are snapshot-only. Some frames omit the action.
         ensure!(
             matches!(packet.action, None | Some("snapshot")),
             "Unexpected OKX order book delta"
@@ -173,7 +179,7 @@ fn packet<'a, T: Deserialize<'a>>(bytes: &'a [u8], feed: Feed, instrument: &str)
         packet.event.is_some() == packet.data.is_empty(),
         "Malformed OKX data packet"
     );
-    Ok(packet.data)
+    Ok(packet)
 }
 
 fn check_trade_id(id: &str) -> Result<()> {
@@ -396,25 +402,29 @@ impl Exchange for Okx {
         // WebSocket control frames. Quiet instruments can stay idle indefinitely.
         let mut first = true;
         let mut pong_due = None;
+        let mut last_update = None;
+        let needs_snapshot = matches!(config.feed, Feed::OrderBookL2 | Feed::BookTicker);
+        let initial_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            let (text, received, received_ms) = if first {
-                timeout(Duration::from_secs(10), socket.receive())
-                    .await
-                    .context("OKX subscription timed out")??
-            } else if let Some(deadline) = pong_due {
-                timeout_at(deadline, socket.receive())
-                    .await
-                    .context("OKX heartbeat timed out")??
-            } else {
-                match timeout(Duration::from_secs(15), socket.receive()).await {
-                    Ok(result) => result?,
-                    Err(_) => {
-                        socket.send("ping").await?;
-                        pong_due = Some(tokio::time::Instant::now() + Duration::from_secs(10));
-                        continue;
+            let (text, received, received_ms) =
+                if first || (needs_snapshot && last_update.is_none()) {
+                    timeout_at(initial_deadline, socket.receive())
+                        .await
+                        .context("OKX subscription or initial snapshot timed out")??
+                } else if let Some(deadline) = pong_due {
+                    timeout_at(deadline, socket.receive())
+                        .await
+                        .context("OKX heartbeat timed out")??
+                } else {
+                    match timeout(Duration::from_secs(15), socket.receive()).await {
+                        Ok(result) => result?,
+                        Err(_) => {
+                            socket.send("ping").await?;
+                            pong_due = Some(tokio::time::Instant::now() + Duration::from_secs(10));
+                            continue;
+                        }
                     }
-                }
-            };
+                };
             if !first && text == "pong" {
                 pong_due = None;
                 continue;
@@ -425,9 +435,30 @@ impl Exchange for Okx {
                 if first {
                     sink.connected();
                 }
-                for fill in fills {
+                for fill in fills.data {
                     sink.push(fill.trade(&instrument, config, received_ms)?, received)
                         .await?;
+                }
+            } else if matches!(
+                config.feed,
+                Feed::OrderBook | Feed::OrderBookL2 | Feed::BookTicker
+            ) {
+                let book = observations::book(
+                    text.as_bytes(),
+                    config,
+                    &instrument,
+                    received_ms,
+                    &mut last_update,
+                )?;
+                if first {
+                    sink.connected();
+                }
+                if let Some((snapshot, row)) = book {
+                    if config.feed == Feed::OrderBookL2 {
+                        sink.l2(snapshot, row, None, received).await?;
+                    } else {
+                        sink.observe(row, received).await?;
+                    }
                 }
             } else {
                 let rows = observations::decode(text.as_bytes(), config, &instrument, received_ms)?;
@@ -448,6 +479,44 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[ignore = "Withholds a real OKX order book delta from a second cursor"]
+    async fn live_okx_l2_continuity() -> Result<()> {
+        let config = Subscription {
+            exchange: "okx".into(),
+            market: Market::Spot,
+            symbol: "BTCUSDT".into(),
+            feed: Feed::OrderBookL2,
+            interval_minutes: 1,
+            retention_hours: 1,
+            depth: Some(400),
+            update_ms: None,
+        };
+        let mut socket = Socket::connect(PUBLIC).await?;
+        socket.send(subscription(config.feed, "BTC-USDT")).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        let (mut current, mut behind) = (None, None);
+        loop {
+            let (text, _, ms) = timeout_at(deadline, socket.receive()).await??;
+            let read = |cursor: &mut Option<u64>| {
+                observations::book(text.as_bytes(), &config, "BTC-USDT", ms, cursor)
+            };
+            let before = current;
+            if let Some((snapshot, _)) = read(&mut current)? {
+                if snapshot {
+                    behind = current;
+                } else if behind != before {
+                    let error = read(&mut behind).unwrap_err();
+                    assert!(matches!(
+                        error.downcast_ref(),
+                        Some(crate::engine::BookFault::Sequence)
+                    ));
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "Queries live OKX spot and swap trade history"]
     async fn live_history_cursor_and_fill_identity() -> Result<()> {
         let client = Okx::new()?;
@@ -459,6 +528,8 @@ mod tests {
                 feed: Feed::Trades,
                 interval_minutes: 15,
                 retention_hours: 48,
+                depth: None,
+                update_ms: None,
             };
             let instrument = client.instrument(&config).await?;
             let body = client.history_page(&instrument, None).await?;
@@ -506,6 +577,8 @@ mod tests {
     fn only_liquidations_subscribe_to_the_entire_swap_market() -> Result<()> {
         for (feed, channel) in [
             (Feed::OrderBook, "books5"),
+            (Feed::OrderBookL2, "books"),
+            (Feed::BookTicker, "bbo-tbt"),
             (Feed::OpenInterest, "open-interest"),
             (Feed::MarkPrice, "mark-price"),
             (Feed::Liquidations, "liquidation-orders"),

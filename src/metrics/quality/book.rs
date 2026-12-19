@@ -1,7 +1,7 @@
 //! Per-snapshot checks for top-of-book observations. Venues do not share
 //! update-ID semantics. Preserve every observation and report what we saw.
 use super::Sample;
-use crate::model::MarketData;
+use crate::model::{MarketData, price};
 use serde::Serialize;
 use std::cmp::Ordering;
 
@@ -14,12 +14,6 @@ pub(crate) struct BookCheck {
 // Input has passed check_amount. Compare positive decimals exactly without
 // parsing a float or scaling into an integer of limited precision.
 type Price<'a> = (usize, &'a str, &'a str);
-
-fn price(value: &str) -> Price<'_> {
-    let (integer, fraction) = value.split_once('.').unwrap_or((value, ""));
-    let integer = integer.trim_start_matches('0');
-    (integer.len(), integer, fraction.trim_end_matches('0'))
-}
 
 // Bids descend and asks ascend. Even if levels arrive in the wrong order,
 // use the actual extremes to detect a crossed or locked book.
@@ -42,6 +36,18 @@ fn side(levels: &[[String; 2]], direction: Ordering) -> (Option<Price<'_>>, bool
 
 impl BookCheck {
     pub(crate) fn inspect(data: &MarketData) -> Self {
+        if let MarketData::OrderBookL2 {
+            best_bid, best_ask, ..
+        }
+        | MarketData::BookTicker {
+            best_bid, best_ask, ..
+        } = data
+        {
+            return Self {
+                unordered: false,
+                best_bid_vs_ask: Some(price(best_bid).cmp(&price(best_ask))),
+            };
+        }
         let MarketData::OrderBook { bids, asks, .. } = data else {
             return Self::default();
         };
