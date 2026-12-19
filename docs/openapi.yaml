@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: APEX Tickache
-  version: 1.2.0
+  version: 1.3.0
   description: |
     The service generates a bearer token in the data directory on first start.
     Send it in the Authorization header for all /api/v1 operations. Use HTTPS
@@ -139,7 +139,7 @@ paths:
   /api/v1/status:
     get:
       operationId: getStatus
-      summary: Inspect process, host, latency and stream metrics
+      summary: Inspect process, host, storage limits, latency and stream metrics
       responses:
         '200':
           description: Host samples refresh every two seconds. Measurements unavailable or still warming up are null. Latency counters reset on service restart.
@@ -150,10 +150,10 @@ paths:
   /api/v1/subscriptions:
     get:
       operationId: listSubscriptions
-      summary: List all saved streams, including paused ones
+      summary: List saved streams, including paused and suspended ones
       responses:
         '200':
-          description: Stream configurations, cache totals, runtime state, recent feed quality and gap recovery progress
+          description: Stream configurations, cache totals, write metrics, runtime state, recent feed quality and gap recovery progress
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Subscriptions'}
@@ -170,6 +170,9 @@ paths:
         subscriptions are limited to 5 on BingX, 12 on Binance and 16 on KuCoin.
         Binance Futures allows 4 enabled trades subscriptions. Hyperliquid
         allows 10 enabled subscriptions across both markets combined.
+        While storage_pressure.suspended is true in GET /api/v1/status, new
+        subscriptions and manual resumes return HTTP 409. Reposting an
+        identical enabled configuration still succeeds and leaves it suspended.
       requestBody:
         required: true
         content:
@@ -403,7 +406,7 @@ components:
       content:
         application/gzip: {schema: {type: string, format: binary}}
     Cleared:
-      description: Data removed. Enabled streams resume collection and paused streams remain paused.
+      description: Data removed. Enabled streams resume when storage limits allow. Manually paused streams stay paused.
     Unauthorized:
       description: Missing or invalid bearer token
       headers:
@@ -420,7 +423,7 @@ components:
       content:
         application/json: {schema: {$ref: '#/components/schemas/Error'}}
     Conflict:
-      description: Stream limit, incompatible stream state or pending shutdown
+      description: Stream limit, storage suspension, incompatible stream state or pending shutdown
       content:
         application/json: {schema: {$ref: '#/components/schemas/Error'}}
     Gone:
@@ -622,7 +625,7 @@ components:
       properties:
         assessment:
           type: string
-          enum: [healthy, slow, idle, insufficient, clock_skew, no_timestamp, waiting, paused, retrying, connecting, failed]
+          enum: [healthy, slow, idle, insufficient, clock_skew, no_timestamp, waiting, paused, suspended, retrying, connecting, failed]
           description: |
             A live liquidation stream can report waiting after 30 seconds
             without a new liquidation. This is normal for sparse events.
@@ -697,16 +700,79 @@ components:
                 source_age_p95_ms:
                   $ref: '#/components/schemas/NullableUInt'
                   description: Source age threshold in milliseconds for this feed.
+    StoragePressure:
+      type: object
+      description: |
+        The service checks enabled limits at startup and roughly every two
+        seconds. Queued writes and temporary files can exceed these thresholds.
+        A suspension stops capture while downloads and retention continue.
+        Enabled streams resume automatically when cache usage is at most 95%
+        of the maximum and free space is at least 105% of the reserve.
+        A zero value disables the corresponding limit.
+      required: [max_cache_bytes, min_free_bytes, suspended, reason]
+      properties:
+        max_cache_bytes:
+          $ref: '#/components/schemas/UInt'
+          description: Capture stops when the sum of cache_bytes across all streams reaches TICKACHE_MAX_CACHE_BYTES.
+        min_free_bytes:
+          $ref: '#/components/schemas/UInt'
+          description: Capture stops when free bytes on the data volume fall to or below TICKACHE_MIN_FREE_BYTES or the disk reading is unavailable.
+        suspended: {type: boolean}
+        reason:
+          type: [string, 'null']
+          enum: [cache_limit, disk_reserve, disk_unavailable, null]
+          description: Active limit or missing disk reading. Null while capture is allowed.
+    StreamStorage:
+      type: object
+      description: |
+        Per-stream counters since the writer opened. Counts exclude repairs,
+        metadata and filesystem overhead. Clearing cached data leaves the
+        writer's cumulative counters intact.
+      required: [input_bytes, journal_bytes, archive_bytes, write_bytes_per_second, compression_ratio, last_flush_ms, last_seal_ms, peak_queue_depth, journal_format]
+      properties:
+        input_bytes:
+          $ref: '#/components/schemas/UInt'
+          description: Uncompressed JSON Lines bytes accepted from live capture.
+        journal_bytes:
+          $ref: '#/components/schemas/UInt'
+          description: Bytes appended to recovery journals, including block headers.
+        archive_bytes:
+          $ref: '#/components/schemas/UInt'
+          description: Gzip bytes produced, including archives rebuilt from journals at startup.
+        write_bytes_per_second:
+          $ref: '#/components/schemas/UInt'
+          description: Recent combined journal and archive output sampled about once per second.
+        compression_ratio:
+          type: [number, 'null']
+          exclusiveMinimum: 0
+          description: Total uncompressed bytes divided by gzip bytes for windows sealed since the writer opened. Null until the first seal.
+        last_flush_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Most recent batch write duration in milliseconds, or null before the first flush.
+        last_seal_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Most recent snapshot publication duration in milliseconds, or null before the first seal.
+        peak_queue_depth:
+          type: integer
+          minimum: 0
+          maximum: 2048
+          description: Highest queue depth observed by the writer when receiving a row.
+        journal_format:
+          type: [string, 'null']
+          enum: [lz4, legacy, null]
+          description: The active journal uses checksummed LZ4 blocks with a raw fallback or legacy JSON Lines. Null when no window is open.
     Stream:
       allOf:
         - {$ref: '#/components/schemas/Configuration'}
         - type: object
-          required: [id, state, last_error, last_received_ms, received, receive_p999_ms, queue_depth, current_rows, next_close_ms, snapshot_count, cache_bytes, gaps, recovered, recovery_mode, recovery, late_rows, reconnects]
+          required: [id, state, last_error, last_received_ms, received, receive_p999_ms, queue_depth, current_rows, next_close_ms, snapshot_count, cache_bytes, storage, gaps, recovered, recovery_mode, recovery, late_rows, reconnects]
           properties:
             id: {type: string, examples: [binance-futures-SOLUSDT-trades]}
             exchange: {$ref: '#/components/schemas/Exchange'}
             symbol: {$ref: '#/components/schemas/Symbol'}
-            state: {type: string, enum: [connecting, live, retrying, paused, failed]}
+            state: {type: string, enum: [connecting, live, retrying, paused, suspended, failed]}
             last_error: {type: [string, 'null']}
             last_received_ms: {$ref: '#/components/schemas/NullableUInt'}
             received: {$ref: '#/components/schemas/UInt'}
@@ -715,7 +781,10 @@ components:
             current_rows: {$ref: '#/components/schemas/UInt'}
             next_close_ms: {$ref: '#/components/schemas/UInt'}
             snapshot_count: {$ref: '#/components/schemas/UInt'}
-            cache_bytes: {$ref: '#/components/schemas/UInt', description: Compressed published bytes plus open journal bytes.}
+            cache_bytes:
+              $ref: '#/components/schemas/UInt'
+              description: Estimated bytes in published archives plus the active journal, pending uncompressed rows and current gzip output.
+            storage: {$ref: '#/components/schemas/StreamStorage'}
             gaps: {$ref: '#/components/schemas/GapCount'}
             recovered: {$ref: '#/components/schemas/RecoveredCount'}
             recovery_mode: {$ref: '#/components/schemas/RecoveryMode'}
@@ -753,7 +822,7 @@ components:
       allOf:
         - {$ref: '#/components/schemas/Subscriptions'}
         - type: object
-          required: [uptime_ms, samples, receive_p999_ms, cpu_percent, memory_bytes, host_cpu_percent, host_memory_bytes, host_memory_total_bytes, disk_free_bytes]
+          required: [uptime_ms, samples, receive_p999_ms, cpu_percent, memory_bytes, host_cpu_percent, host_memory_bytes, host_memory_total_bytes, disk_free_bytes, storage_pressure]
           properties:
             uptime_ms: {$ref: '#/components/schemas/UInt'}
             samples: {$ref: '#/components/schemas/UInt'}
@@ -764,6 +833,7 @@ components:
             host_memory_bytes: {$ref: '#/components/schemas/NullableUInt'}
             host_memory_total_bytes: {$ref: '#/components/schemas/NullableUInt'}
             disk_free_bytes: {$ref: '#/components/schemas/NullableUInt'}
+            storage_pressure: {$ref: '#/components/schemas/StoragePressure'}
     Manifest:
       type: object
       required: [schema_version, format, time_basis, snapshots]

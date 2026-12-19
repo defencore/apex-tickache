@@ -7,7 +7,7 @@ use crate::{
         Exchange, Feed, HistoryMode, IdPolicy, Interruption, Observation, Reconciliation, Record,
         Snapshot, Subscription, Trade, now_ms,
     },
-    storage::Store,
+    storage::{Activity, Store},
 };
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -29,6 +29,8 @@ const CAPACITY: usize = 2048;
 
 #[derive(Default)]
 struct Cache {
+    storage: Activity,
+    write_sample: Option<(Instant, u64)>,
     current_rows: u64,
     current_bytes: u64,
     current_gaps: u64,
@@ -43,7 +45,21 @@ struct Cache {
 }
 
 impl Cache {
-    fn update(&mut self, store: &Store) {
+    fn update(&mut self, store: &Store, peak: usize) {
+        let mut activity = store.activity();
+        activity.peak_queue_depth = peak;
+        let bytes = activity.journal_bytes + activity.archive_bytes;
+        let now = Instant::now();
+        let (previous, count) = *self.write_sample.get_or_insert((now, bytes));
+        let elapsed = now.duration_since(previous);
+        // A rotation or control command may refresh the cache between ticks.
+        activity.write_bytes_per_second = if elapsed >= Duration::from_millis(900) {
+            self.write_sample = Some((now, bytes));
+            (bytes.saturating_sub(count) as f64 / elapsed.as_secs_f64()).round() as u64
+        } else {
+            self.storage.write_bytes_per_second
+        };
+        self.storage = activity;
         self.current_rows = store.current_rows();
         self.current_bytes = store.current_bytes();
         self.current_gaps = store.current_gaps();
@@ -106,7 +122,7 @@ struct Stats {
 impl Stats {
     fn new(store: &Store) -> Self {
         let mut cache = Cache::default();
-        cache.update(store);
+        cache.update(store, 0);
         Self {
             latency: Latency::default(),
             age: Latency::default(),
@@ -154,6 +170,7 @@ enum Command {
 
 pub(super) enum Control {
     Pause,
+    Suspend(oneshot::Sender<Option<u64>>),
     Clear,
     Configure(Subscription),
 }
@@ -260,12 +277,14 @@ impl Sink {
 
 fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) -> Result<()> {
     let mut replay = Vec::new();
+    let mut peak = 0;
     while let Some(message) = rx.blocking_recv() {
         let mut ack = None;
         let old_len = store.snapshots().len();
         let old_count = store.active_checks().map_or(0, |(_, gaps)| gaps.len());
         match message {
             Command::Row(row) => {
+                peak = peak.max((rx.len() + 1).min(CAPACITY));
                 if !store.append_record(&row)? && store.is_late(&row) {
                     stats.late.fetch_add(1, Relaxed);
                 }
@@ -327,12 +346,17 @@ fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) 
                         store.mark_partial();
                         store.shutdown()?;
                     }
+                    Control::Suspend(cursor) => {
+                        store.interrupt();
+                        store.shutdown()?;
+                        let _ = cursor.send(store.last_id());
+                    }
                     Control::Configure(config) => store.configure(&config, now_ms())?,
                 }
                 ack = Some(done);
             }
         }
-        stats.cache.lock().unwrap().update(&store);
+        stats.cache.lock().unwrap().update(&store, peak);
         if old_len != store.snapshots().len()
             || old_count != store.active_checks().map_or(0, |(_, gaps)| gaps.len())
         {
@@ -457,7 +481,8 @@ impl Worker {
             tx: self.tx.clone(),
             stats: self.stats.clone(),
             total,
-            cursor: self.restored_id.take(),
+            // A long suspension can outlive the last retained snapshot.
+            cursor: self.restored_id.take().filter(|_| !self.empty()),
             policy,
             feed: self.config.feed,
             started: now_ms(),
@@ -493,6 +518,20 @@ impl Worker {
             .context("Storage unavailable")?;
         ack.await.context("Storage command failed")?;
         Ok(())
+    }
+    pub(super) async fn suspend(&mut self) -> Result<()> {
+        self.stop_source().await;
+        // Read the cursor after draining queued rows. Keep the clock running
+        // so closed windows can expire and release space during suspension.
+        let (send, cursor) = oneshot::channel();
+        self.control(Control::Suspend(send)).await?;
+        self.restored_id = cursor.await.context("Storage cursor unavailable")?;
+        self.stats.state("suspended", None);
+        Ok(())
+    }
+    pub(super) fn cache_bytes(&self) -> u64 {
+        let cache = self.stats.cache.lock().unwrap();
+        cache.bytes + cache.current_bytes
     }
     pub fn healthy(&self) -> bool {
         !self.tx.is_closed()
@@ -536,6 +575,7 @@ impl Worker {
         let received = self.stats.last_received.load(Relaxed);
         let mut value = json!({
             "id":self.config.id(),"state":state,"last_error":last_error,
+            "storage":cache.storage,
             "quality":quality,"recovery":recovery,"recovery_mode":self.recovery_mode,"recovered":cache.recovered,
             "last_received_ms":(received>0).then_some(received),
             "received":self.stats.latency.samples(),"receive_p999_ms":self.stats.latency.p999_ms(),
@@ -556,10 +596,9 @@ impl Worker {
         if let Some(outcome) = cache.reconciliation {
             value["reconciliation"] = json!(outcome);
         }
-        value
-            .as_object_mut()
-            .unwrap()
-            .extend(json!(self.config).as_object().unwrap().clone());
+        if let Value::Object(config) = json!(self.config) {
+            value.as_object_mut().unwrap().extend(config);
+        }
         value
     }
 

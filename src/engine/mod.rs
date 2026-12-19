@@ -1,3 +1,4 @@
+mod pressure;
 mod worker;
 use crate::{
     files,
@@ -5,6 +6,7 @@ use crate::{
     model::{Exchange, Feed, Market, Snapshot, Subscription},
 };
 use anyhow::{Context, Result, ensure};
+use pressure::Pressure;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -54,12 +56,17 @@ pub struct Engine {
     // Only the control plane locks this map. No feed waits for a download,
     // a disk operation on another stream, or the persistence of configuration.
     workers: Mutex<Workers>,
+    pressure: Pressure,
     busy_since: std::sync::Mutex<Option<Instant>>,
     pub latency: Arc<Latency>,
 }
 
 impl Engine {
     pub async fn load(root: PathBuf, adapters: Adapters) -> Result<Self> {
+        Self::restore(root, adapters, Pressure::default()).await
+    }
+
+    async fn restore(root: PathBuf, adapters: Adapters, pressure: Pressure) -> Result<Self> {
         let path = root.join("subscriptions.json");
         let saved: Vec<Saved> = if path.try_exists()? {
             serde_json::from_slice(&std::fs::read(&path)?).context("Invalid subscriptions.json")?
@@ -86,11 +93,14 @@ impl Engine {
             );
             let mut worker =
                 Worker::open(root.join("streams").join(&id), config, adapter.as_ref()).await?;
-            if entry.enabled {
-                worker.start(adapter.clone(), latency.clone());
-            } else {
+            if !entry.enabled {
                 // An intentional pause must not backfill from a restored REST cursor.
                 worker.stop_source().await;
+            } else if pressure.configured() {
+                // Check the combined cache before starting any producer or recovery job.
+                worker.enabled = true;
+            } else {
+                worker.start(adapter.clone(), latency.clone());
             }
             workers.insert(id, worker);
         }
@@ -98,6 +108,7 @@ impl Engine {
             root,
             adapters,
             workers: Mutex::new(workers),
+            pressure,
             busy_since: std::sync::Mutex::new(None),
             latency,
         })
@@ -246,11 +257,16 @@ impl Engine {
                 "Unsupported feed for this exchange and market".into(),
             ));
         }
-        let pairs = self.pairs(&config.exchange, config.market).await?;
-        if !pairs.contains(&config.symbol) {
-            return Err(Error::Invalid(
-                "Symbol is not trading on this market".into(),
-            ));
+        // Avoid market discovery while suspended. Recheck after any network
+        // wait so a storage transition cannot be bypassed by an in-flight request.
+        let suspended = self.pressure.suspended();
+        if !suspended {
+            let pairs = self.pairs(&config.exchange, config.market).await?;
+            if !pairs.contains(&config.symbol) {
+                return Err(Error::Invalid(
+                    "Symbol is not trading on this market".into(),
+                ));
+            }
         }
         let mut workers = self.workers.lock().await;
         if let Some(old) = workers.get(&id) {
@@ -268,6 +284,9 @@ impl Engine {
             }
         } else if workers.len() >= MAX_STREAMS {
             return Err(Error::Conflict("Maximum of 32 saved streams reached"));
+        }
+        if suspended || self.pressure.suspended() {
+            return Err(Error::Conflict("Storage limits have suspended capture"));
         }
         if !Self::has_capacity(&*adapter, &workers, &config) {
             return Err(Error::Conflict("Exchange subscription limit reached"));
@@ -344,7 +363,9 @@ impl Engine {
                     // polling cursor. A cleared page cannot refill the cache.
                     worker.stop_source().await;
                     worker.control(Control::Clear).await?;
-                    if worker.enabled {
+                    if worker.enabled && self.pressure.suspended() {
+                        worker.suspend().await?;
+                    } else if worker.enabled {
                         worker.start(
                             self.adapters[&worker.config.exchange].clone(),
                             self.latency.clone(),

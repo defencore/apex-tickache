@@ -4,6 +4,10 @@ use crate::{
     model::{Feed, Market},
 };
 use flate2::read::GzDecoder;
+use std::{
+    fs::OpenOptions,
+    io::{BufRead, BufReader, Read},
+};
 use tempfile::tempdir;
 
 fn config() -> Subscription {
@@ -139,7 +143,7 @@ fn duplicates_gaps_and_late_rows_do_not_mutate_closed_windows() -> Result<()> {
 }
 
 #[test]
-fn restart_repairs_torn_tail_and_recovers_watermark() -> Result<()> {
+fn legacy_restart_repairs_torn_tail_and_upgrades_on_rotation() -> Result<()> {
     let root = tempdir()?;
     let dir = root.path();
     let cfg = config();
@@ -147,11 +151,11 @@ fn restart_repairs_torn_tail_and_recovers_watermark() -> Result<()> {
     let first = &rows[0];
     let next = &rows[1];
     let end = start(first, &cfg) + cfg.interval_ms();
-    let journal = dir.join(CURRENT).join(JOURNAL);
-    let mut store = Store::open(dir, &cfg, start(first, &cfg), IdPolicy::Sequential)?;
-    store.append(first)?;
-    store.shutdown()?;
-    drop(store);
+    let journal = dir.join(CURRENT).join(LEGACY_JOURNAL);
+    fs::create_dir(dir.join(CURRENT))?;
+    let mut original = serde_json::to_vec(first)?;
+    original.push(b'\n');
+    fs::write(&journal, &original)?;
     let valid = fs::metadata(&journal)?.len();
     let line = serde_json::to_vec(next)?;
     OpenOptions::new()
@@ -160,14 +164,23 @@ fn restart_repairs_torn_tail_and_recovers_watermark() -> Result<()> {
         .write_all(&line[..line.len() / 2])?;
     File::create(dir.join(CURRENT).join(ARCHIVE))?;
     let mut store = Store::open(dir, &cfg, next.received_ms, IdPolicy::Sequential)?;
+    assert_eq!(store.activity().journal_format, Some("legacy"));
     assert_eq!(fs::metadata(&journal)?.len(), valid);
     assert_eq!(store.last_id(), first.id.number());
     assert!(!store.append(first)?);
     assert!(store.append(next)?);
     store.shutdown()?;
     drop(store);
+    original.extend_from_slice(&line);
+    original.push(b'\n');
+    assert_eq!(fs::read(&journal)?, original);
     let store = Store::open(dir, &cfg, end, IdPolicy::Sequential)?;
     assert!(store.snapshots()[0].partial);
+    assert!(
+        !dir.join(start(first, &cfg).to_string())
+            .join(LEGACY_JOURNAL)
+            .exists()
+    );
     assert_eq!(
         serde_json::to_value(read(dir, &store.snapshots()[0])?)?,
         serde_json::to_value(&rows[..2])?
@@ -176,15 +189,20 @@ fn restart_repairs_torn_tail_and_recovers_watermark() -> Result<()> {
     let mut store = Store::open(dir, &cfg, end + 1, IdPolicy::Sequential)?;
     assert_eq!(store.last_id(), next.id.number());
     assert!(!store.append(next)?);
+    assert!(store.append(rows.last().unwrap())?);
+    store.shutdown()?;
+    assert_eq!(store.activity().journal_format, Some("lz4"));
+    assert!(dir.join(CURRENT).join(JOURNAL).exists());
+    assert!(!journal.exists());
     Ok(())
 }
 
 #[test]
-fn recovery_preserves_a_malformed_complete_journal() -> Result<()> {
+fn recovery_preserves_a_malformed_complete_legacy_journal() -> Result<()> {
     let root = tempdir()?;
     let dir = root.path();
     fs::create_dir(dir.join(CURRENT))?;
-    let journal = dir.join(CURRENT).join(JOURNAL);
+    let journal = dir.join(CURRENT).join(LEGACY_JOURNAL);
     let row = &recorded_trades()[0];
     let mut line = serde_json::to_vec(row)?;
     line.pop();
@@ -192,6 +210,151 @@ fn recovery_preserves_a_malformed_complete_journal() -> Result<()> {
     fs::write(&journal, &line)?;
     assert!(Store::open(dir, &config(), row.received_ms, IdPolicy::Sequential).is_err());
     assert_eq!(fs::read(&journal)?, line);
+    Ok(())
+}
+
+#[test]
+fn restart_replays_complete_blocks_and_trims_only_a_short_tail() -> Result<()> {
+    let cfg = config();
+    let rows = recorded_trades();
+    let first = &rows[0];
+    let end = start(first, &cfg) + cfg.interval_ms();
+    let batch = &rows[..rows.partition_point(|t| t.received_ms < end)];
+    let split = batch.len() / 2;
+    let root = tempdir()?;
+    let path = root.path().join(CURRENT).join(JOURNAL);
+    let mut store = Store::open(root.path(), &cfg, first.received_ms, IdPolicy::Sequential)?;
+    for row in &batch[..split] {
+        assert!(store.append(row)?);
+    }
+    store.tick(first.received_ms)?;
+    let boundary = fs::metadata(&path)?.len() as usize;
+    for row in &batch[split..] {
+        assert!(store.append(row)?);
+    }
+    store.shutdown()?;
+    drop(store);
+    let complete = fs::read(&path)?;
+    assert!(boundary > 0 && complete.len() > boundary + 20);
+
+    // Crash in the header, after the header, inside the payload, or after it.
+    for cut in [
+        boundary + 3,
+        boundary + 20,
+        complete.len() - 1,
+        complete.len(),
+    ] {
+        let copy = tempdir()?;
+        let dir = copy.path();
+        fs::create_dir(dir.join(CURRENT))?;
+        let journal = dir.join(CURRENT).join(JOURNAL);
+        fs::write(&journal, &complete[..cut])?;
+        let mut store = Store::open(dir, &cfg, first.received_ms, IdPolicy::Sequential)?;
+        let intact = cut == complete.len();
+        let valid = if intact { cut } else { boundary };
+        let count = if intact { batch.len() } else { split };
+        assert_eq!(fs::read(&journal)?, &complete[..valid]);
+        assert_eq!(store.last_id(), batch[count - 1].id.number());
+        let activity = store.activity();
+        assert_eq!(activity.input_bytes, 0);
+        assert_eq!(activity.journal_bytes, 0);
+        assert_eq!(store.current_bytes(), valid as u64 + activity.archive_bytes);
+        for (index, row) in batch.iter().enumerate() {
+            assert_eq!(store.append(row)?, index >= count);
+        }
+        store.tick(end)?;
+        assert_eq!(
+            serde_json::to_value(read(dir, &store.snapshots()[0])?)?,
+            serde_json::to_value(batch)?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn complete_block_corruption_is_preserved_for_inspection() -> Result<()> {
+    let root = tempdir()?;
+    let dir = root.path();
+    let cfg = config();
+    let rows = recorded_trades();
+    let now = rows[0].received_ms;
+    let mut store = Store::open(dir, &cfg, now, IdPolicy::Sequential)?;
+    store.append(&rows[0])?;
+    store.append(&rows[1])?;
+    store.shutdown()?;
+    drop(store);
+    let path = dir.join(CURRENT).join(JOURNAL);
+    let complete = fs::read(&path)?;
+    // Damage the magic, stored length, header checksum and payload in turn.
+    for offset in [0, 8, 16, complete.len() - 1] {
+        let mut damaged = complete.clone();
+        damaged[offset] ^= 1;
+        fs::write(&path, &damaged)?;
+        assert!(Store::open(dir, &cfg, now, IdPolicy::Sequential).is_err());
+        assert_eq!(fs::read(&path)?, damaged);
+    }
+    Ok(())
+}
+
+#[test]
+fn storage_counters_track_journal_and_archive_bytes_across_rotation_and_clear() -> Result<()> {
+    let root = tempdir()?;
+    let dir = root.path();
+    let cfg = config();
+    let rows = recorded_trades();
+    let begin = start(&rows[0], &cfg);
+    let end = begin + cfg.interval_ms();
+    let mut store = Store::open(dir, &cfg, begin, IdPolicy::Sequential)?;
+    let mut expected = Vec::new();
+    for trade in rows.iter().take_while(|t| t.received_ms < end) {
+        assert!(store.append(trade)?);
+        serde_json::to_writer(&mut expected, trade)?;
+        expected.push(b'\n');
+    }
+    store.tick(end - 1)?;
+    let active = store.activity();
+    let journal = dir.join(CURRENT).join(JOURNAL);
+    assert_eq!(active.journal_format, Some("lz4"));
+    assert_eq!(active.input_bytes, expected.len() as u64);
+    assert_eq!(active.journal_bytes, fs::metadata(&journal)?.len());
+    assert!(active.journal_bytes < active.input_bytes);
+    assert_eq!(
+        store.current_bytes(),
+        active.journal_bytes + active.archive_bytes
+    );
+    assert!(active.last_flush_ms.is_some());
+    assert!(active.compression_ratio.is_none());
+
+    store.tick(end)?;
+    let sealed = store.activity();
+    let archive = snapshot_path(dir, begin);
+    let mut actual = Vec::new();
+    GzDecoder::new(File::open(&archive)?).read_to_end(&mut actual)?;
+    assert_eq!(actual, expected);
+    assert_eq!(sealed.archive_bytes, fs::metadata(&archive)?.len());
+    assert_eq!(sealed.journal_bytes, active.journal_bytes);
+    assert_eq!(sealed.journal_format, None);
+    assert_eq!(
+        sealed.compression_ratio,
+        Some(expected.len() as f64 / sealed.archive_bytes as f64)
+    );
+    assert!(sealed.last_seal_ms.is_some());
+    assert_eq!(store.current_bytes(), 0);
+
+    // Clearing a second open window must not subtract earlier writes.
+    let last = rows.last().unwrap();
+    assert!(store.append(last)?);
+    store.tick(last.received_ms)?;
+    let before = store.activity();
+    assert!(before.journal_bytes > sealed.journal_bytes);
+    store.clear(last.received_ms)?;
+    let after = store.activity();
+    assert_eq!(store.current_bytes(), 0);
+    assert_eq!(after.input_bytes, before.input_bytes);
+    assert_eq!(after.journal_bytes, before.journal_bytes);
+    assert_eq!(after.archive_bytes, before.archive_bytes);
+    assert_eq!(after.compression_ratio, sealed.compression_ratio);
+    assert_eq!(after.journal_format, None);
     Ok(())
 }
 

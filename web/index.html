@@ -63,6 +63,7 @@
         <div class="row" id="status-controls"><span class="sub" id="refreshed"></span><button id="refresh">Refresh</button></div>
       </div>
       <p role="alert" class="error" id="problem" hidden></p>
+      <p role="alert" class="error" id="storage-alert" hidden></p>
       <section id="streams" aria-label="Streams">
         <div class="between toolbar">
           <input id="filter" type="search" aria-label="Filter streams" placeholder="Filter streams" autocomplete="off">
@@ -86,6 +87,11 @@
         <div class="panel monitoring">
           <h2>Resource usage</h2>
           <div id="resources"></div>
+        </div>
+        <div class="panel monitoring" id="storage" hidden>
+          <h2>Storage</h2>
+          <div id="storage-metrics"></div>
+          <p class="hint">Totals count data written since each stream’s writer started. Archive writes include replayed data.</p>
         </div>
         <div class="panel controls">
           <h2>Service controls</h2>

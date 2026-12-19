@@ -30,6 +30,9 @@ impl Service {
         Self::start_with_origin("").await
     }
     async fn start_with_origin(origin: &str) -> Result<Self> {
+        Self::start_with_limits(origin, 0, 0).await
+    }
+    async fn start_with_limits(origin: &str, max_cache: u64, min_free: u64) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
         let process = Command::new(env!("CARGO_BIN_EXE_apex-tickache"))
@@ -37,6 +40,8 @@ impl Service {
             .env("TICKACHE_BIND", addr.to_string())
             .env_remove("NOTIFY_SOCKET")
             .env("TICKACHE_ORIGINS", origin)
+            .env("TICKACHE_MAX_CACHE_BYTES", max_cache.to_string())
+            .env("TICKACHE_MIN_FREE_BYTES", min_free.to_string())
             .spawn()?;
         let mut s = Self {
             process,
@@ -159,11 +164,40 @@ async fn local_server_restarts_and_stops() -> Result<()> {
     let mut s = Service::start().await?;
     let page = s.client.get(&s.address).send().await?.text().await?;
     assert!(page.contains("APEX"));
-    assert_eq!(s.get("status").await?["subscriptions"], json!([]));
+    let status = s.get("status").await?;
+    assert_eq!(status["subscriptions"], json!([]));
+    assert_eq!(
+        status["storage_pressure"],
+        json!({"max_cache_bytes":0,"min_free_bytes":0,"suspended":false,"reason":null})
+    );
     let before = s.token();
     s.restart().await?;
     assert_eq!(before, s.token());
     assert_eq!(s.get("status").await?["samples"], 0);
+    s.stop().await
+}
+
+#[tokio::test]
+async fn disk_reserve_blocks_capture_before_exchange_discovery() -> Result<()> {
+    let mut s = Service::start_with_limits("", 0, u64::MAX).await?;
+    let status = s.get("status").await?;
+    let pressure = &status["storage_pressure"];
+    assert_eq!(pressure["min_free_bytes"], u64::MAX);
+    assert_eq!(pressure["suspended"], true);
+    assert!(matches!(
+        pressure["reason"].as_str(),
+        Some("disk_reserve" | "disk_unavailable")
+    ));
+    let response = s
+        .post("subscriptions")
+        .json(&json!({
+            "exchange":"binance","symbol":"SOLUSDT","feed":"trades","market":"futures",
+            "interval_minutes":15,"retention_hours":48
+        }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(s.get("subscriptions").await?["subscriptions"], json!([]));
     s.stop().await
 }
 
@@ -369,6 +403,60 @@ async fn live_binance() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "Checks suspension, restart and automatic resume on a private live Binance recorder"]
+async fn live_storage_limit() -> Result<()> {
+    // Even one real record crosses this threshold. No other recorder shares
+    // the test's temporary directory or listener.
+    let mut s = Service::start_with_limits("", 1, 0).await?;
+    let id = "binance-futures-SOLUSDT-agg_trades";
+    s.post("subscriptions")
+        .json(&json!({
+            "exchange":"binance","symbol":"SOLUSDT","feed":"agg_trades",
+            "market":"futures","interval_minutes":15,"retention_hours":48
+        }))
+        .send()
+        .await?
+        .error_for_status()?;
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        let status = s.get("status").await?;
+        if status["storage_pressure"]["suspended"] == true {
+            let sub = &status["subscriptions"][0];
+            assert_eq!(status["storage_pressure"]["reason"], "cache_limit");
+            assert_eq!(sub["state"], "suspended");
+            assert_eq!(sub["quality"]["assessment"], "suspended");
+            assert!(sub["storage"]["journal_bytes"].as_u64().unwrap() > 0);
+            break;
+        }
+        ensure!(Instant::now() < deadline, "Capture did not suspend");
+        sleep(Duration::from_millis(250)).await;
+    }
+    s.restart().await?;
+    let status = s.get("status").await?;
+    let sub = &status["subscriptions"][0];
+    assert_eq!(sub["state"], "suspended");
+    assert_eq!(sub["received"], 0);
+    assert!(sub["cache_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(sub["storage"]["journal_bytes"], 0);
+    s.client
+        .delete(format!("{}/api/v1/cache/{id}", s.address))
+        .bearer_auth(s.token())
+        .send()
+        .await?
+        .error_for_status()?;
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        let status = s.get("status").await?;
+        if status["subscriptions"][0]["received"].as_u64().unwrap() > 0 {
+            break;
+        }
+        ensure!(Instant::now() < deadline, "Capture did not resume");
+        sleep(Duration::from_millis(250)).await;
+    }
+    s.stop().await
+}
+
+#[tokio::test]
 #[ignore = "Waits for a UTC boundary and uses the public Binance Futures API."]
 async fn live_snapshot() -> Result<()> {
     let mut s = Service::start().await?;
@@ -381,6 +469,15 @@ async fn live_snapshot() -> Result<()> {
         .await?
         .error_for_status()?;
     verify_snapshot(&s, "binance-futures-SOLUSDT-trades").await?;
+    let streams = s.get("subscriptions").await?;
+    let storage = &streams["subscriptions"][0]["storage"];
+    assert!(storage["input_bytes"].as_u64().unwrap() > 0);
+    assert!(storage["journal_bytes"].as_u64().unwrap() > 0);
+    assert!(storage["archive_bytes"].as_u64().unwrap() > 0);
+    assert!(storage["compression_ratio"].as_f64().unwrap() > 0.0);
+    assert!((1..=2048).contains(&storage["peak_queue_depth"].as_u64().unwrap()));
+    latency_ms(&storage["last_flush_ms"]);
+    latency_ms(&storage["last_seal_ms"]);
     s.stop().await
 }
 

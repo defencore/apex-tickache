@@ -220,14 +220,17 @@ async fn status(State(app): State<App>) -> Json<Value> {
     } else {
         json!(&*app.host.borrow())
     };
-    v["subscriptions"] = json!(subscriptions);
+    v["subscriptions"] = Value::Array(subscriptions);
+    v["storage_pressure"] = app.engine.storage_pressure();
     v["uptime_ms"] = json!(app.started.elapsed().as_millis());
     v["receive_p999_ms"] = json!(app.engine.latency.p999_ms());
     v["samples"] = json!(app.engine.latency.samples());
     Json(v)
 }
 async fn subscriptions(State(app): State<App>) -> Json<Value> {
-    Json(json!({"subscriptions":app.engine.status().await}))
+    let mut result = json!({});
+    result["subscriptions"] = Value::Array(app.engine.status().await);
+    Json(result)
 }
 
 async fn mutate(app: App, change: Change) -> Result<StatusCode, ApiError> {

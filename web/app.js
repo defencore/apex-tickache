@@ -257,7 +257,7 @@ function disconnect() {
   $("#token").value = "";
   reveal(false);
   for (const modal of all("dialog[open]")) dismiss(modal);
-  for (const target of ["#stream-list", "#resources", "#files", "#detail-content", "#source", "#pairs"]) {
+  for (const target of ["#stream-list", "#resources", "#storage-metrics", "#storage-alert", "#files", "#detail-content", "#source", "#pairs"]) {
     $(target).replaceChildren();
   }
   $("#server").className = "dot";
@@ -265,6 +265,7 @@ function disconnect() {
   $("#gateway").hidden = false;
   $("nav").hidden = $("#disconnect").hidden = $("#dashboard").hidden = true;
   $("#problem").hidden = true;
+  $("#storage-alert").hidden = true;
   $("#notice").hidden = true;
   $("#token").focus();
 }
@@ -291,6 +292,7 @@ for (const node of all("nav button")) node.onclick = () => switchView(node.datas
 function showProblem(message) {
   $("#problem").textContent = message;
   $("#problem").hidden = !message;
+  if (message) $("#storage-alert").hidden = true;
   for (const item of all("nav button")) {
     $("#" + item.dataset.view).hidden = (!!message && view !== "api" && view !== "schemas") || view !== item.dataset.view;
   }
@@ -320,17 +322,57 @@ setInterval(() => {
   if (session && !document.hidden && !$("#dashboard").hidden && !$("dialog[open]")) refresh();
 }, 10000);
 
+function writeMetrics(storage) {
+  const rate = storage.write_bytes_per_second;
+  return {
+    "Live input": bytes(storage.input_bytes),
+    "Recent write rate": rate == null ? "—" : bytes(rate) + "/s",
+    "Journal writes": bytes(storage.journal_bytes),
+    "Archive writes": bytes(storage.archive_bytes),
+  };
+}
+
+function renderStorage(pressure, disk) {
+  const alert = $("#storage-alert");
+  alert.hidden = !pressure?.suspended;
+  if (pressure?.suspended) {
+    const reason = {
+      cache_limit: "Cache limit reached. Wait for expiry or download needed snapshots before clearing a stream’s cache.",
+      disk_reserve: "Free disk space is below the reserve. Free up space on the cache volume.",
+      disk_unavailable: "Free disk space could not be checked. Check the cache volume and permissions.",
+    }[pressure.reason] ?? "Check disk space and cache limits.";
+    const message = "Recording suspended. " + reason + " Enabled streams resume automatically when storage is available.";
+    if (alert.textContent !== message) alert.textContent = message;
+  }
+  $("#storage").hidden = !pressure;
+  if (!pressure) return;
+  const totals = {input_bytes: 0, journal_bytes: 0, archive_bytes: 0, write_bytes_per_second: 0};
+  const keys = Object.keys(totals);
+  for (const {storage} of streams) {
+    for (const key of keys) {
+      totals[key] = totals[key] == null || storage?.[key] == null ? null : totals[key] + storage[key];
+    }
+  }
+  $("#storage-metrics").replaceChildren(details({
+    ...disk,
+    "Cache limit": pressure.max_cache_bytes === 0 ? "Disabled" : bytes(pressure.max_cache_bytes),
+    "Free space reserve": pressure.min_free_bytes === 0 ? "Disabled" : bytes(pressure.min_free_bytes),
+    ...writeMetrics(totals),
+  }));
+}
+
 function render(status) {
   if (!Array.isArray(status?.subscriptions)) throw new Error("Stream data unavailable.");
   streams = status.subscriptions;
   const totalBytes = streams.reduce((total, s) => total + s.cache_bytes, 0);
+  const disk = {"Cache size": bytes(totalBytes), "Free disk": bytes(status.disk_free_bytes)};
+  renderStorage(status.storage_pressure, disk);
   $("#resources").replaceChildren(details({
     "Service CPU": percent(status.cpu_percent),
     "Host CPU": percent(status.host_cpu_percent),
     "Service memory": bytes(status.memory_bytes),
     "Host memory": status.host_memory_bytes == null ? "—" : bytes(status.host_memory_bytes) + " of " + bytes(status.host_memory_total_bytes),
-    "Cache size": bytes(totalBytes),
-    "Free disk": bytes(status.disk_free_bytes),
+    ...(status.storage_pressure ? {} : disk),
     "Receive p99.9": latency(status.receive_p999_ms),
     "Received records": number(status.samples),
     "Uptime": uptime(status.uptime_ms / 1000),
@@ -403,14 +445,19 @@ function historyNote(s) {
   const source = recoveryMode(s) === "paged" ? "paginated trade history" : "recent trades";
   return "Checks use " + source + " and cover only detected interruptions. ID gaps remain unknown.";
 }
+function hasNextClose(s) {
+  return s.next_close_ms && (s.current_rows || !["paused", "suspended"].includes(s.state));
+}
+
 function streamSummary(s) {
   const summary = element("div", "", details({
     "Status": capitalize(s.state), "Last received": s.last_received_ms ? stamp(s.last_received_ms) + " UTC" : "—",
     "Window": s.interval_minutes + " min", "Retention": s.retention_hours + " h",
-    "Open rows": number(s.current_rows), "Next close": s.state === "paused" && !s.current_rows ? "—" : stamp(s.next_close_ms) + " UTC",
+    "Open rows": number(s.current_rows), "Next close": hasNextClose(s) ? stamp(s.next_close_ms) + " UTC" : "—",
     "Snapshots": number(s.snapshot_count), "Cache size": bytes(s.cache_bytes),
   }));
   if (s.last_error) summary.append(element("p", "error", s.last_error));
+  if (s.state === "suspended") summary.append(element("p", "caution", "Recording resumes automatically when storage is available. Pause this stream to keep it stopped."));
   if (canRecover(s)) {
     const state = s.recovery ? capitalize(s.recovery.state) : "Unknown";
     summary.append(element("p", s.gaps || incompleteCheck(s) ? "caution" : "hint", "Automatic backfill · " + state + " · " + coverageText(s)));
@@ -464,6 +511,17 @@ function timingPanel(initial, modal, summary) {
       "Overall receive p99.9": latency(s.receive_p999_ms),
       ["Overall " + source + " age p99.9"]: age == null ? "—" : number(age) + " ms",
     }));
+    const storage = s.storage;
+    if (storage) {
+      totals.append(element("h3", "", "Storage and compression"), details({
+        ...writeMetrics(storage),
+        "Open journal": storage.journal_format === "lz4" ? "LZ4" : storage.journal_format && capitalize(storage.journal_format),
+        "Archive ratio": storage.compression_ratio == null ? "—" : storage.compression_ratio.toFixed(2) + "×",
+        "Last flush": latency(storage.last_flush_ms),
+        "Last seal": latency(storage.last_seal_ms),
+        "Peak queue depth": number(storage.peak_queue_depth),
+      }), element("p", "hint", "Totals reset when the writer starts. Archive ratio compares raw and gzip sizes for closed windows."));
+    }
     const q = s.quality;
     if (!q) throw new Error("Timing data unavailable for this stream.");
     failure.hidden = true;
@@ -774,7 +832,7 @@ function renderSnapshots() {
     return;
   }
   const s = source();
-  const next = s.next_close_ms && s.state !== "paused" ? " · Next close " + stamp(s.next_close_ms) + " UTC" : "";
+  const next = hasNextClose(s) ? " · Next close " + stamp(s.next_close_ms) + " UTC" : "";
   $("#coverage").textContent = counted(snapshots.length, "snapshot") + " · " + s.interval_minutes + " min · " + s.retention_hours + " h retention · NDJSON.gz" + next;
   if (hasSequence(s)) {
     $("#coverage").append(element("span", "coverage-note",

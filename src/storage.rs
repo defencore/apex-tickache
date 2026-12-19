@@ -1,16 +1,21 @@
 //! Single-owner disk store. Run on a dedicated writer thread, never a socket task.
 //! After any I/O error the owner must discard the store and reopen from disk.
 
+mod activity;
+mod journal;
 pub(crate) mod reconcile;
 pub(crate) mod repair;
 
 use std::{
     collections::HashSet,
-    fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, BufWriter, Read, Write},
+    fs::{self, File},
+    io::Write,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
+pub(crate) use activity::Activity;
+use activity::{Archive, Totals};
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, write::GzEncoder};
 
@@ -20,7 +25,9 @@ use crate::model::{
 
 const CURRENT: &str = "current";
 const RETIRED: &str = ".retired";
-const JOURNAL: &str = "trades.jsonl";
+const JOURNAL: &str = "trades.atj";
+const LEGACY_JOURNAL: &str = "trades.jsonl";
+const BATCH: usize = 8 * 1024;
 const ARCHIVE: &str = "trades.jsonl.gz";
 const META: &str = "snapshot.json";
 const MAX_ROW: usize = 64 * 1024;
@@ -46,8 +53,10 @@ pub(crate) fn archive_path(dir: &Path, snapshot: &Snapshot) -> PathBuf {
 struct Window {
     stats: Snapshot,
     missing: Vec<(u64, u64)>,
-    journal: BufWriter<File>,
-    encoder: GzEncoder<BufWriter<File>>,
+    journal: journal::Writer,
+    pending: Vec<u8>,
+    encoder: GzEncoder<Archive>,
+    last_flush_ms: Option<f64>,
 }
 
 impl Window {
@@ -60,10 +69,7 @@ impl Window {
     ) -> Result<Self> {
         let current = dir.join(CURRENT);
         fs::create_dir_all(&current)?;
-        let journal = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(current.join(JOURNAL))?;
+        let journal = journal::Writer::open(&current)?;
         let archive = File::create(current.join(ARCHIVE))?;
         Ok(Self {
             missing: Vec::new(),
@@ -81,8 +87,10 @@ impl Window {
                 interruptions: Vec::new(),
                 reconciliation: None,
             },
-            journal: BufWriter::new(journal),
-            encoder: GzEncoder::new(BufWriter::new(archive), Compression::fast()),
+            journal,
+            pending: Vec::with_capacity(BATCH),
+            encoder: GzEncoder::new(Archive::new(archive), Compression::fast()),
+            last_flush_ms: None,
         })
     }
 
@@ -94,20 +102,32 @@ impl Window {
         replay: bool,
         resume: Option<&TradeKey>,
     ) -> Result<()> {
-        if !replay {
-            if let Some(key) = resume {
-                // Persist the boundary and its first live fill in one journal
-                // record. The public archive contains only the original row.
-                self.journal.write_all(b"{\"resume_after\":")?;
-                serde_json::to_writer(&mut self.journal, key)?;
-                self.journal.write_all(b",\"trade\":")?;
-                self.journal.write_all(&line[..line.len() - 1])?;
-                self.journal.write_all(b"}\n")?;
-            } else {
-                self.journal.write_all(line)?;
+        if replay {
+            // The journal already contains this row. Rebuild only the gzip member.
+            self.encoder.write_all(line)?;
+        } else if let Some(key) = resume {
+            self.flush_batch()?;
+            // Keep the marker and first live trade in one frame. Only the
+            // unwrapped trade is part of the public download.
+            let started = Instant::now();
+            self.pending.extend_from_slice(br#"{"resume_after":"#);
+            serde_json::to_writer(&mut self.pending, key)?;
+            self.pending.extend_from_slice(br#","trade":"#);
+            self.pending.extend_from_slice(&line[..line.len() - 1]);
+            self.pending.extend_from_slice(b"}\n");
+            self.journal.append(&self.pending)?;
+            self.pending.clear();
+            self.encoder.write_all(line)?;
+            self.last_flush_ms = Some(started.elapsed().as_micros() as f64 / 1_000.0);
+        } else {
+            if self.pending.len() + line.len() > BATCH {
+                self.flush_batch()?;
+            }
+            self.pending.extend_from_slice(line);
+            if self.pending.len() >= BATCH {
+                self.flush_batch()?;
             }
         }
-        self.encoder.write_all(line)?;
         let stats = &mut self.stats;
         stats.last_id.clone_from(id);
         stats.rows += 1;
@@ -126,18 +146,32 @@ impl Window {
         Ok(())
     }
 
-    fn sync(&mut self) -> Result<()> {
-        self.journal.flush()?;
-        self.journal.get_ref().sync_all()?;
+    fn flush_batch(&mut self) -> Result<()> {
+        if !self.pending.is_empty() {
+            let started = Instant::now();
+            self.journal.append(&self.pending)?;
+            self.encoder.write_all(&self.pending)?;
+            self.pending.clear();
+            self.last_flush_ms = Some(started.elapsed().as_micros() as f64 / 1_000.0);
+        }
         Ok(())
     }
 
-    fn publish(mut self, dir: &Path) -> Result<Snapshot> {
+    fn sync(&mut self) -> Result<()> {
+        self.flush_batch()?;
+        self.journal.sync()
+    }
+
+    fn publish(mut self, dir: &Path, totals: &mut Totals) -> Result<Snapshot> {
         self.sync()?;
-        let mut archive = self.encoder.finish()?;
-        archive.flush()?;
-        archive.get_ref().sync_all()?;
-        self.stats.bytes = archive.get_ref().metadata()?.len();
+        let archive = self.encoder.finish()?;
+        let bytes = archive.finish()?;
+        totals.journal += self.journal.written;
+        totals.archive += bytes;
+        totals.sealed_raw += self.stats.bytes;
+        totals.sealed_gzip += bytes;
+        totals.last_flush_ms = self.last_flush_ms.or(totals.last_flush_ms);
+        self.stats.bytes = bytes;
         let current = dir.join(CURRENT);
         let mut meta = File::create(current.join(META))?;
         serde_json::to_writer(&mut meta, &self.stats)?;
@@ -146,7 +180,7 @@ impl Window {
         let target = dir.join(self.stats.start_ms.to_string());
         fs::rename(current, &target)?;
         File::open(dir)?.sync_all()?;
-        fs::remove_file(target.join(JOURNAL))?;
+        fs::remove_file(target.join(self.journal.name))?;
         Ok(self.stats)
     }
 }
@@ -187,6 +221,7 @@ pub struct Store {
     opened_ms: u64,
     pending_partial: bool,
     line: Vec<u8>,
+    totals: Totals,
 }
 
 impl Store {
@@ -235,8 +270,10 @@ impl Store {
                 path.display()
             );
             // Crash after the publication rename, before journal cleanup.
-            if path.join(JOURNAL).try_exists()? {
-                fs::remove_file(path.join(JOURNAL))?;
+            for name in [JOURNAL, LEGACY_JOURNAL] {
+                if path.join(name).try_exists()? {
+                    fs::remove_file(path.join(name))?;
+                }
             }
             // A crash can leave either a previous version or an uncommitted
             // new file. Only the version selected by snapshot.json is live.
@@ -281,6 +318,7 @@ impl Store {
             opened_ms: now_ms,
             pending_partial: false,
             line: Vec::with_capacity(256),
+            totals: Totals::default(),
         };
         store.recover()?;
         store.tick(now_ms)?;
@@ -311,28 +349,9 @@ impl Store {
     }
 
     fn recover(&mut self) -> Result<()> {
-        let journal = self.dir.join(CURRENT).join(JOURNAL);
-        if !journal.try_exists()? {
-            return Ok(());
-        }
-        let file = OpenOptions::new().read(true).write(true).open(journal)?;
-        let mut reader = BufReader::new(file);
-        let mut valid_bytes = 0;
-        loop {
+        let valid = journal::recover(&self.dir.join(CURRENT), |line| {
             self.line.clear();
-            let n = reader
-                .by_ref()
-                .take(MAX_ROW as u64 + 1)
-                .read_until(b'\n', &mut self.line)?;
-            if n == 0 {
-                break;
-            }
-            ensure!(n <= MAX_ROW, "oversized journal record");
-            if self.line.last() != Some(&b'\n') {
-                // Only a torn suffix is safe to discard. Keep malformed full rows for diagnosis.
-                reader.get_ref().set_len(valid_bytes)?;
-                break;
-            }
+            self.line.extend_from_slice(line);
             let row: Record = if self.line.starts_with(br#"{"resume_after":"#) {
                 #[derive(serde::Deserialize)]
                 struct Resume {
@@ -360,7 +379,10 @@ impl Store {
                 ),
             }
             ensure!(self.record(&row, true)?, "out-of-order journal");
-            valid_bytes += n as u64;
+            Ok(())
+        })?;
+        if let Some(window) = &mut self.active {
+            window.journal.recovered = valid;
         }
         Ok(())
     }
@@ -429,6 +451,9 @@ impl Store {
         let active = self.active.as_mut().expect("window initialized above");
         let resume = self.resume.take();
         active.write(row.id(), missing, &self.line, replay, resume.as_ref())?;
+        if !replay {
+            self.totals.input += self.line.len() as u64;
+        }
         if self.history
             && let Record::Trade(trade) = row
         {
@@ -448,7 +473,9 @@ impl Store {
 
     fn seal(&mut self) -> Result<()> {
         if let Some(window) = self.active.take() {
-            let snapshot = window.publish(&self.dir)?;
+            let started = Instant::now();
+            let snapshot = window.publish(&self.dir, &mut self.totals)?;
+            self.totals.last_seal_ms = Some(started.elapsed().as_micros() as f64 / 1_000.0);
             self.floor_ms = snapshot.end_ms;
             self.snapshots.push(snapshot);
         }
@@ -476,13 +503,15 @@ impl Store {
 
     // Only the writer can select the directory. A response may span a
     // rotation, cache clear or expiry while the exchange is serving it.
-    pub fn stage_history(&mut self, start: u64, gap: &Interruption, bytes: &[u8]) -> Result<()> {
-        let folder = if let Some(window) = self.active.as_mut()
+    pub fn stage_history(&self, start: u64, gap: &Interruption, bytes: &[u8]) -> Result<()> {
+        let folder = if let Some(window) = self.active.as_ref()
             && window.stats.start_ms == start
             && window.stats.interruptions.contains(gap)
         {
-            // Persist the marker before its history can survive a crash.
-            window.sync()?;
+            // The marker was appended immediately with the resumed trade.
+            // Sync it before staging history without flushing unrelated rows
+            // in a retryable operation that could partially append a block.
+            window.journal.sync()?;
             self.dir.join(CURRENT)
         } else if self
             .snapshots
@@ -524,7 +553,7 @@ impl Store {
             self.seal()?;
             self.floor_ms = start;
         } else if let Some(window) = &mut self.active {
-            window.journal.flush()?;
+            window.flush_batch()?;
         }
         // Keep the interval overlapping the retention cutoff so no in-range rows are lost.
         let cutoff = now_ms.saturating_sub(self.retention);
@@ -559,7 +588,11 @@ impl Store {
     }
 
     pub fn clear(&mut self, now_ms: u64) -> Result<()> {
-        self.active = None;
+        if let Some(window) = self.active.take() {
+            self.totals.journal += window.journal.written;
+            self.totals.archive += window.encoder.get_ref().bytes;
+            self.totals.last_flush_ms = window.last_flush_ms.or(self.totals.last_flush_ms);
+        }
         let current = self.dir.join(CURRENT);
         if current.try_exists()? {
             self.retire(&current)?;
@@ -595,7 +628,12 @@ impl Store {
     }
 
     pub fn current_bytes(&self) -> u64 {
-        self.active.as_ref().map_or(0, |w| w.stats.bytes)
+        self.active.as_ref().map_or(0, |w| {
+            w.journal.recovered
+                + w.journal.written
+                + w.pending.len() as u64
+                + w.encoder.get_ref().bytes
+        })
     }
 
     pub fn active_gaps(&self) -> Option<(u64, &[(u64, u64)])> {

@@ -204,7 +204,10 @@ impl Gate {
         };
         cache
             .load(async {
-                let body = self.get(path).await?;
+                // Only identities and trading status are read from the catalog.
+                // Keep the decimal-size header on trade and history requests.
+                pace(&self.next_request, Duration::from_millis(125)).await;
+                let body = self.client.get_catalog(&format!("{API}/{path}")).await?;
                 tokio::task::spawn_blocking(move || instruments(&body, market)).await?
             })
             .await

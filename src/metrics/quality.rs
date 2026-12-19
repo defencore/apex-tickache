@@ -167,6 +167,7 @@ impl Quality {
 
         let (assessment, reason) = match state {
             "paused" => ("paused", "Collection is paused."),
+            "suspended" => ("suspended", "Collection is suspended by a storage limit."),
             "connecting" => ("connecting", "Waiting for the exchange connection."),
             "retrying" => (
                 "retrying",

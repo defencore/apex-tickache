@@ -13,6 +13,7 @@
 **/token
 **/token.tmp
 **/streams/
+*.atj
 *.jsonl
 *.jsonl.gz
 *.log

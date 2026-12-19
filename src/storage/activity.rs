@@ -1,0 +1,90 @@
+//! Per-writer counters. Only the writer touches these on the ingestion path.
+use super::{JOURNAL, Store};
+use std::{
+    fs::File,
+    io::{self, BufWriter, Write},
+};
+
+// Count bytes submitted to the buffered file without a metadata query per tick.
+pub(super) struct Archive {
+    out: BufWriter<File>,
+    pub bytes: u64,
+}
+
+impl Archive {
+    pub fn new(file: File) -> Self {
+        Self {
+            out: BufWriter::new(file),
+            bytes: 0,
+        }
+    }
+
+    pub fn finish(mut self) -> io::Result<u64> {
+        self.flush()?;
+        self.out.get_ref().sync_all()?;
+        Ok(self.bytes)
+    }
+}
+
+impl Write for Archive {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let written = self.out.write(data)?;
+        self.bytes += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Totals {
+    pub input: u64,
+    pub journal: u64,
+    pub archive: u64,
+    pub sealed_raw: u64,
+    pub sealed_gzip: u64,
+    pub last_flush_ms: Option<f64>,
+    pub last_seal_ms: Option<f64>,
+}
+
+#[derive(Default, serde::Serialize)]
+pub(crate) struct Activity {
+    pub input_bytes: u64,
+    pub journal_bytes: u64,
+    pub archive_bytes: u64,
+    pub compression_ratio: Option<f64>,
+    pub last_seal_ms: Option<f64>,
+    pub last_flush_ms: Option<f64>,
+    pub journal_format: Option<&'static str>,
+    pub peak_queue_depth: usize,
+    pub write_bytes_per_second: u64,
+}
+
+impl Store {
+    pub(crate) fn activity(&self) -> Activity {
+        let totals = &self.totals;
+        let mut result = Activity {
+            input_bytes: totals.input,
+            journal_bytes: totals.journal,
+            archive_bytes: totals.archive,
+            compression_ratio: (totals.sealed_gzip > 0)
+                .then(|| totals.sealed_raw as f64 / totals.sealed_gzip as f64),
+            last_seal_ms: totals.last_seal_ms,
+            last_flush_ms: totals.last_flush_ms,
+            ..Activity::default()
+        };
+        if let Some(window) = &self.active {
+            result.journal_bytes += window.journal.written;
+            result.archive_bytes += window.encoder.get_ref().bytes;
+            result.last_flush_ms = window.last_flush_ms.or(result.last_flush_ms);
+            result.journal_format = Some(if window.journal.name == JOURNAL {
+                "lz4"
+            } else {
+                "legacy"
+            });
+        }
+        result
+    }
+}

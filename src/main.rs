@@ -63,7 +63,10 @@ async fn run(root: PathBuf, bind: SocketAddr) -> Result<Action> {
     let origins = origins(bound)?;
     let token = Arc::new(files::Token::load(&root)?);
     let adapters = exchange::adapters()?;
-    let engine = Arc::new(engine::Engine::load(root.clone(), adapters).await?);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let host = metrics::monitor(root.clone());
+    let engine =
+        engine::Engine::load_guarded(root.clone(), adapters, host.clone(), stop.clone()).await?;
     let (control, mut commands) = mpsc::channel(1);
     let jobs = TaskTracker::new();
     let router = api::router(
@@ -71,7 +74,7 @@ async fn run(root: PathBuf, bind: SocketAddr) -> Result<Action> {
             engine: engine.clone(),
             token,
             control,
-            host: metrics::monitor(root.clone()),
+            host,
             started: Instant::now(),
             jobs: jobs.clone(),
         },
@@ -80,7 +83,6 @@ async fn run(root: PathBuf, bind: SocketAddr) -> Result<Action> {
     let check = engine.clone();
     let _watchdog = watchdog::start(move || check.healthy())?;
     tracing::info!(address=%bound,token_file=%root.join("token").display(),"APEX Tickache ready");
-    let stop = tokio_util::sync::CancellationToken::new();
     let mut server = tokio::spawn(
         axum::serve(listener, router)
             .with_graceful_shutdown(stop.clone().cancelled_owned())

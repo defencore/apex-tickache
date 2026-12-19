@@ -74,7 +74,7 @@ nav button[aria-current] { border-color: currentColor; font-weight: 600; }
 .dot { color: var(--muted); gap: 7px; overflow-wrap: anywhere; }
 .dot::before { content: ""; background: currentColor; width: 7px; height: 7px; border-radius: 50%; flex: none; }
 .live { color: #16744e; }
-.caution, .connecting, .retrying { color: #955400; }
+.caution, .connecting, .retrying, .suspended { color: #955400; }
 .failed { color: var(--red); }
 .panel, dialog { background: white; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 #gateway { width: min(422px, 100%); margin: clamp(46px, 13vh, 150px) auto; padding: 32px; box-shadow: 0 3px 10px #1b305608; }
@@ -122,7 +122,8 @@ dl { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 0 32px
 dl div { padding: 10px 0; border-top: 1px solid var(--line); display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 dt { color: var(--muted); }
 dd { text-align: right; overflow-wrap: anywhere; }
-#resources { padding: 0 22px 10px; }
+.monitoring > div { padding: 0 22px 10px; }
+.monitoring .hint { margin: 0 22px 16px; }
 #notice { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); width: max-content; max-width: 92%; padding: 10px 16px; border-radius: 6px; background: var(--ink); color: white; overflow-wrap: anywhere; }
 .error { margin-block: 14px; font-size: 14px; color: var(--red); border-left: 3px solid var(--red); background: #fff2f0; padding: 10px 12px; }
 dialog { width: min(460px, 94%); padding: 24px; max-height: 92dvh; overflow-y: auto; color: var(--ink); box-shadow: 0 12px 40px #13294524; }
@@ -139,6 +140,7 @@ dialog .end { justify-content: flex-end; flex-wrap: wrap; margin-top: 24px; }
 #detail td, #detail th { padding: 8px 11px; white-space: nowrap; }
 .quality { padding: 12px 0; border-block: 1px solid var(--line); color: var(--ink); }
 .quality summary { font-weight: 550; }
+.quality h3 { margin-top: 14px; font-size: 14px; }
 .quality strong { margin-right: 6px; }
 .quality dl { font-size: 13px; }
 .quality dl div { padding: 6px 0; }

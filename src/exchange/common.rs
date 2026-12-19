@@ -181,6 +181,17 @@ impl Client {
     pub async fn get(&self, url: &str) -> Result<Vec<u8>> {
         self.fetch(self.http.get(url)).await
     }
+    pub async fn get_catalog(&self, url: &str) -> Result<Vec<u8>> {
+        // Large instrument lists can take longer than a live market request.
+        // Some venues return uncompressed JSON even when gzip is requested.
+        self.fetch(
+            self.http
+                .get(url)
+                .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+                .timeout(Duration::from_secs(18)),
+        )
+        .await
+    }
     pub async fn get_with_header(
         &self,
         url: &str,

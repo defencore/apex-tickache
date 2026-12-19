@@ -158,8 +158,8 @@ tickache_api --output SOLUSDT.ndjson.gz "$API/subscriptions/$ID/download" &&
 | --- | --- |
 | `GET /exchanges` | List registered adapters and their supported feeds |
 | `GET /pairs?exchange=binance&market=spot` | List tradable pairs for Spot or Futures |
-| `GET /status` | Read CPU, RAM, free storage, latency, and per-stream state |
-| `GET /subscriptions` | List live, connecting, retrying, paused and failed streams |
+| `GET /status` | Read CPU, RAM, disk space, [storage limits](#storage-limits), latency and per-stream state |
+| `GET /subscriptions` | List all streams, including paused and suspended ones, with timing and write metrics |
 | `POST /subscriptions` | Create or resume a stream, or update a paused stream |
 | `DELETE /subscriptions/{id}` | Pause collection and retain the cache |
 | `DELETE /subscriptions/{id}?forget=true` | Remove the configuration of a paused, empty stream |
@@ -167,7 +167,7 @@ tickache_api --output SOLUSDT.ndjson.gz "$API/subscriptions/$ID/download" &&
 | `GET /subscriptions/{id}/snapshots/{start_ms}/preview` | Decode the first ten rows at most |
 | `GET /subscriptions/{id}/snapshots/{start_ms}` | Download a single gzip file |
 | `GET /subscriptions/{id}/download` | Stream matching snapshots as successive gzip members |
-| `DELETE /cache/{id}` or `DELETE /cache` | Delete current and sealed data for one or all streams. Active streams start collecting again |
+| `DELETE /cache/{id}` or `DELETE /cache` | Delete current and sealed data for one or all streams. Enabled streams resume when storage limits allow |
 | `POST /token` | Return a new token, replace the file and revoke the previous credential |
 | `POST /service/restart` | Drain, reload persistent state and recreate the server runtime in the same process |
 | `POST /service/stop` | Flush and exit successfully. Start the process externally to bring it back |
@@ -243,6 +243,8 @@ Prices and quantities retain decimal strings. OKX, Gate.io, HTX, KuCoin and MEXC
 | `TICKACHE_BIND` | `127.0.0.1:8787` | HTTP listener |
 | `TICKACHE_DATA_DIR` | `./data` | Token, subscriptions, process lock, journals and snapshots |
 | `TICKACHE_ORIGINS` | Empty for the standalone binary | Additional exact browser origins separated by commas, without paths or trailing slashes. The supplied systemd unit includes `https://apex.tickache.defencore.com`. |
+| `TICKACHE_MAX_CACHE_BYTES` | `0` (disabled) | Suspend capture when the combined cache reaches this many bytes |
+| `TICKACHE_MIN_FREE_BYTES` | `0` (disabled) | Suspend capture when free bytes on the data volume reach or fall below this reserve, or cannot be measured |
 
 Use an executable built for the VPS operating system and architecture. The included unit gives the process a private state directory, automatic recovery on failures and a 30-second systemd watchdog.
 
@@ -300,11 +302,41 @@ curl -i -X OPTIONS http://127.0.0.1:8787/api/v1/status \
 
 ## Operations and performance
 
-The async runtime uses two worker threads. Each saved subscription has an independent disk writer and a bounded queue of 2,048 messages. Backpressure slows the producer when full. Compression runs incrementally alongside the current raw journal. A directory rename publishes each completed snapshot atomically. The journal flushes roughly once per second and syncs at seal or graceful stop. A crash can lose queued or unsynced data. Recovery replays complete lines and truncates a torn final line. A malformed complete row or inconsistent archive stops startup for inspection.
-
-Budget disk for compressed history, open raw and compressed files, and temporary overhead. Time retention does not impose a hard disk quota. `cache_bytes` counts closed archive bytes plus open raw journal bytes. Monitor `disk_free_bytes` on the data volume. Stream file statistics refresh roughly once per second. Process CPU counts 100% per occupied logical core. Host CPU is measured across cores.
+The async runtime uses two worker threads. Each saved subscription has an independent disk writer and a bounded queue of 2,048 messages. A full queue slows the producer. Process CPU counts 100% per occupied logical core. Host CPU is measured across cores.
 
 Each adapter checks socket or HTTP timeouts. The supervisor reconnects with exponential backoff and jitter up to about a minute. An exchange outage appears as `retrying` in status. Local health checks monitor the runtime, control plane and writer heartbeats. Under systemd, a local stall or failed writer withholds watchdog notifications so the manager can restart the process. Investigate repeated failures, especially disk exhaustion, before restarting again.
+
+### Writes and recovery
+
+The writer batches records up to 8 KiB or roughly one second. Larger records form their own batch. Each batch feeds the gzip archive and a recovery journal in `current/trades.atj`. Each journal block has checksums and uses LZ4 when it reduces the size. At a window boundary the writer syncs the files, publishes the directory atomically and removes the journal. Downloads remain gzip-compressed JSON Lines.
+
+In a local release build, replaying 8,829 recorded Binance Futures SOLUSDT aggregate trades across five 15-minute windows reduced journal output from 1,723,937 to 459,330 bytes. The gzip files were byte-identical at 250,699 bytes total. Combined journal and archive output fell 64%. These are logical file sizes for one capture. Physical disk writes depend on the filesystem, and savings vary with feed type and activity.
+
+A graceful stop syncs the journal. A crash can lose queued or unsynced records. On restart the writer replays complete blocks and trims an incomplete final block. A checksum failure, malformed complete record or inconsistent archive stops startup for inspection. Existing `current/trades.jsonl` journals stay in their original format until the window closes. **Before downgrading**, pause the streams and let the current windows close. Verify that no `current/trades.atj` files remain before starting an older binary.
+
+### Storage limits
+
+Both limits are optional. Set either or both as whole bytes in the [service environment](#deploy-on-linux). The service checks before starting capture and roughly every two seconds afterward. Allow room for rebuilding open archives at startup, queued writes, temporary files and repairs. Usage can exceed the thresholds between checks.
+
+When a limit trips, enabled streams enter `suspended`. The service drains their queues and syncs their journals. Downloads and normal retention continue. New and resumed subscriptions return HTTP 409. Existing enabled streams resume automatically once cache usage is at most 95% of the configured maximum and free space is at least 105% of the configured reserve, considering only enabled limits. Manually paused streams stay paused. A suspension can leave gaps beyond the available [trade recovery](#automatic-trade-recovery).
+
+Check **Service → Storage** or `GET /api/v1/status`. The `storage_pressure.reason` field distinguishes a full cache (`cache_limit`), low free space (`disk_reserve`) and an unavailable disk reading (`disk_unavailable`). For a full cache, wait for expiry or download needed snapshots before clearing data. For low free space, check `disk_free_bytes` on the data volume.
+
+### Interpreting write metrics
+
+`cache_bytes` estimates space in use per stream. It sums closed archives, the open journal, pending uncompressed rows and gzip output for the open window. The service compares the sum across all streams against the cache limit.
+
+Open **Streams → Manage → Performance and data quality** or inspect each stream's `storage` object in `GET /api/v1/status` or `GET /api/v1/subscriptions`. Counters start when the writer opens. They exclude metadata, repairs and filesystem overhead.
+
+| Field | Meaning |
+| --- | --- |
+| `input_bytes` | Uncompressed JSON Lines accepted from live capture |
+| `journal_bytes`, `archive_bytes` | Journal and gzip bytes produced. Archive writes include replay on restart |
+| `write_bytes_per_second` | Recent combined journal and archive output, sampled about once per second |
+| `compression_ratio` | Total uncompressed bytes divided by gzip bytes for windows sealed since the writer opened |
+| `last_flush_ms`, `last_seal_ms` | Latest batch write and snapshot publication durations |
+| `peak_queue_depth` | Largest queue depth observed by the writer |
+| `journal_format` | `lz4`, `legacy` or null when no window is open |
 
 ### Interpreting live delay
 
