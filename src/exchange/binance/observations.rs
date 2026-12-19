@@ -131,8 +131,8 @@ pub(super) fn parse(bytes: &[u8], config: &Subscription, received_ms: u64) -> Re
             )
         }
         (Market::Spot, Feed::OrderBook) => {
-            // Spot partial books omit both symbol and time. The dedicated
-            // single-symbol connection provides the instrument identity.
+            // Spot partial books omit both symbol and time. The combined
+            // stream name provides the instrument identity.
             let b: SpotBook = serde_json::from_slice(bytes).context("Invalid Binance Spot book")?;
             (
                 TradeId::Numeric(b.last_update_id),

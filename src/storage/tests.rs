@@ -577,6 +577,11 @@ fn storage_counters_track_journal_and_archive_bytes_across_rotation_and_clear() 
         Some(expected.len() as f64 / sealed.archive_bytes as f64)
     );
     assert!(sealed.last_seal_ms.is_some());
+    assert_eq!(sealed.peak_seal_ms, sealed.last_seal_ms);
+    assert_eq!(
+        sealed.peak_publication_lag_ms,
+        sealed.last_publication_lag_ms
+    );
     assert_eq!(store.current_bytes(), 0);
 
     // Clearing a second open window must not subtract earlier writes.
@@ -593,6 +598,53 @@ fn storage_counters_track_journal_and_archive_bytes_across_rotation_and_clear() 
     assert_eq!(after.archive_bytes, before.archive_bytes);
     assert_eq!(after.compression_ratio, sealed.compression_ratio);
     assert_eq!(after.journal_format, None);
+    Ok(())
+}
+
+#[test]
+fn unpublished_packed_index_replays_from_the_journal_after_format_change() -> Result<()> {
+    let root = tempdir()?;
+    let dir = root.path();
+    let cfg = config();
+    let rows = recorded_trades();
+    let begin = start(&rows[0], &cfg);
+    let end = begin + cfg.interval_ms();
+    let mut store = Store::open(dir, &cfg, begin, IdPolicy::Sequential)?;
+    store.settings.compact = true;
+    store.settings.zstd = true;
+    for row in &rows[..3] {
+        assert!(store.append(row)?);
+    }
+    let current = dir.join(CURRENT);
+    assert!(current.join(packed::FILE).is_file());
+    assert!(!current.join(ARCHIVE).exists());
+    assert!(store.snapshots().is_empty());
+    // Stop after the index is durable, before the directory rename.
+    let mut window = store.active.take().unwrap();
+    window.sync()?;
+    window.stats.packed = true;
+    window
+        .encoder
+        .finish()?
+        .publish(&mut window.stats, &mut window.pending)?;
+    assert_eq!(packed::load(&current)?.unwrap().rows, 3);
+    drop(window.journal);
+    drop(store);
+
+    // The ordinary gzip setting must still recover the journal. A stale
+    // packed file would mask the newly published metadata on the next open.
+    let reopened = Store::open(dir, &cfg, end, IdPolicy::Sequential)?;
+    let first = &reopened.snapshots()[0];
+    assert!(!first.packed);
+    assert!(reopened.activity().last_publication_lag_ms.is_none());
+    assert!(!dir.join(begin.to_string()).join(packed::FILE).exists());
+    drop(reopened);
+    let reloaded = Store::open(dir, &cfg, end, IdPolicy::Sequential)?;
+    assert_eq!(reloaded.snapshots().len(), 1);
+    assert_eq!(
+        serde_json::to_value(read(dir, &reloaded.snapshots()[0])?)?,
+        serde_json::to_value(&rows[..3])?
+    );
     Ok(())
 }
 
@@ -1000,6 +1052,99 @@ async fn packed_and_mutable_windows_preserve_exact_gzip_downloads() -> Result<()
         } else {
             reference.extend_from_slice(&bytes);
         }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Replays captured trades through 12 simultaneous durable closes on the local filesystem"]
+fn simultaneous_window_seals() -> Result<()> {
+    use std::{sync::Barrier, thread};
+
+    const WRITERS: usize = 12;
+    const ROUNDS: usize = 12;
+    let mut cfg = config();
+    let mut expected = Vec::new();
+    if let Some(folder) = std::env::var_os("TICKACHE_BENCH_DIR") {
+        cfg.symbol = "BTCUSDT".into();
+        cfg.feed = Feed::AggTrades;
+        expected = fs::read(PathBuf::from(folder).join("agg_trades.jsonl"))?;
+    } else {
+        let trades = recorded_trades();
+        let first = start(&trades[0], &cfg);
+        for row in trades.iter().take_while(|row| start(row, &cfg) == first) {
+            serde_json::to_writer(&mut expected, row)?;
+            expected.push(b'\n');
+        }
+    }
+    let rows = expected
+        .split_inclusive(|&b| b == b'\n')
+        .map(serde_json::from_slice::<Record>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let (last, prefix) = rows.split_last().context("No captured trades")?;
+    let begin = last.received_ms() / cfg.interval_ms() * cfg.interval_ms();
+    ensure!(
+        rows.iter()
+            .all(|r| r.received_ms() >= begin && r.received_ms() < begin + cfg.interval_ms()),
+        "Use a single UTC minute of contiguous Binance fills"
+    );
+
+    for dirty in [false, true] {
+        let mut durations = Vec::new();
+        for _ in 0..ROUNDS {
+            let root = tempdir()?;
+            let mut stores = Vec::new();
+            for n in 0..WRITERS {
+                let dir = root.path().join(n.to_string());
+                let mut store = Store::open(&dir, &cfg, begin, IdPolicy::Sequential)?;
+                store.settings.compact = true;
+                store.settings.zstd = true;
+                for row in if dirty { prefix } else { &rows } {
+                    assert!(store.append_record(row)?);
+                }
+                store.shutdown()?;
+                if dirty {
+                    assert!(store.append_record(last)?);
+                }
+                stores.push(store);
+            }
+            // Only time the boundary. Preparation and verification run outside it.
+            let gate = &Barrier::new(WRITERS);
+            let end = begin + cfg.interval_ms();
+            thread::scope(|scope| -> Result<()> {
+                let handles: Vec<_> = stores
+                    .iter_mut()
+                    .map(|store| {
+                        scope.spawn(move || {
+                            gate.wait();
+                            let started = Instant::now();
+                            store.tick(end)?;
+                            Ok::<_, anyhow::Error>(started.elapsed().as_secs_f64() * 1000.0)
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    durations.push(handle.join().unwrap()?);
+                }
+                Ok(())
+            })?;
+            for store in stores {
+                let snapshot = &store.snapshots()[0];
+                assert!(snapshot.packed);
+                let mut actual = Vec::new();
+                GzDecoder::new(File::open(archive_path(&store.dir, snapshot))?)
+                    .read_to_end(&mut actual)?;
+                ensure!(actual == expected, "Archived rows differ from the capture");
+            }
+        }
+        durations.sort_by(f64::total_cmp);
+        let n = durations.len();
+        let median = (durations[(n - 1) / 2] + durations[n / 2]) / 2.0;
+        let p95 = durations[(n * 95).div_ceil(100) - 1];
+        println!(
+            "writers={WRITERS} rows={} dirty={dirty} seals={n} median={median:.3} ms p95={p95:.3} ms",
+            rows.len()
+        );
     }
     Ok(())
 }

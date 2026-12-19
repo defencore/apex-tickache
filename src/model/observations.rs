@@ -150,6 +150,16 @@ fn quotes(bid: &str, ask: &str, bid_qty: &str, ask_qty: &str) -> Result<()> {
 
 impl Observation {
     pub fn validate(&self, feed: Feed) -> Result<()> {
+        self.validate_inner::<false>(feed)
+    }
+
+    /// Depth::apply already validated the incoming levels and prices retained
+    /// from earlier updates. Journal replay still validates every field.
+    pub(crate) fn validate_projected_book(&self) -> Result<()> {
+        self.validate_inner::<true>(Feed::OrderBookL2)
+    }
+
+    fn validate_inner<const PROJECTED: bool>(&self, feed: Feed) -> Result<()> {
         ensure!(
             self.received_ms != 0 && self.source_ms != Some(0) && self.event_ms != Some(0),
             "Invalid market timestamp"
@@ -223,9 +233,11 @@ impl Observation {
                         "L2 checkpoint does not match its best quotes"
                     );
                 }
-                for [price, quantity] in bids.iter().chain(asks) {
-                    check_amount(price)?;
-                    check_amount(quantity)?;
+                if !PROJECTED {
+                    for [price, quantity] in bids.iter().chain(asks) {
+                        check_amount(price)?;
+                        check_amount(quantity)?;
+                    }
                 }
                 quotes(best_bid, best_ask, best_bid_qty, best_ask_qty)?;
                 unit(feed, quantity_unit)

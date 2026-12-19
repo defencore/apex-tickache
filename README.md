@@ -396,6 +396,7 @@ Prices and quantities retain decimal strings. OKX, Gate.io, HTX, KuCoin and MEXC
 | --- | --- | --- |
 | `TICKACHE_BIND` | `127.0.0.1:8787` | HTTP listener |
 | `TICKACHE_DATA_DIR` | `./data` | Token, subscriptions, process lock, journals and snapshots |
+| `TICKACHE_WRITER_THREADS` | `0` | One dedicated disk thread per subscription. Set to `1`–`32` to share a fixed number of writer threads across subscriptions. |
 | `TICKACHE_ORIGINS` | Empty for the standalone binary | Additional exact browser origins separated by commas, without paths or trailing slashes. The supplied systemd unit includes `https://apex.tickache.defencore.com`. |
 | `TICKACHE_MAX_CACHE_BYTES` | `4294967296` (4 GiB) | Suspend capture when the combined cache reaches this many bytes. Set to `0` to disable. |
 | `TICKACHE_MIN_FREE_BYTES` | `1073741824` (1 GiB) | Suspend capture when free bytes on the data volume reach or fall below this reserve, or cannot be measured. Set to `0` to disable. |
@@ -456,9 +457,13 @@ curl -i -X OPTIONS http://127.0.0.1:8787/api/v1/status \
 
 ## Operations and performance
 
-Before sizing a VPS, follow the [soak test procedure](docs/soak.md) and compare the [compression measurements on real market data](docs/storage-comparison.md) with your workload.
+Before sizing a VPS, follow the [soak test procedure](docs/soak.md). Compare the [recorder measurements](docs/performance.md) and [journal compression results](docs/storage-comparison.md) with your workload.
 
-The async runtime uses two worker threads. Each saved subscription has an independent disk writer and a bounded queue. It holds 2,048 messages by default, 128 at depths 20–99 and 32 at depths of 100 or more. Status exposes `queue_capacity` and `queue_depth`. A full queue slows the producer. Process CPU counts 100% per occupied logical core. Host CPU is measured across cores.
+The network runtime uses two worker threads. Each saved subscription has a single writer and a bounded FIFO queue. It holds 2,048 messages by default, 128 at depths 20–99 and 32 at depths of 100 or more. Status exposes `queue_capacity` and `queue_depth`. A full queue slows the producer. Process CPU counts 100% per occupied logical core. Host CPU is measured across cores.
+
+Dedicated threads isolate writers from one another. On a small host with many streams, try `TICKACHE_WRITER_THREADS=2` to reduce the thread count. The pool runs separately from network and HTTP tasks. Each writer still processes one stream in order. A slow disk operation can delay other writers in the pool, especially when many windows close together. Compare peak queue depth and publication lag across several rotations before choosing a pool size.
+
+Binance groups up to eight compatible aggregate trade, partial depth, mark price or liquidation streams on one WebSocket. Spot, USD-M public and USD-M market connections are separate. Native best quotes and individual Spot trades use dedicated sockets to absorb bursts independently. L2 also keeps a dedicated socket for its REST join and sequence checks. Local admission timing starts on the socket read and includes routing. Each combined reader buffers up to 32 partial books or 512 smaller frames. An overflowing reader reconnects independently. A socket failure interrupts the entire group. Normal [trade recovery](#automatic-trade-recovery) applies where available.
 
 On Bitget, Gate.io, MEXC and Bybit, Mark Price and Open Interest on the same instrument share a ticker source. The first reader starts the connection or polling loop and the last reader releases it. Each subscriber receives the original timestamps and has an independent 32-update buffer. A reader that falls behind reconnects and reports the interruption. Pausing one stream leaves the other running.
 
@@ -498,7 +503,7 @@ A graceful stop syncs the journal. A crash can lose queued or unsynced records. 
 | `TICKACHE_JOURNAL_CODEC` | `lz4` | Use `lz4` for low CPU overhead or `zstd` for Zstandard level 1. The systemd unit selects `zstd`. One open journal can contain both block types across a restart. |
 | `TICKACHE_COMPACT_SNAPSHOTS` | `0` | Set to `1` to pack eligible new windows into one file and save small-file allocation overhead. The systemd unit selects `1`. |
 
-Writer ticks run roughly once per second. The sync interval is a target. A stalled disk or a backlog can delay it. A live event remains provisional until its window is published and reconciled.
+Writer ticks run roughly once per second. The first periodic sync in a window can run early to spread disk work across streams. Later ticks skip unchanged journals. The sync interval is a target. A stalled disk or a backlog can delay it. A live event remains provisional until its window is published and reconciled.
 
 A compact `snapshot.atc` contains the original gzip member followed by a bounded JSON index, a CRC32 of that index, its length and the `ATC1` signature. Windows with missing IDs or pending history checks keep separate archives and metadata for atomic revisions. The service reads both layouts automatically. Existing closed archives keep their layout. Public download lengths, SHA-256 values and ETags cover the gzip member alone. Use the API to export data. A raw `.atc` file includes internal metadata after the member.
 
@@ -536,7 +541,9 @@ Open **Streams → Manage → Performance and data quality** or inspect each str
 | `journal_bytes`, `archive_bytes` | Journal and gzip bytes produced. Archive writes include replay on restart |
 | `write_bytes_per_second` | Recent combined journal and archive output, sampled about once per second |
 | `compression_ratio` | Total uncompressed bytes divided by gzip bytes for windows sealed since the writer opened |
-| `last_flush_ms`, `last_seal_ms` | Latest batch write and snapshot publication durations |
+| `last_flush_ms` | Latest batch write duration |
+| `last_seal_ms`, `peak_seal_ms` | Latest and longest time spent by the writer finalizing and publishing a snapshot |
+| `last_publication_lag_ms`, `peak_publication_lag_ms` | Latest and largest delay from the UTC window boundary to durable publication, including scheduling and queue waits. Excludes windows already overdue at startup and negative clock differences. Null until the first qualifying publication. |
 | `peak_queue_depth` | Largest queue depth observed by the writer |
 | `journal_format` | Active write format, either `lz4`, `zstd`, `legacy` or null without an open window |
 | `journal_sync_ms`, `journal_codec`, `compact_snapshots` | Current writer settings |
@@ -585,7 +592,10 @@ cargo test --release --locked --test service live_depth_ -- --ignored --test-thr
 cargo test --release --locked --test service -- --include-ignored --test-threads=3
 
 # Live API lifecycle checks and venue-specific history checks
-cargo test --release --locked --bin apex-tickache -- --ignored --test-threads=1
+cargo test --release --locked --bin apex-tickache live_ -- --ignored --test-threads=1
+
+# Concurrent publication of 12 windows using recorded trades
+cargo test --release --locked --bin apex-tickache simultaneous_window_seals -- --ignored --nocapture
 ```
 
 Offline tests use [recorded production data](tests/data/README.md). Network tests use temporary data directories and need access to the public endpoints. The service tests also bind private loopback listeners. The `live_public_` checks exercise standard feeds on both markets. The `live_depth_` checks cover selectable snapshots, L2 and best quotes, including a private recorder restart. Liquidation archives are checked only when events arrive. Replace `live_public_` with a single test name such as `live_public_gate` to isolate one exchange.

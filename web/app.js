@@ -676,8 +676,13 @@ function timingPanel(initial, modal, summary) {
         "Archive ratio": storage.compression_ratio == null ? "—" : storage.compression_ratio.toFixed(2) + "×",
         "Last flush": latency(storage.last_flush_ms),
         "Last seal": latency(storage.last_seal_ms),
+        ...(Object.hasOwn(storage, "peak_seal_ms") ? {
+          "Peak seal": latency(storage.peak_seal_ms),
+          "Publication lag": latency(storage.last_publication_lag_ms),
+          "Peak publication lag": latency(storage.peak_publication_lag_ms),
+        } : {}),
         "Peak queue depth": number(storage.peak_queue_depth),
-      }), element("p", "hint", "Totals reset when the writer starts. Archive ratio compares raw and gzip sizes for closed windows."));
+      }), element("p", "hint", "Publication lag runs from the UTC window boundary to durable publication. Seal time measures writer work only. Totals reset when the writer starts."));
     }
     const integrity = s.integrity;
     if (integrity) {

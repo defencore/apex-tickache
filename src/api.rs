@@ -259,8 +259,9 @@ async fn status(State(app): State<App>, Extension(role): Extension<Role>) -> Jso
     v["reader_token_enabled"] = json!(app.tokens.reader_enabled());
     v["storage_pressure"] = app.engine.storage_pressure();
     v["uptime_ms"] = json!(app.started.elapsed().as_millis());
-    v["receive_p999_ms"] = json!(app.engine.latency.p999_ms());
-    v["samples"] = json!(app.engine.latency.samples());
+    let (samples, receive_p999_ms) = app.engine.latency.snapshot();
+    v["receive_p999_ms"] = json!(receive_p999_ms);
+    v["samples"] = json!(samples);
     Json(v)
 }
 async fn subscriptions(State(app): State<App>) -> Json<Value> {

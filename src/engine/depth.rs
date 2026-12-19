@@ -132,12 +132,24 @@ fn zero(value: &str) -> bool {
     value.bytes().all(|b| matches!(b, b'0' | b'.'))
 }
 
+// The exchange often uses one fixed decimal layout for an entire book.
+// In that case ASCII order is exact. Fall back to normalized decimals for
+// different widths, scales, integer prices and zero padding.
+fn price_order(p: &str, bids: bool) -> impl Fn(&str) -> Ordering {
+    let dot = p.as_bytes().iter().position(|&c| c == b'.');
+    move |other| {
+        let order = if other.len() == p.len() && dot.is_some_and(|i| other.as_bytes()[i] == b'.') {
+            other.cmp(p)
+        } else {
+            price(other).cmp(&price(p))
+        };
+        if bids { order.reverse() } else { order }
+    }
+}
+
 impl Side {
     fn update(&mut self, mut input: Vec<Level>, frame: &Frame, bids: bool) -> Result<Vec<Level>> {
-        let cmp = |a: &str, b: &str| {
-            let order = price(a).cmp(&price(b));
-            if bids { order.reverse() } else { order }
-        };
+        let cmp = |a: &str, b: &str| price_order(b, bids)(a);
         for [p, q] in &input {
             check_amount(p)?;
             check_amount(q)?;
@@ -152,14 +164,12 @@ impl Side {
                     && seed.windows(2).all(|w| cmp(&w[0][0], &w[1][0]).is_lt()))
                 .then(|| seed[frame.capacity - 1][0].clone())
             });
-            if frame.emit_snapshot {
-                self.levels.clear();
-            }
         }
         if let Some(edge) = &self.edge {
             // An isolated update outside the known range cannot fill holes
             // between the seed and that price.
-            input.retain(|[p, _]| !cmp(p, edge).is_gt());
+            let order = price_order(edge, bids);
+            input.retain(|[p, _]| !order(p).is_gt());
         }
         // Stable order makes the last update for a given price authoritative.
         input.sort_by(|a, b| cmp(&a[0], &b[0]));
@@ -170,10 +180,25 @@ impl Side {
             }
             false
         });
-        let mut delta = Vec::new();
-        if frame.snapshot || !input.is_empty() {
-            delta = self.merge(input, frame, cmp);
-        }
+        let delta = if frame.snapshot && frame.emit_snapshot {
+            input.retain(|[_, q]| !zero(q));
+            self.levels = input;
+            self.trim(frame);
+            // A REST join may have accumulated a large buffer of updates.
+            // Keep room for the next batch without pinning the whole buffer.
+            if self.levels.capacity() > frame.capacity * 2 {
+                self.levels.shrink_to(frame.capacity + frame.capacity / 4);
+            }
+            Vec::new()
+        } else if !frame.snapshot && input.is_empty() {
+            Vec::new()
+        } else if !frame.snapshot && input.len() <= (self.levels.len() / 4).min(128) {
+            // Bound the cost of insertions into the middle of a dense side.
+            // Larger changes use the linear merge, even for deep books.
+            self.patch(input, frame, bids)
+        } else {
+            self.merge(input, frame, cmp)
+        };
         ensure!(
             !self.levels.is_empty() && (self.edge.is_none() || self.levels.len() >= frame.depth),
             BookFault::Sequence
@@ -182,6 +207,92 @@ impl Side {
             return Ok(self.levels[..self.levels.len().min(frame.depth)].to_vec());
         }
         Ok(delta)
+    }
+
+    // Input is sorted, unique and absolute. After each change the suffix
+    // from "next" is still in its original order. Track both ranks so only
+    // levels crossing the visible boundary join the outgoing price changes.
+    fn patch(&mut self, input: Vec<Level>, frame: &Frame, bids: bool) -> Vec<Level> {
+        let mut delta = Vec::new();
+        let visible = if frame.emit_snapshot { 0 } else { frame.depth };
+        let mut old = 0;
+        let mut next = 0;
+        let unchanged = |run: &[Level], old: usize, next: usize, delta: &mut Vec<Level>| {
+            let was = visible.saturating_sub(old).min(run.len());
+            let now = visible.saturating_sub(next).min(run.len());
+            if was > now {
+                delta.extend(run[now..was].iter().map(|[p, _]| [p.clone(), "0".into()]));
+            } else if now > was {
+                delta.extend_from_slice(&run[was..now]);
+            }
+        };
+        for update in input {
+            let suffix = &self.levels[next..];
+            let (skipped, exists) = {
+                let order = price_order(&update[0], bids);
+                // Adjacent changes are common in densely traded books.
+                let skipped = if suffix.first().is_some_and(|l| order(&l[0]).is_lt()) {
+                    1 + suffix[1..].partition_point(|l| order(&l[0]).is_lt())
+                } else {
+                    0
+                };
+                (
+                    skipped,
+                    suffix.get(skipped).is_some_and(|l| order(&l[0]).is_eq()),
+                )
+            };
+            unchanged(&suffix[..skipped], old, next, &mut delta);
+            old += skipped;
+            next += skipped;
+            let was_visible = exists && old < visible;
+            old += usize::from(exists);
+            if zero(&update[1]) {
+                if exists {
+                    let [p, _] = self.levels.remove(next);
+                    if was_visible {
+                        delta.push([p, "0".into()]);
+                    }
+                }
+                continue;
+            }
+            if exists {
+                let prior = &mut self.levels[next];
+                if was_visible && next >= visible {
+                    delta.push([prior[0].clone(), "0".into()]);
+                }
+                if *prior != update {
+                    if next < visible {
+                        // Reuse the two strings already allocated by the
+                        // exchange decoder for the projected row.
+                        prior[0].clone_from(&update[0]);
+                        prior[1].clone_from(&update[1]);
+                        delta.push(update);
+                    } else {
+                        *prior = update;
+                    }
+                } else if !was_visible && next < visible {
+                    delta.push(update);
+                }
+            } else {
+                if next < visible {
+                    delta.push(update.clone());
+                }
+                self.levels.insert(next, update);
+            }
+            next += 1;
+        }
+        unchanged(&self.levels[next..], old, next, &mut delta);
+        self.trim(frame);
+        delta
+    }
+
+    fn trim(&mut self, frame: &Frame) {
+        if self.levels.len() > frame.capacity {
+            self.levels.truncate(frame.capacity);
+            if frame.finite_seed {
+                self.edge = Some(self.levels[frame.capacity - 1][0].clone());
+            }
+        }
     }
 
     // Merge in price order, reusing both vectors and moving unchanged strings
@@ -322,6 +433,91 @@ mod tests {
             .unwrap();
         assert_eq!(joined.bids, checkpoint.bids);
         assert_eq!(joined.asks, checkpoint.asks);
+    }
+
+    #[test]
+    fn sparse_insertion_tightens_the_finite_seed_boundary() -> Result<()> {
+        let [other, seed] = spot();
+        let mut side = Side::default();
+        let mut frame = Frame {
+            depth: 4,
+            capacity: seed.bids.len(),
+            finite_seed: true,
+            snapshot: true,
+            emit_snapshot: true,
+        };
+        side.update(seed.bids.clone(), &frame, true)?;
+        frame.snapshot = false;
+        frame.emit_snapshot = false;
+        // The fourth bid in the other capture falls between the last two
+        // seed prices. It pushes the old tail beyond the known range.
+        let insert = other.bids[3].clone();
+        let mut reference = Side {
+            levels: side.levels.clone(),
+            edge: side.edge.clone(),
+            ..Side::default()
+        };
+        let expected =
+            reference.merge(vec![insert.clone()], &frame, |a, b| price(b).cmp(&price(a)));
+        assert_eq!(side.update(vec![insert], &frame, true)?, expected);
+        assert_eq!(side.levels, reference.levels);
+        assert_eq!(side.edge.as_ref(), Some(&seed.bids[3][0]));
+        assert!(
+            side.update(vec![seed.bids[4].clone()], &frame, true)?
+                .is_empty()
+        );
+        assert_eq!(side.levels, reference.levels);
+        assert_eq!(side.edge, reference.edge);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_batches_preserve_ranks_and_decimal_text() -> Result<()> {
+        let [before, after] = spot();
+        let mut book = Depth::new(5, 5);
+        book.apply(true, before.bids.clone(), before.asks.clone(), None, true)?;
+        let changes = book.apply(true, after.bids.clone(), after.asks.clone(), None, false)?;
+        for (bids, initial, updates, expected) in [
+            (true, before.bids, changes.bids, after.bids),
+            (false, before.asks, changes.asks, after.asks),
+        ] {
+            for depth in 1..=initial.len() {
+                let frame = Frame {
+                    depth,
+                    capacity: initial.len(),
+                    finite_seed: false,
+                    snapshot: false,
+                    emit_snapshot: false,
+                };
+                let mut sparse = Side {
+                    levels: initial.clone(),
+                    ..Side::default()
+                };
+                let mut dense = Side {
+                    levels: initial.clone(),
+                    ..Side::default()
+                };
+                let reference = dense.merge(updates.clone(), &frame, |a, b| {
+                    let order = price(a).cmp(&price(b));
+                    if bids { order.reverse() } else { order }
+                });
+                assert_eq!(sparse.patch(updates.clone(), &frame, bids), reference);
+                assert_eq!(sparse.levels, expected);
+                // Exchange decimal formatting can differ between frames.
+                for [a, _] in &initial {
+                    for [b, _] in &expected {
+                        for value in [b.as_str(), b.trim_end_matches('0')] {
+                            let order = price(a).cmp(&price(value));
+                            assert_eq!(
+                                price_order(value, bids)(a),
+                                if bids { order.reverse() } else { order }
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

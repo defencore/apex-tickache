@@ -581,6 +581,7 @@ async fn live_packed_journal_crash_recovery() -> Result<()> {
         0,
         &[
             ("TICKACHE_JOURNAL_CODEC", "zstd"),
+            ("TICKACHE_WRITER_THREADS", "2"),
             ("TICKACHE_JOURNAL_SYNC_MS", "1000"),
             ("TICKACHE_COMPACT_SNAPSHOTS", "1"),
         ],

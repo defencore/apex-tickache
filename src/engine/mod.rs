@@ -5,6 +5,7 @@ pub(crate) use book::BookFault;
 pub(crate) mod live;
 mod pressure;
 mod worker;
+mod writers;
 use crate::{
     files,
     metrics::Latency,
@@ -23,6 +24,7 @@ use tokio::sync::Mutex;
 pub use worker::Sink;
 pub(crate) use worker::rotation::Fence as RotationFence;
 use worker::{Control, Worker};
+use writers::Writers;
 
 pub type Adapters = BTreeMap<String, Arc<dyn Exchange>>;
 type Workers = BTreeMap<String, Worker>;
@@ -59,9 +61,10 @@ impl From<anyhow::Error> for Error {
 pub struct Engine {
     root: PathBuf,
     adapters: Adapters,
-    // Only the control plane locks this map. No feed waits for a download,
-    // a disk operation on another stream, or the persistence of configuration.
+    // Only the control plane locks this map. Each feed has an independent
+    // bounded FIFO even when streams share the disk writer pool.
     workers: Mutex<Workers>,
+    writers: Writers,
     pressure: Pressure,
     busy_since: std::sync::Mutex<Option<Instant>>,
     pub latency: Arc<Latency>,
@@ -80,13 +83,30 @@ impl Engine {
             Vec::new()
         };
         ensure!(saved.len() <= MAX_STREAMS, "Too many saved subscriptions");
-        let mut workers = Workers::new();
-        let latency = Arc::new(Latency::default());
+        let mut engine = Self {
+            root,
+            adapters,
+            workers: Mutex::new(Workers::new()),
+            writers: Writers::configured()?,
+            pressure,
+            busy_since: std::sync::Mutex::new(None),
+            latency: Arc::new(Latency::default()),
+        };
+        if let Err(error) = engine.restore_saved(saved).await {
+            engine.shutdown().await?;
+            return Err(error);
+        }
+        Ok(engine)
+    }
+
+    async fn restore_saved(&mut self, saved: Vec<Saved>) -> Result<()> {
+        let workers = self.workers.get_mut();
         for entry in saved {
             let config = entry.config.normalized()?;
             let id = config.id();
             ensure!(!workers.contains_key(&id), "Duplicate saved stream {id}");
-            let adapter = adapters
+            let adapter = self
+                .adapters
                 .get(&config.exchange)
                 .context("Saved exchange is unavailable")?;
             ensure!(
@@ -94,30 +114,35 @@ impl Engine {
                 "Unsupported feed for saved stream {id}"
             );
             ensure!(
-                !entry.enabled || Self::has_capacity(&**adapter, &workers, &config),
+                !entry.enabled || Self::has_capacity(&**adapter, workers, &config),
                 "Exchange limit exceeded for saved stream {id}"
             );
-            let mut worker =
-                Worker::open(root.join("streams").join(&id), config, adapter.as_ref()).await?;
+            let mut worker = Worker::open(
+                self.root.join("streams").join(&id),
+                config,
+                adapter.as_ref(),
+                &self.writers,
+            )
+            .await?;
             if !entry.enabled {
                 // An intentional pause must not backfill from a restored REST cursor.
                 worker.stop_source().await;
-            } else if pressure.configured() {
-                // Check the combined cache before starting any producer or recovery job.
-                worker.enabled = true;
-            } else {
-                worker.start(adapter.clone(), latency.clone());
             }
+            worker.enabled = entry.enabled;
             workers.insert(id, worker);
         }
-        Ok(Self {
-            root,
-            adapters,
-            workers: Mutex::new(workers),
-            pressure,
-            busy_since: std::sync::Mutex::new(None),
-            latency,
-        })
+        // Open all writers first. A malformed later entry cannot leave
+        // producers running while startup unwinds. A guarded engine also
+        // waits for its first combined storage pressure check.
+        if !self.pressure.configured() {
+            for worker in workers.values_mut().filter(|w| w.enabled) {
+                worker.start(
+                    self.adapters[&worker.config.exchange].clone(),
+                    self.latency.clone(),
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn exchanges(&self) -> Vec<&str> {
@@ -238,11 +263,12 @@ impl Engine {
     }
 
     pub async fn status(&self) -> Vec<serde_json::Value> {
+        let mut scratch = crate::metrics::quality::Scratch::default();
         self.workers
             .lock()
             .await
             .values()
-            .map(Worker::status)
+            .map(|w| w.status(&mut scratch))
             .collect()
     }
     pub(crate) async fn live(
@@ -360,6 +386,7 @@ impl Engine {
                 self.root.join("streams").join(&id),
                 config,
                 adapter.as_ref(),
+                &self.writers,
             )
             .await?;
             if let Err(error) = self.save(&workers, &id, saved).await {

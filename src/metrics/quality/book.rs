@@ -80,7 +80,7 @@ impl Report {
             Some(Ordering::Less) => {}
         }
         // A repeated timestamp can still describe a different snapshot.
-        if let Some((current, previous)) = row.source_ms.zip(prior.and_then(|p| p.source_ms)) {
+        if let Some((current, previous)) = row.source_ms().zip(prior.and_then(Sample::source_ms)) {
             self.source_repeats += usize::from(current == previous);
             self.source_regressions += usize::from(current < previous);
         }

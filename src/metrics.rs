@@ -1,6 +1,7 @@
 pub mod quality;
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
@@ -80,14 +81,19 @@ const LINEAR: usize = 1 << LINEAR_BITS;
 const SUBDIVISIONS: usize = 16;
 const BINS: usize = LINEAR + (u64::BITS - LINEAR_BITS) as usize * SUBDIVISIONS;
 
+// Most streams use a handful of adjacent bins. Allocate the others
+// only when hit, retaining the exact bucket boundaries for rare stalls.
+const PAGE: usize = 64;
+const PAGES: usize = BINS.div_ceil(PAGE);
+
 pub struct Latency {
-    counts: Box<[AtomicU64]>,
+    pages: [OnceLock<Box<[AtomicU64; PAGE]>>; PAGES],
 }
 
 impl Default for Latency {
     fn default() -> Self {
         Self {
-            counts: (0..BINS).map(|_| AtomicU64::new(0)).collect(),
+            pages: [const { OnceLock::new() }; PAGES],
         }
     }
 }
@@ -121,31 +127,45 @@ impl Latency {
     #[inline]
     pub fn record(&self, elapsed: Duration) {
         let us = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
-        self.counts[bucket(us)].fetch_add(1, Relaxed);
+        let bin = bucket(us);
+        let page =
+            self.pages[bin / PAGE].get_or_init(|| Box::new([const { AtomicU64::new(0) }; PAGE]));
+        page[bin % PAGE].fetch_add(1, Relaxed);
     }
 
-    pub fn samples(&self) -> u64 {
-        self.counts.iter().map(|n| n.load(Relaxed)).sum()
-    }
-
-    /// Nearest-rank p99.9 since creation. Read each counter once so concurrent
-    /// writers cannot change the denominator between ranking and selection.
-    pub fn p999_ms(&self) -> Option<f64> {
-        let snapshot: [u64; BINS] = std::array::from_fn(|i| self.counts[i].load(Relaxed));
-        let total: u64 = snapshot.iter().sum();
-        if total == 0 {
-            return None;
-        }
-        // ceil(total * 999 / 1000) without overflow.
-        let rank = total - total / 1000;
-        let mut cumulative = 0;
-        snapshot
-            .iter()
-            .position(|&n| {
-                cumulative += n;
-                cumulative >= rank
+    /// Read each occupied bin once. The returned count is also the denominator
+    /// used to select the nearest-rank p99.9 under concurrent recording.
+    pub fn snapshot(&self) -> (u64, Option<f64>) {
+        let mut total = 0;
+        let snapshot: [Option<[u64; PAGE]>; PAGES] = std::array::from_fn(|i| {
+            self.pages[i].get().map(|page| {
+                std::array::from_fn(|j| {
+                    let n = page[j].load(Relaxed);
+                    total += n;
+                    n
+                })
             })
-            .map(|index| milliseconds(ceiling(index)))
+        });
+        if total == 0 {
+            return (0, None);
+        }
+        // Discard floor(total / 1000) highest observations, usually just
+        // a small tail in the highest allocated page.
+        let mut skip = total / 1000;
+        for (i, page) in snapshot.iter().enumerate().rev() {
+            let Some(page) = page else { continue };
+            for (j, &n) in page.iter().enumerate().rev() {
+                if n > skip {
+                    return (total, Some(milliseconds(ceiling(i * PAGE + j))));
+                }
+                skip -= n;
+            }
+        }
+        unreachable!("a nonempty histogram must contain its nearest rank")
+    }
+
+    pub fn p999_ms(&self) -> Option<f64> {
+        self.snapshot().1
     }
 }
 
@@ -177,6 +197,31 @@ mod tests {
     }
 
     #[test]
+    fn captured_source_ages_use_the_same_rank_across_sparse_pages() {
+        let histogram = Latency::default();
+        assert_eq!(histogram.snapshot(), (0, None));
+        let mut expected = Vec::new();
+        for row in crate::exchange::recorded_trades() {
+            let Some(ms) = row.received_ms.checked_sub(row.trade_ms) else {
+                continue;
+            };
+            histogram.record(Duration::from_millis(ms));
+            expected.push(ceiling(bucket(ms * 1000)));
+        }
+        expected.sort_unstable();
+        let count = expected.len();
+        assert!(count > 0);
+        assert_eq!(
+            histogram.snapshot(),
+            (
+                count as u64,
+                Some(milliseconds(expected[count - 1 - count / 1000]))
+            )
+        );
+        assert!(histogram.pages.iter().any(|page| page.get().is_none()));
+    }
+
+    #[test]
     fn concurrent_writers_share_the_histogram() {
         let metrics = Latency::default();
         std::thread::scope(|scope| {
@@ -188,7 +233,6 @@ mod tests {
                 });
             }
         });
-        assert_eq!(metrics.samples(), 1000);
-        assert_eq!(metrics.p999_ms(), Some(0.013));
+        assert_eq!(metrics.snapshot(), (1000, Some(0.013)));
     }
 }

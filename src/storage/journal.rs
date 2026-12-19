@@ -133,17 +133,31 @@ impl Writer {
         Ok(())
     }
 
-    pub fn periodic_sync(&mut self, interval_ms: u64) -> Result<()> {
-        if interval_ms > 0
-            && self.written != self.synced
-            && self.last_sync.elapsed() >= Duration::from_millis(interval_ms)
-        {
+    pub fn periodic_sync(&mut self, interval_ms: u64, stream: &str) -> Result<()> {
+        if interval_ms == 0 || self.written == self.synced {
+            return Ok(());
+        }
+        // New windows begin together at UTC boundaries. Spread their first
+        // barrier over the existing one-second ticks without extending the
+        // configured period. Subsequent syncs keep the normal cadence.
+        let delay = if self.unsynced_dir.is_some() && interval_ms >= 2000 {
+            u64::from(crc32fast::hash(stream.as_bytes())) % (interval_ms / 1000) * 1000
+        } else {
+            interval_ms
+        };
+        if self.last_sync.elapsed() >= Duration::from_millis(delay) {
             self.sync()?;
         }
         Ok(())
     }
 
     pub fn sync(&mut self) -> Result<()> {
+        // The journal has a single writer. A seal or pause just after a
+        // periodic sync can reuse it only when the names are durable too.
+        // Reopened journals always take the first sync, even after replay.
+        if self.written == self.synced && self.unsynced_dir.is_none() {
+            return Ok(());
+        }
         self.file.sync_all()?;
         // The journal entry and the current/ folder need durable names too.
         if let Some(dir) = &self.unsynced_dir {
@@ -283,6 +297,38 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn only_the_initial_periodic_sync_is_staggered() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut writer = Writer::open(dir.path(), true)?;
+        let mut line = vec![];
+        let stream = "binance-futures-SOLUSDT-trades";
+        // This stream maps to slot zero in the five-second period.
+        for row in &recorded_trades()[..2] {
+            line.clear();
+            serde_json::to_writer(&mut line, row)?;
+            line.push(b'\n');
+            writer.append(&line)?;
+            writer.periodic_sync(5000, stream)?;
+            assert!(writer.unsynced_dir.is_none());
+        }
+        assert!(writer.synced > 0 && writer.synced < writer.written);
+        writer.last_sync -= Duration::from_secs(5);
+        writer.periodic_sync(5000, stream)?;
+        assert_eq!(writer.synced, writer.written);
+        let barrier = writer.last_sync;
+        writer.sync()?;
+        assert_eq!(writer.last_sync, barrier);
+        // A reopened journal has a fresh file descriptor and must sync its
+        // names and any recovered bytes on the first explicit barrier.
+        drop(writer);
+        let mut reopened = Writer::open(dir.path(), true)?;
+        assert!(reopened.unsynced_dir.is_some());
+        reopened.sync()?;
+        assert!(reopened.unsynced_dir.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn mixed_codecs_recover_without_rewriting_earlier_blocks() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join(JOURNAL);
@@ -299,9 +345,9 @@ mod tests {
             let offset = fs::metadata(&path)?.len() as usize;
             writer.append(&expected[start..])?;
             writer.last_sync -= Duration::from_secs(1);
-            writer.periodic_sync(0)?;
+            writer.periodic_sync(0, "binance-futures-SOLUSDT-trades")?;
             assert_eq!(writer.synced, 0);
-            writer.periodic_sync(1000)?;
+            writer.periodic_sync(1000, "binance-futures-SOLUSDT-trades")?;
             assert_eq!(writer.synced, writer.written);
             assert!(writer.synced > 0);
             let data = fs::read(&path)?;

@@ -22,11 +22,15 @@ impl Archive {
         }
     }
 
-    pub fn publish(mut self, snapshot: &mut super::Snapshot) -> anyhow::Result<()> {
+    pub fn publish(
+        mut self,
+        snapshot: &mut super::Snapshot,
+        scratch: &mut Vec<u8>,
+    ) -> anyhow::Result<()> {
         snapshot.bytes = self.bytes;
         snapshot.sha256 = Some(format!("{:x}", self.digest.finalize()));
         if snapshot.packed {
-            super::packed::append(&mut self.out, snapshot)?;
+            super::packed::append(&mut self.out, snapshot, scratch)?;
         }
         self.out.flush()?;
         self.out.get_ref().sync_all()?;
@@ -62,6 +66,9 @@ pub(super) struct Totals {
     pub sealed_gzip: u64,
     pub last_flush_ms: Option<f64>,
     pub last_seal_ms: Option<f64>,
+    pub peak_seal_ms: Option<f64>,
+    pub last_publication_lag_ms: Option<u64>,
+    pub peak_publication_lag_ms: Option<u64>,
 }
 
 #[derive(Default, serde::Serialize)]
@@ -71,6 +78,9 @@ pub(crate) struct Activity {
     pub archive_bytes: u64,
     pub compression_ratio: Option<f64>,
     pub last_seal_ms: Option<f64>,
+    pub peak_seal_ms: Option<f64>,
+    pub last_publication_lag_ms: Option<u64>,
+    pub peak_publication_lag_ms: Option<u64>,
     pub last_flush_ms: Option<f64>,
     pub journal_sync_ms: u64,
     pub journal_synced_bytes: u64,
@@ -94,6 +104,9 @@ impl Store {
             compression_ratio: (totals.sealed_gzip > 0)
                 .then(|| totals.sealed_raw as f64 / totals.sealed_gzip as f64),
             last_seal_ms: totals.last_seal_ms,
+            peak_seal_ms: totals.peak_seal_ms,
+            last_publication_lag_ms: totals.last_publication_lag_ms,
+            peak_publication_lag_ms: totals.peak_publication_lag_ms,
             last_flush_ms: totals.last_flush_ms,
             ..Activity::default()
         };

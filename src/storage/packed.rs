@@ -17,17 +17,21 @@ pub(super) fn eligible(s: &Snapshot) -> bool {
     s.gaps == 0 && s.interruptions.is_empty() && s.recovered == 0
 }
 
-pub(super) fn append(out: &mut impl Write, s: &Snapshot) -> Result<()> {
+pub(super) fn append(out: &mut impl Write, s: &Snapshot, metadata: &mut Vec<u8>) -> Result<()> {
     ensure!(
         eligible(s) && s.sha256.is_some(),
         "Cannot pack a mutable window"
     );
-    let metadata = serde_json::to_vec(s)?;
+    // At seal the journal batch buffer is empty and can hold the entire
+    // bounded index. Keep this write outside the public gzip digest.
+    metadata.clear();
+    serde_json::to_writer(&mut *metadata, s)?;
     ensure!(metadata.len() <= MAX_META, "Oversized snapshot metadata");
-    out.write_all(&metadata)?;
-    out.write_all(&crc32fast::hash(&metadata).to_le_bytes())?;
-    out.write_all(&(metadata.len() as u32).to_le_bytes())?;
-    out.write_all(MAGIC)?;
+    let len = metadata.len() as u32;
+    metadata.extend_from_slice(&crc32fast::hash(metadata).to_le_bytes());
+    metadata.extend_from_slice(&len.to_le_bytes());
+    metadata.extend_from_slice(MAGIC);
+    out.write_all(metadata)?;
     Ok(())
 }
 

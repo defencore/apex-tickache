@@ -132,6 +132,9 @@ def sample(report, status, readiness):
                sequence_gaps=sync.get("sequence_gaps"), resync_count=sync.get("resync_count"),
                checksum_errors=sync.get("checksum_errors"), allocated_bytes=storage.get("allocated_bytes"),
                peak_queue_depth=storage.get("peak_queue_depth"),
+               peak_seal_ms=storage.get("peak_seal_ms"),
+               last_publication_lag_ms=storage.get("last_publication_lag_ms"),
+               peak_publication_lag_ms=storage.get("peak_publication_lag_ms"),
                write_bytes_per_second=storage.get("write_bytes_per_second"),
                quarantined_windows=integrity.get("quarantined_windows"),
                quarantined_journals=integrity.get("quarantined_journals"))

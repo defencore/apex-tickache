@@ -1081,7 +1081,7 @@ components:
         Per-stream disk allocation, writer settings and counters. Cumulative
         write counts exclude repairs, metadata and filesystem overhead. They
         start when the writer opens and persist across cache clears.
-      required: [input_bytes, journal_bytes, archive_bytes, write_bytes_per_second, compression_ratio, last_flush_ms, last_seal_ms, peak_queue_depth, journal_format, journal_codec, journal_sync_ms, journal_synced_bytes, compact_snapshots, allocated_bytes, quarantine_bytes, allocation_sample_ms]
+      required: [input_bytes, journal_bytes, archive_bytes, write_bytes_per_second, compression_ratio, last_flush_ms, last_seal_ms, peak_seal_ms, last_publication_lag_ms, peak_publication_lag_ms, peak_queue_depth, journal_format, journal_codec, journal_sync_ms, journal_synced_bytes, compact_snapshots, allocated_bytes, quarantine_bytes, allocation_sample_ms]
       properties:
         allocated_bytes:
           $ref: '#/components/schemas/NullableUInt'
@@ -1133,6 +1133,16 @@ components:
           type: [number, 'null']
           minimum: 0
           description: Most recent snapshot publication duration in milliseconds, or null before the first seal.
+        peak_seal_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Longest snapshot publication duration since the writer started, in milliseconds.
+        last_publication_lag_ms:
+          $ref: '#/components/schemas/NullableUInt'
+          description: Milliseconds between a live UTC window boundary and durable publication. Excludes overdue startup replay and negative clock differences.
+        peak_publication_lag_ms:
+          $ref: '#/components/schemas/NullableUInt'
+          description: Largest observed live publication lag since this writer started, in milliseconds.
         peak_queue_depth:
           type: integer
           minimum: 0

@@ -209,6 +209,16 @@ async fn verify_stream(service: &Service, stream: &Value) -> Result<()> {
         assert_eq!(window["rows"], count);
         deltas += replay.deltas;
     }
+    let status = service.get("status").await?;
+    let storage = &status["subscriptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id)
+        .unwrap()["storage"];
+    assert!(storage["peak_seal_ms"].is_number());
+    let lag = storage["last_publication_lag_ms"].as_u64().unwrap();
+    assert!(storage["peak_publication_lag_ms"].as_u64().unwrap() >= lag);
     ensure!(live.is_empty(), "Missing live rows in sealed archives");
     if stream["feed"] == "order_book_l2" {
         ensure!(deltas > 0, "No L2 deltas recorded");

@@ -1,5 +1,6 @@
 //! Binance market data only. The REST client, discovery cache and connection
 //! budgets are shared between all subscriptions using this adapter.
+mod combined;
 mod depth;
 mod observations;
 mod recent;
@@ -16,7 +17,10 @@ use crate::model::{Exchange, Feed, Market, Subscription, Trade, normalize_symbol
 use anyhow::{Context, Result, ensure};
 use reqwest::Client;
 use serde::Deserialize;
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::{Mutex, Semaphore};
 
 const SPOT_INFO: &str = "https://data-api.binance.vision/api/v3/exchangeInfo?permissions=SPOT&showPermissionSets=false&symbolStatus=TRADING";
@@ -48,7 +52,8 @@ pub struct Binance {
     futures: MarketState,
     next_poll: Mutex<Instant>,
     next_interest: Mutex<Instant>,
-    next_socket: Mutex<Instant>,
+    next_socket: Arc<Mutex<Instant>>,
+    combined: combined::Pool,
 }
 
 impl Binance {
@@ -59,7 +64,8 @@ impl Binance {
             futures: MarketState::default(),
             next_poll: Mutex::new(Instant::now()),
             next_interest: Mutex::new(Instant::now()),
-            next_socket: Mutex::new(Instant::now()),
+            next_socket: Arc::new(Mutex::new(Instant::now())),
+            combined: combined::Pool::default(),
         })
     }
 

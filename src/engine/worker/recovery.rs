@@ -435,7 +435,7 @@ mod tests {
         dir: &std::path::Path,
         config: &Subscription,
         now: u64,
-    ) -> Result<(Service, std::thread::JoinHandle<Result<()>>)> {
+    ) -> Result<(Service, tokio::task::JoinHandle<Result<()>>)> {
         let store = Store::open(dir, config, now, IdPolicy::Sequential)?;
         let stats = Arc::new(Stats::new(&store));
         let (tx, rx) = mpsc::channel(16);
@@ -448,7 +448,7 @@ mod tests {
         };
         Ok((
             service,
-            std::thread::spawn(move || write_loop(store, rx, &stats)),
+            tokio::spawn(async move { write_loop(store, rx, &stats).await }),
         ))
     }
 
@@ -487,7 +487,7 @@ mod tests {
             service.stage(start, vec![row], &mut progress).await?;
         }
         drop(service);
-        handle.join().unwrap()?;
+        handle.await??;
 
         let (service, handle) = writer(dir.path(), &cfg, now)?;
         let mut progress = Progress::default();
@@ -500,7 +500,7 @@ mod tests {
             .await
             .unwrap();
         drop(service);
-        handle.join().unwrap()?;
+        handle.await??;
 
         // The second startup must use the sealed sidecar without REST access.
         let (service, handle) = writer(dir.path(), &cfg, start + cfg.interval_ms())?;
@@ -522,7 +522,7 @@ mod tests {
             fills[..4].iter().map(|r| r.id.clone()).collect::<Vec<_>>()
         );
         drop(service);
-        handle.join().unwrap()?;
+        handle.await??;
         Ok(())
     }
 

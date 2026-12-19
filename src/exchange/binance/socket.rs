@@ -14,20 +14,23 @@ use tokio_tungstenite::{
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn endpoint(
+pub(super) fn route(market: Market, feed: Feed) -> &'static str {
+    match (market, feed) {
+        (Market::Spot, _) => "wss://stream.binance.com:443",
+        (Market::Futures, Feed::OrderBook | Feed::OrderBookL2 | Feed::BookTicker) => {
+            "wss://fstream.binance.com/public"
+        }
+        (Market::Futures, _) => "wss://fstream.binance.com/market",
+    }
+}
+
+pub(super) fn topic(
     market: Market,
     feed: Feed,
     symbol: &str,
     depth: Option<u16>,
     update_ms: Option<u32>,
 ) -> Result<String> {
-    let root = match (market, feed) {
-        (Market::Spot, _) => "wss://stream.binance.com:443/ws",
-        (Market::Futures, Feed::OrderBook | Feed::OrderBookL2 | Feed::BookTicker) => {
-            "wss://fstream.binance.com/public/ws"
-        }
-        (Market::Futures, _) => "wss://fstream.binance.com/market/ws",
-    };
     let book;
     let stream = match (market, feed) {
         (Market::Spot, Feed::Trades) => "trade",
@@ -63,7 +66,19 @@ fn endpoint(
         (Market::Futures, Feed::MarkPrice) => "markPrice@1s",
         _ => bail!("Unsupported Binance WebSocket feed for this market"),
     };
-    Ok(format!("{root}/{}@{stream}", symbol.to_ascii_lowercase()))
+    Ok(format!("{}@{stream}", symbol.to_ascii_lowercase()))
+}
+
+fn endpoint(
+    market: Market,
+    feed: Feed,
+    symbol: &str,
+    depth: Option<u16>,
+    update_ms: Option<u32>,
+) -> Result<String> {
+    let root = route(market, feed);
+    let stream = topic(market, feed, symbol, depth, update_ms)?;
+    Ok(format!("{root}/ws/{stream}"))
 }
 
 #[derive(Deserialize)]
@@ -162,43 +177,99 @@ impl Binance {
             config.depth,
             config.update_ms,
         )?;
-        // Keep reconnect attempts below Spot's 300 per IP per five minutes.
-        pace(&self.next_socket, Duration::from_millis(1100)).await;
         let limit = if config.feed == Feed::OrderBookL2 {
             1 << 20
         } else {
             16 << 10
         };
-        let options = WebSocketConfig::default()
-            .read_buffer_size(8192)
-            .write_buffer_size(1024)
-            .max_frame_size(Some(limit))
-            .max_message_size(Some(limit));
-        let (socket, _) = timeout(
-            IO_TIMEOUT,
-            connect_async_with_config(url, Some(options), true),
-        )
-        .await
-        .context("Binance WebSocket connection timed out")??;
-        Ok(socket)
+        open(&self.next_socket, &url, limit).await
     }
+}
 
+pub(super) async fn open(
+    next_socket: &tokio::sync::Mutex<Instant>,
+    url: &str,
+    limit: usize,
+) -> Result<Socket> {
+    // Keep reconnect attempts below Spot's 300 per IP per five minutes.
+    pace(next_socket, Duration::from_millis(1100)).await;
+    let options = WebSocketConfig::default()
+        .read_buffer_size(8192)
+        .write_buffer_size(1024)
+        .max_frame_size(Some(limit))
+        .max_message_size(Some(limit));
+    let (socket, _) = timeout(
+        IO_TIMEOUT,
+        connect_async_with_config(url, Some(options), true),
+    )
+    .await
+    .context("Binance WebSocket connection timed out")??;
+    Ok(socket)
+}
+
+impl Binance {
     pub(super) async fn socket(&self, config: &Subscription, sink: &mut Sink) -> Result<()> {
         if config.feed == Feed::OrderBookL2 {
             return self.depth(config, sink).await;
         }
-        let mut socket = self.connect(config).await?;
-        sink.connected();
-        loop {
-            let (text, received, received_ms) = receive(&mut socket).await?;
-            if config.feed.is_trade() {
-                let trade = parse(text.as_bytes(), &config.symbol, config.feed, received_ms)?;
-                sink.push(trade, received).await?;
-            } else {
-                let row = observations::parse(text.as_bytes(), config, received_ms)?;
-                sink.observe(row, received).await?;
+        // Native quotes and individual fills can arrive in large bursts.
+        // Read directly so writer backpressure reaches just this socket.
+        if matches!(config.feed, Feed::BookTicker | Feed::Trades) {
+            let mut socket = self.connect(config).await?;
+            sink.connected();
+            loop {
+                let (text, received, at) = receive(&mut socket).await?;
+                deliver(text.as_bytes(), received, at, config, sink).await?;
             }
         }
+        let topic = topic(
+            config.market,
+            config.feed,
+            &config.symbol,
+            config.depth,
+            config.update_ms,
+        )?;
+        let mut reader = self.combined.join(
+            route(config.market, config.feed),
+            topic,
+            // Tokio allocates queue blocks on demand. Snapshots can be
+            // several KiB while aggregate trades can arrive in bursts.
+            if config.feed == Feed::OrderBook {
+                32
+            } else {
+                512
+            },
+            self.next_socket.clone(),
+        )?;
+        reader.track(sink);
+        let mut connected = false;
+        loop {
+            let event = reader.next().await?;
+            if !connected {
+                sink.connected();
+                connected = true;
+            }
+            let Some((payload, received, received_ms)) = event else {
+                continue;
+            };
+            deliver(&payload, received, received_ms, config, sink).await?;
+        }
+    }
+}
+
+async fn deliver(
+    payload: &[u8],
+    received: Instant,
+    received_ms: u64,
+    config: &Subscription,
+    sink: &mut Sink,
+) -> Result<()> {
+    if config.feed.is_trade() {
+        let trade = parse(payload, &config.symbol, config.feed, received_ms)?;
+        sink.push(trade, received).await
+    } else {
+        let row = observations::parse(payload, config, received_ms)?;
+        sink.observe(row, received).await
     }
 }
 

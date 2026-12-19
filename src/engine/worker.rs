@@ -272,7 +272,7 @@ impl Sink {
             checksum,
             &self.stats.sync,
         )?;
-        row.validate(self.feed)?;
+        row.validate_projected_book()?;
         self.enqueue(Record::Observation(row), received, None)
             .await?;
         self.stats.sync.accepted(gap);
@@ -366,10 +366,16 @@ impl Sink {
     }
 }
 
-fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) -> Result<()> {
+async fn write_loop(
+    mut store: Store,
+    mut rx: mpsc::Receiver<Command>,
+    stats: &Stats,
+) -> Result<()> {
     let mut replay = Vec::new();
     let mut peak = 0;
-    while let Some(message) = rx.blocking_recv() {
+    // recv participates in Tokio's cooperative scheduling budget. Only
+    // this task owns the Store, so an executor handoff cannot reorder rows.
+    while let Some(message) = rx.recv().await {
         let mut ack = None;
         let old_len = store.snapshots().len();
         let old_last = store.snapshots().last().map(|s| s.start_ms);
@@ -523,6 +529,11 @@ fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) 
         if let Some(done) = ack {
             let _ = done.send(());
         }
+        // A seal or periodic sync may have queued work on other streams.
+        // Give those writers a turn before draining our own backlog.
+        if !rx.is_empty() {
+            tokio::task::yield_now().await;
+        }
     }
     store.shutdown()
 }
@@ -578,7 +589,12 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub async fn open(dir: PathBuf, config: Subscription, adapter: &dyn Exchange) -> Result<Self> {
+    pub async fn open(
+        dir: PathBuf,
+        config: Subscription,
+        adapter: &dyn Exchange,
+        writers: &super::Writers,
+    ) -> Result<Self> {
         let policy = config.feed.policy(adapter);
         let polling = adapter.polls(config.market, config.wire_feed());
         let history_mode = adapter.history_mode(config.market, config.feed);
@@ -611,19 +627,16 @@ impl Worker {
         let (tx, rx) = mpsc::channel(capacity);
         let (done, result) = oneshot::channel();
         let info = stats.clone();
-        let id = config.id();
-        std::thread::Builder::new()
-            .name(format!("writer-{id}"))
-            .stack_size(512 * 1024)
-            .spawn(move || {
-                let result = write_loop(store, rx, &info);
-                info.live.close();
-                if let Err(error) = &result {
-                    tracing::error!(stream=%id,%error,"Writer failed");
-                    info.state("failed", Some(format!("Storage error: {error:#}")));
-                }
-                let _ = done.send(result);
-            })?;
+        let stream_id = config.id();
+        writers.spawn(format!("writer-{stream_id}"), async move {
+            let result = write_loop(store, rx, &info).await;
+            info.live.close();
+            if let Err(error) = &result {
+                tracing::error!(stream=%stream_id,%error,"Writer failed");
+                info.state("failed", Some(format!("Storage error: {error:#}")));
+            }
+            let _ = done.send(result);
+        })?;
         let timer = tx.clone();
         let producer = stats.clone();
         let clock = tokio::spawn(async move {
@@ -799,16 +812,17 @@ impl Worker {
         Ok(reader)
     }
 
-    pub fn status(&self) -> Value {
+    pub fn status(&self, scratch: &mut crate::metrics::quality::Scratch) -> Value {
         let (state, last_error) = {
             let h = self.stats.health.lock().unwrap();
             (h.state, h.error.clone())
         };
+        let (samples, receive_p999_ms) = self.stats.latency.snapshot();
         let freshness = self.freshness(state);
-        let quality = self
-            .stats
-            .quality
-            .report(state, now_ms, self.polling, self.config.feed);
+        let quality =
+            self.stats
+                .quality
+                .report_into(state, now_ms, self.polling, self.config.feed, scratch);
         let recovery = self.stats.recovery.lock().unwrap().clone();
         let cache = self.stats.cache.lock().unwrap();
         let interval = self.config.interval_ms();
@@ -819,7 +833,7 @@ impl Worker {
             "integrity":cache.integrity,
             "freshness":freshness,"quality":quality,"recovery":recovery,"recovery_mode":self.recovery_mode,"recovered":cache.recovered,
             "last_received_ms":(received>0).then_some(received),
-            "received":self.stats.latency.samples(),"receive_p999_ms":self.stats.latency.p999_ms(),
+            "received":samples,"receive_p999_ms":receive_p999_ms,
             (if self.config.feed.is_trade() { "trade_age_p999_ms" } else { "source_age_p999_ms" }):self.stats.age.p999_ms().map(|n| n as u64),
             "queue_depth":self.tx.max_capacity()-self.tx.capacity(),"queue_capacity":self.tx.max_capacity(),"current_rows":cache.current_rows,
             "next_close_ms":(now_ms()/interval+1)*interval,"snapshot_count":cache.snapshots.len(),
@@ -882,6 +896,66 @@ mod tests {
     use std::{fs::File, io::Read};
 
     #[tokio::test]
+    async fn pooled_writers_drain_independent_fifos_before_recovery() -> Result<()> {
+        let cfg = Subscription {
+            exchange: "binance".into(),
+            market: Market::Futures,
+            symbol: "SOLUSDT".into(),
+            feed: Feed::Trades,
+            interval_minutes: 1,
+            retention_hours: 48,
+            depth: None,
+            update_ms: None,
+        };
+        let rows = recorded_trades();
+        let expected: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
+        let end = rows.last().unwrap().received_ms + cfg.interval_ms();
+        let writers = super::super::Writers::new(1)?;
+        let mut queues = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..3 {
+            let dir = tempfile::tempdir()?;
+            let store = Store::open(dir.path(), &cfg, rows[0].received_ms, IdPolicy::Sequential)?;
+            let stats = Stats::new(&store);
+            let (tx, rx) = mpsc::channel(2);
+            let (done, result) = oneshot::channel();
+            writers.spawn(cfg.id(), async move {
+                let _ = done.send(write_loop(store, rx, &stats).await);
+            })?;
+            queues.push(tx);
+            tasks.push((dir, result));
+        }
+
+        // Interleave captures through tiny queues. All three writers must
+        // make progress before any receiver observes a closed queue.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for row in rows {
+                for tx in &queues {
+                    tx.send(Command::Row(Record::Trade(row.clone())))
+                        .await
+                        .unwrap();
+                }
+            }
+            drop(queues);
+            for (dir, result) in tasks {
+                result.await??;
+                let restored = Store::open(dir.path(), &cfg, end, IdPolicy::Sequential)?;
+                let mut actual = Vec::new();
+                for snapshot in restored.snapshots() {
+                    let archive = File::open(archive_path(dir.path(), snapshot))?;
+                    let decoder = GzDecoder::new(archive);
+                    for row in serde_json::Deserializer::from_reader(decoder).into_iter::<Trade>() {
+                        actual.push(row?.id);
+                    }
+                }
+                assert_eq!(actual, expected);
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
     async fn withdrawing_the_latest_window_updates_cache_without_a_false_seal() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let config = Subscription {
@@ -917,7 +991,7 @@ mod tests {
             .unwrap();
         drop(tx);
         let writer = stats.clone();
-        tokio::task::spawn_blocking(move || write_loop(store, rx, &writer)).await??;
+        tokio::spawn(async move { write_loop(store, rx, &writer).await }).await??;
         stats.live.close();
         assert!(reader.next().await.unwrap().is_none());
         let cache = stats.cache.lock().unwrap();
@@ -960,7 +1034,7 @@ mod tests {
         }
         drop(tx);
         let writer = stats.clone();
-        tokio::task::spawn_blocking(move || write_loop(store, rx, &writer)).await??;
+        tokio::spawn(async move { write_loop(store, rx, &writer).await }).await??;
         stats.live.close();
         let event: Value = serde_json::from_slice(&reader.next().await.unwrap().unwrap().bytes)?;
         assert_eq!(event["change"], "revised");
@@ -997,8 +1071,8 @@ mod tests {
         let mut reader = stats.live.subscribe(None).unwrap();
         let (tx, rx) = mpsc::channel(CAPACITY);
         let writer = stats.clone();
-        let handle = std::thread::spawn(move || {
-            let result = write_loop(store, rx, &writer);
+        let handle = tokio::spawn(async move {
+            let result = write_loop(store, rx, &writer).await;
             writer.live.close();
             result
         });
@@ -1058,7 +1132,7 @@ mod tests {
             .unwrap();
         assert!(ack.await??);
         drop(tx);
-        handle.join().unwrap()?;
+        handle.await??;
         let revision: Value = serde_json::from_slice(&reader.next().await.unwrap().unwrap().bytes)?;
         assert_eq!(revision["type"], "snapshot");
         assert_eq!(revision["change"], "revised");

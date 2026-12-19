@@ -67,13 +67,17 @@ struct Window {
     journal: journal::Writer,
     pending: Vec<u8>,
     encoder: GzEncoder<Archive>,
+    archive_name: &'static str,
     last_flush_ms: Option<f64>,
 }
 
 impl Window {
-    fn discard_stale_metadata(current: &Path) -> Result<()> {
+    fn discard_stale_files(current: &Path, keep: Option<&str>) -> Result<()> {
         // A crash before the directory rename leaves the journal authoritative.
-        for old in [packed::FILE, META] {
+        for old in [packed::FILE, ARCHIVE, META, REPLAY_ARCHIVE] {
+            if Some(old) == keep {
+                continue;
+            }
             let file = current.join(old);
             if file.try_exists()? {
                 fs::remove_file(file)?;
@@ -88,12 +92,29 @@ impl Window {
         interval: u64,
         partial: bool,
         id: &TradeId,
-        zstd: bool,
+        settings: Settings,
         replay: bool,
     ) -> Result<Self> {
         let current = dir.join(CURRENT);
-        fs::create_dir_all(&current)?;
-        let journal = journal::Writer::open(&current, zstd)?;
+        let existing = match fs::create_dir(&current) {
+            Ok(()) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                ensure!(
+                    fs::symlink_metadata(&current)?.is_dir(),
+                    "Invalid active directory"
+                );
+                true
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let journal = journal::Writer::open(&current, settings.zstd)?;
+        // Create the likely final name before the first journal sync makes
+        // the directory durable. Nothing under current/ is published.
+        let archive_name = if settings.compact {
+            packed::FILE
+        } else {
+            ARCHIVE
+        };
         // A later block can still fail validation. Keep the original archive
         // and publication metadata intact until every block has been read.
         let archive = if replay {
@@ -103,8 +124,10 @@ impl Window {
             }
             File::create_new(scratch)?
         } else {
-            Self::discard_stale_metadata(&current)?;
-            File::create(current.join(ARCHIVE))?
+            if existing {
+                Self::discard_stale_files(&current, None)?;
+            }
+            File::create_new(current.join(archive_name))?
         };
         Ok(Self {
             missing: Vec::new(),
@@ -130,6 +153,7 @@ impl Window {
             journal,
             pending: Vec::with_capacity(BATCH),
             encoder: GzEncoder::new(Archive::new(archive), Compression::fast()),
+            archive_name,
             last_flush_ms: None,
         })
     }
@@ -145,18 +169,24 @@ impl Window {
         if replay {
             // The journal already contains this row. Rebuild only the gzip member.
             self.encoder.write_all(line)?;
-        } else if let Some(key) = resume {
+        } else if resume.is_some() || line.len() >= BATCH {
             self.flush_batch()?;
-            // Keep the marker and first live trade in one frame. Only the
-            // unwrapped trade is part of the public download.
             let started = Instant::now();
-            self.pending.extend_from_slice(br#"{"resume_after":"#);
-            serde_json::to_writer(&mut self.pending, key)?;
-            self.pending.extend_from_slice(br#","trade":"#);
-            self.pending.extend_from_slice(&line[..line.len() - 1]);
-            self.pending.extend_from_slice(b"}\n");
-            self.journal.append(&self.pending)?;
-            self.pending.clear();
+            if let Some(key) = resume {
+                // Keep the marker and first live trade in one frame. Only
+                // the unwrapped trade is part of the public download.
+                self.pending.extend_from_slice(br#"{"resume_after":"#);
+                serde_json::to_writer(&mut self.pending, key)?;
+                self.pending.extend_from_slice(br#","trade":"#);
+                self.pending.extend_from_slice(&line[..line.len() - 1]);
+                self.pending.extend_from_slice(b"}\n");
+                self.journal.append(&self.pending)?;
+                self.pending.clear();
+            } else {
+                // A large L2 checkpoint occupies a block on its own. Avoid
+                // copying it and growing a second buffer for a single row.
+                self.journal.append(line)?;
+            }
             self.encoder.write_all(line)?;
             self.last_flush_ms = Some(started.elapsed().as_micros() as f64 / 1_000.0);
         } else {
@@ -164,7 +194,7 @@ impl Window {
                 self.flush_batch()?;
             }
             self.pending.extend_from_slice(line);
-            if self.pending.len() >= BATCH {
+            if self.pending.len() == BATCH {
                 self.flush_batch()?;
             }
         }
@@ -202,12 +232,12 @@ impl Window {
         self.journal.sync()
     }
 
-    fn publish(mut self, dir: &Path, totals: &mut Totals, compact: bool) -> Result<Snapshot> {
+    fn publish(mut self, dir: &Path, totals: &mut Totals) -> Result<Snapshot> {
         self.sync()?;
         let archive = self.encoder.finish()?;
         let raw = self.stats.bytes;
-        self.stats.packed = compact && packed::eligible(&self.stats);
-        archive.publish(&mut self.stats)?;
+        self.stats.packed = self.archive_name == packed::FILE && packed::eligible(&self.stats);
+        archive.publish(&mut self.stats, &mut self.pending)?;
         let bytes = self.stats.bytes;
         totals.journal += self.journal.written;
         totals.archive += bytes;
@@ -215,14 +245,20 @@ impl Window {
         totals.sealed_gzip += bytes;
         totals.last_flush_ms = self.last_flush_ms.or(totals.last_flush_ms);
         let current = dir.join(CURRENT);
-        if self.stats.packed {
-            fs::rename(current.join(ARCHIVE), current.join(packed::FILE))?;
-        } else {
-            let mut meta = File::create(current.join(META))?;
+        // The first journal sync persisted both names. The packed case
+        // only changed file contents, already synced by Archive::publish.
+        if !self.stats.packed {
+            if self.archive_name != ARCHIVE {
+                fs::rename(current.join(self.archive_name), current.join(ARCHIVE))?;
+            }
+            // serde_json writes punctuation separately. Buffer this potentially
+            // long interruption list instead of making a syscall per token.
+            let mut meta = std::io::BufWriter::new(File::create(current.join(META))?);
             serde_json::to_writer(&mut meta, &self.stats)?;
-            meta.sync_all()?;
+            meta.flush()?;
+            meta.get_ref().sync_all()?;
+            File::open(&current)?.sync_all()?;
         }
-        File::open(&current)?.sync_all()?;
         let target = dir.join(self.stats.start_ms.to_string());
         fs::rename(current, &target)?;
         File::open(dir)?.sync_all()?;
@@ -333,7 +369,12 @@ impl Store {
         policy: IdPolicy,
         history: bool,
     ) -> Result<Self> {
-        fs::create_dir_all(dir)?;
+        if !dir.try_exists()? {
+            fs::create_dir_all(dir)?;
+            // The journal sync covers current/ and the stream itself. Make
+            // the new entry in streams/ durable before accepting records.
+            crate::files::sync_parent(dir)?;
+        }
         let interval = config.interval_ms();
         ensure!(interval > 0, "snapshot interval must be positive");
         let retired = dir.join(RETIRED);
@@ -512,8 +553,11 @@ impl Store {
             Ok(())
         })?;
         if let Some(window) = &mut self.active {
-            fs::rename(current.join(REPLAY_ARCHIVE), current.join(ARCHIVE))?;
-            Window::discard_stale_metadata(&current)?;
+            fs::rename(
+                current.join(REPLAY_ARCHIVE),
+                current.join(window.archive_name),
+            )?;
+            Window::discard_stale_files(&current, Some(window.archive_name))?;
             window.journal.recovered = valid;
         }
         Ok(())
@@ -631,7 +675,7 @@ impl Store {
                 self.interval,
                 replay || start < self.opened_ms || self.pending_partial,
                 row.id(),
-                self.settings.zstd,
+                self.settings,
                 replay,
             )?);
             self.floor_ms = start;
@@ -678,8 +722,20 @@ impl Store {
     fn seal(&mut self) -> Result<()> {
         if let Some(window) = self.active.take() {
             let started = Instant::now();
-            let snapshot = window.publish(&self.dir, &mut self.totals, self.settings.compact)?;
-            self.totals.last_seal_ms = Some(started.elapsed().as_micros() as f64 / 1_000.0);
+            let snapshot = window.publish(&self.dir, &mut self.totals)?;
+            let elapsed = started.elapsed().as_micros() as f64 / 1_000.0;
+            let totals = &mut self.totals;
+            totals.last_seal_ms = Some(elapsed);
+            totals.peak_seal_ms = Some(elapsed.max(totals.peak_seal_ms.unwrap_or_default()));
+            // Include queue backlog and rotation scheduling in the wall-clock
+            // lag. Exclude overdue startup replays and clock rollbacks.
+            if snapshot.end_ms > self.opened_ms
+                && let Some(lag) = crate::model::now_ms().checked_sub(snapshot.end_ms)
+            {
+                totals.last_publication_lag_ms = Some(lag);
+                totals.peak_publication_lag_ms =
+                    Some(lag.max(totals.peak_publication_lag_ms.unwrap_or_default()));
+            }
             self.floor_ms = snapshot.end_ms;
             self.snapshots.push(snapshot);
         }
@@ -754,7 +810,9 @@ impl Store {
     pub fn flush_due(&mut self, now_ms: u64) -> Result<()> {
         if let Some(window) = &mut self.active {
             window.flush_batch()?;
-            window.journal.periodic_sync(self.settings.sync_ms)?;
+            window
+                .journal
+                .periodic_sync(self.settings.sync_ms, &self.stream)?;
         }
         // Keep the interval overlapping the retention cutoff so no in-range rows are lost.
         let cutoff = now_ms.saturating_sub(self.retention);
@@ -810,6 +868,8 @@ impl Store {
         for snapshot in &self.snapshots {
             self.retire(&self.dir.join(snapshot.start_ms.to_string()))?;
         }
+        // Commit the whole explicit clear before acknowledging it.
+        File::open(&self.dir)?.sync_all()?;
         self.snapshots.clear();
         self.integrity.clear_generation();
         self.resume = None;
