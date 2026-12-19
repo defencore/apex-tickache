@@ -156,7 +156,7 @@ fn quarter_hour_window_is_hidden_until_boundary() -> Result<()> {
 }
 
 #[test]
-fn duplicates_gaps_and_late_rows_do_not_mutate_closed_windows() -> Result<()> {
+fn duplicates_gaps_and_late_rows_do_not_change_published_rows() -> Result<()> {
     let root = tempdir()?;
     let cfg = config();
     let rows = recorded_trades();
@@ -176,9 +176,79 @@ fn duplicates_gaps_and_late_rows_do_not_mutate_closed_windows() -> Result<()> {
     assert_eq!(store.current_gaps(), skipped);
     store.tick(start(last, &cfg) + cfg.interval_ms())?;
     assert_eq!(store.snapshots()[0].rows, 1);
-    assert!(!store.snapshots()[0].partial);
+    assert!(store.snapshots()[0].partial);
     assert_eq!(store.snapshots()[1].gaps, skipped);
     assert!(store.snapshots()[1].partial);
+    Ok(())
+}
+
+#[test]
+fn late_receipts_mark_only_the_original_window_across_restarts() -> Result<()> {
+    let cfg = config();
+    let rows = recorded_trades();
+    let begin = start(&rows[0], &cfg);
+    let end = begin + cfg.interval_ms();
+    let late = Record::Trade(rows[3].clone());
+    for compact in [false, true] {
+        let root = tempdir()?;
+        let dir = root.path();
+        let mut store = Store::open(dir, &cfg, begin, IdPolicy::Sequential)?;
+        store.settings.compact = compact;
+        for row in &rows[..3] {
+            assert!(store.append(row)?);
+        }
+        store.tick(end)?;
+        let marker = dir.join(begin.to_string()).join(LATE);
+        let archive = archive_path(dir, &store.snapshots()[0]);
+        let bytes = fs::read(&archive)?;
+        for trade in &rows[..3] {
+            let duplicate = Record::Trade(trade.clone());
+            assert!(!store.append_record(&duplicate)?);
+            assert!(!store.is_late(&duplicate));
+            assert!(store.late_window(&duplicate).is_none());
+        }
+        assert!(!marker.exists());
+        assert!(!store.snapshots()[0].partial);
+        if compact {
+            // A later ID can advance the cursor while the older receipt
+            // remains absent. It must not be mistaken for a duplicate.
+            assert!(store.append(rows.last().unwrap())?);
+        }
+        assert!(!store.append_record(&late)?);
+        assert!(store.is_late(&late));
+        assert!(store.late_window(&late).unwrap().partial);
+        assert!(!store.pending_partial);
+        assert!(marker.is_file());
+        store.shutdown()?;
+        drop(store);
+        let reopened = Store::open(dir, &cfg, end, IdPolicy::Sequential)?;
+        let affected = reopened.late_window(&late).unwrap();
+        assert_eq!(affected.start_ms, begin);
+        assert_eq!(affected.packed, compact);
+        assert_eq!(affected.rows, 3);
+        assert!(affected.partial);
+        assert!(!reopened.pending_partial);
+        assert_eq!(fs::read(archive)?, bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn late_receipt_without_a_retained_window_leaves_live_capture_complete() -> Result<()> {
+    let root = tempdir()?;
+    let cfg = config();
+    let rows = recorded_trades();
+    let last = rows.last().unwrap();
+    let begin = start(last, &cfg);
+    let mut store = Store::open(root.path(), &cfg, begin, IdPolicy::Sequential)?;
+    assert!(store.append(last)?);
+    let late = Record::Trade(rows[0].clone());
+    assert!(!store.append_record(&late)?);
+    assert!(store.is_late(&late));
+    assert!(store.late_window(&late).is_none());
+    store.tick(begin + cfg.interval_ms())?;
+    assert!(!store.snapshots()[0].partial);
+    assert!(!store.pending_partial);
     Ok(())
 }
 
@@ -248,8 +318,24 @@ fn recovery_preserves_a_malformed_complete_legacy_journal() -> Result<()> {
     line.pop();
     line.push(b'\n');
     fs::write(&journal, &line)?;
-    assert!(Store::open(dir, &config(), row.received_ms, IdPolicy::Sequential).is_err());
-    assert_eq!(fs::read(&journal)?, line);
+    let cfg = config();
+    let begin = start(row, &cfg);
+    let store = Store::open(dir, &cfg, begin, IdPolicy::Sequential)?;
+    assert_eq!(store.integrity.quarantined_journals, 1);
+    let quarantine = fs::read_dir(dir.join(QUARANTINE))?.next().unwrap()?.path();
+    assert_eq!(fs::read(quarantine.join(LEGACY_JOURNAL))?, line);
+    assert!(!journal.exists());
+    drop(store);
+    // A restart before the next event must not lose the interruption.
+    let mut store = Store::open(dir, &cfg, begin, IdPolicy::Sequential)?;
+    let status = serde_json::to_value(store.integrity)?;
+    assert_eq!(status["quarantined_windows"], 1);
+    assert_eq!(status["quarantined_journals"], 1);
+    assert_eq!(status["last_reason"], "journal");
+    assert!(status["last_quarantined_start_ms"].is_null());
+    assert!(store.append(row)?);
+    store.tick(begin + cfg.interval_ms())?;
+    assert!(store.snapshots()[0].partial);
     Ok(())
 }
 
@@ -290,6 +376,7 @@ fn restart_replays_complete_blocks_and_trims_only_a_short_tail() -> Result<()> {
         let journal = dir.join(CURRENT).join(JOURNAL);
         fs::write(&journal, &complete[..cut])?;
         let mut store = Store::open(dir, &cfg, first.received_ms, IdPolicy::Sequential)?;
+        assert_eq!(store.integrity.quarantined_windows, 0);
         let intact = cut == complete.len();
         let valid = if intact { cut } else { boundary };
         let count = if intact { batch.len() } else { split };
@@ -327,11 +414,122 @@ fn complete_block_corruption_is_preserved_for_inspection() -> Result<()> {
     let complete = fs::read(&path)?;
     // Damage the magic, stored length, header checksum and payload in turn.
     for offset in [0, 8, 16, complete.len() - 1] {
+        let copy = tempdir()?;
+        let dir = copy.path();
+        fs::create_dir(dir.join(CURRENT))?;
         let mut damaged = complete.clone();
         damaged[offset] ^= 1;
-        fs::write(&path, &damaged)?;
-        assert!(Store::open(dir, &cfg, now, IdPolicy::Sequential).is_err());
-        assert_eq!(fs::read(&path)?, damaged);
+        fs::write(dir.join(CURRENT).join(JOURNAL), &damaged)?;
+        let store = Store::open(dir, &cfg, now, IdPolicy::Sequential)?;
+        assert_eq!(store.integrity.quarantined_windows, 1);
+        assert_eq!(store.integrity.quarantined_journals, 1);
+        assert_eq!(store.current_rows(), 0);
+        assert_eq!(store.last_id(), None);
+        let quarantine = fs::read_dir(dir.join(QUARANTINE))?.next().unwrap()?.path();
+        assert_eq!(fs::read(quarantine.join(JOURNAL))?, damaged);
+        assert!(!dir.join(CURRENT).exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn corrupt_late_block_rolls_back_to_the_last_published_trade() -> Result<()> {
+    let root = tempdir()?;
+    let dir = root.path();
+    let cfg = config();
+    let rows = recorded_trades();
+    let split = rows.partition_point(|t| t.received_ms == rows[0].received_ms);
+    let begin = start(&rows[split], &cfg);
+    let mut store = Store::open(dir, &cfg, rows[0].received_ms, IdPolicy::Sequential)?;
+    for row in &rows[..=split] {
+        assert!(store.append(row)?);
+    }
+    store.tick(rows[split].received_ms)?;
+    assert!(store.append(&rows[split + 1])?);
+    store.shutdown()?;
+    drop(store);
+    let current = dir.join(CURRENT);
+    let archive = fs::read(current.join(ARCHIVE))?;
+    let mut damaged = fs::read(current.join(JOURNAL))?;
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(current.join(JOURNAL), &damaged)?;
+    let mut store = Store::open(dir, &cfg, begin, IdPolicy::Sequential)?;
+    assert_eq!(store.current_rows(), 0);
+    assert_eq!(store.snapshots().len(), 1);
+    assert_eq!(store.last_id(), rows[split - 1].id.number());
+    assert_eq!(
+        serde_json::to_value(store.integrity)?["last_quarantined_start_ms"],
+        begin
+    );
+    let quarantine = fs::read_dir(dir.join(QUARANTINE))?.next().unwrap()?.path();
+    assert_eq!(fs::read(quarantine.join(JOURNAL))?, damaged);
+    assert_eq!(fs::read(quarantine.join(ARCHIVE))?, archive);
+    assert!(!quarantine.join(REPLAY_ARCHIVE).exists());
+    assert!(store.append(&rows[split])?);
+    store.tick(begin + cfg.interval_ms())?;
+    assert_eq!(store.snapshots()[1].rows, 1);
+    assert!(store.snapshots()[1].partial);
+    Ok(())
+}
+
+#[test]
+fn replay_io_error_leaves_the_good_journal_in_place() -> Result<()> {
+    let root = tempdir()?;
+    let dir = root.path();
+    let row = &recorded_trades()[0];
+    let open = || Store::open(dir, &config(), row.received_ms, IdPolicy::Sequential);
+    let mut store = open()?;
+    assert!(store.append(row)?);
+    store.shutdown()?;
+    drop(store);
+    let current = dir.join(CURRENT);
+    let journal = fs::read(current.join(JOURNAL))?;
+    let archive = fs::read(current.join(ARCHIVE))?;
+    fs::create_dir(current.join(REPLAY_ARCHIVE))?;
+    assert!(open().err().unwrap().is::<std::io::Error>());
+    assert!(!dir.join(QUARANTINE).exists());
+    assert_eq!(fs::read(current.join(JOURNAL))?, journal);
+    assert_eq!(fs::read(current.join(ARCHIVE))?, archive);
+    fs::remove_dir(current.join(REPLAY_ARCHIVE))?;
+    assert_eq!(open()?.current_rows(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn corrupt_active_journal_does_not_block_another_stream() -> Result<()> {
+    let root = tempdir()?;
+    let cfg = config();
+    let captures: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/data/market-records.json"))?;
+    let other: Subscription = serde_json::from_value(captures[0]["config"].clone())?;
+    let streams = root.path().join("streams");
+    let healthy = streams.join(other.id()).join(CURRENT);
+    fs::create_dir_all(&healthy)?;
+    let mut intact = serde_json::to_vec(&captures[0]["records"][0])?;
+    intact.push(b'\n');
+    fs::write(healthy.join(LEGACY_JOURNAL), intact)?;
+    let current = streams.join(cfg.id()).join(CURRENT);
+    fs::create_dir_all(&current)?;
+    let mut line = serde_json::to_vec(&recorded_trades()[0])?;
+    line.pop();
+    line.push(b'\n');
+    fs::write(current.join(LEGACY_JOURNAL), line)?;
+    let saved = serde_json::json!([
+        {"config": cfg, "enabled": false},
+        {"config": other, "enabled": false}
+    ]);
+    fs::write(
+        root.path().join("subscriptions.json"),
+        serde_json::to_vec(&saved)?,
+    )?;
+    let engine =
+        crate::engine::Engine::load(root.path().to_owned(), crate::exchange::adapters()?).await?;
+    let statuses = engine.status().await;
+    engine.shutdown().await?;
+    assert_eq!(statuses.len(), 2);
+    for (id, count) in [(cfg.id(), 1), (other.id(), 0)] {
+        let status = statuses.iter().find(|s| s["id"] == id).unwrap();
+        assert_eq!(status["integrity"]["quarantined_journals"], count);
     }
     Ok(())
 }

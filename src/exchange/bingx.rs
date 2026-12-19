@@ -4,7 +4,7 @@ use super::common::{
     Catalog, Client, Instruments, Pairs, Socket, check_amount, deserialize_ms, epoch_ms, pace,
 };
 use crate::{
-    engine::Sink,
+    engine::{BookFault, Sink},
     model::{
         Exchange, Feed, Market, MarketData, Observation, Subscription, Trade, TradeId, now_ms,
     },
@@ -21,6 +21,7 @@ use tokio::{
     time::{sleep_until, timeout_at},
 };
 
+const SPOT_WS: &str = "wss://open-api-ws.bingx.com/market";
 const SPOT: &str = "https://open-api.bingx.com/openApi/spot/v1/common/symbols";
 const SWAPS: &str = "https://open-api.bingx.com/openApi/swap/v2/quote/contracts";
 const INTEREST: &str = "https://open-api.bingx.com/openApi/swap/v2/quote/openInterest";
@@ -140,6 +141,118 @@ struct Book {
     id: Option<u64>,
 }
 
+// BingX spot uses price keys, not [price, size] pairs. Read directly into
+// the projection input without creating a second full order book.
+fn levels<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<[String; 2]>, D::Error> {
+    struct Levels;
+    impl<'de> serde::de::Visitor<'de> for Levels {
+        type Value = Vec<[String; 2]>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a BingX price-to-size map")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut input: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some((price, size)) = input.next_entry()? {
+                out.push([price, size]);
+            }
+            Ok(out)
+        }
+    }
+    de.deserialize_map(Levels)
+}
+
+fn spot_depth(
+    packet: &Packet<'_>,
+    sequence: &mut Option<u64>,
+    received_ms: u64,
+) -> Result<(bool, Observation)> {
+    #[derive(Deserialize)]
+    struct Depth<'a> {
+        action: &'a str,
+        #[serde(rename = "lastUpdateId")]
+        id: u64,
+        #[serde(deserialize_with = "levels")]
+        bids: Vec<[String; 2]>,
+        #[serde(deserialize_with = "levels")]
+        asks: Vec<[String; 2]>,
+    }
+    let depth: Depth<'_> = packet.payload()?;
+    let snapshot = match depth.action {
+        "all" => true,
+        "update" => {
+            // The independent sourceUpdateId may skip between publications.
+            ensure!(
+                sequence.is_some_and(|prev| prev.checked_add(1) == Some(depth.id)),
+                BookFault::Sequence
+            );
+            false
+        }
+        _ => bail!("Unexpected BingX spot depth action"),
+    };
+    let source = epoch_ms(packet.timestamp.context("Missing BingX depth time")?)?;
+    *sequence = Some(depth.id);
+    Ok((
+        snapshot,
+        Observation {
+            id: TradeId::Text(depth.id.to_string()),
+            source_ms: Some(source),
+            event_ms: None,
+            received_ms,
+            data: MarketData::OrderBook {
+                bids: depth.bids,
+                asks: depth.asks,
+                quantity_unit: "base".into(),
+            },
+        },
+    ))
+}
+
+fn quote(packet: &Packet<'_>, symbol: &str, received_ms: u64) -> Result<Observation> {
+    #[derive(Deserialize)]
+    struct Quote<'a> {
+        e: &'a str,
+        s: &'a str,
+        u: Option<u64>,
+        #[serde(rename = "T")]
+        matched: Option<u64>,
+        #[serde(rename = "E", deserialize_with = "deserialize_ms")]
+        published: u64,
+        b: String,
+        a: String,
+        #[serde(rename = "B")]
+        bid_size: String,
+        #[serde(rename = "A")]
+        ask_size: String,
+    }
+    let q: Quote<'_> = packet.payload()?;
+    ensure!(
+        q.s == symbol && q.e == "bookTicker",
+        "Unexpected BingX quote"
+    );
+    // Spot only publishes E. Swaps include a matching time and update ID.
+    let matched = q.matched.map(epoch_ms).transpose()?;
+    Ok(Observation {
+        id: q
+            .u
+            .map_or(TradeId::Absent, |id| TradeId::Text(id.to_string())),
+        source_ms: Some(matched.unwrap_or(q.published)),
+        event_ms: matched.map(|_| q.published),
+        received_ms,
+        data: MarketData::BookTicker {
+            best_bid: q.b,
+            best_ask: q.a,
+            best_bid_qty: q.bid_size,
+            best_ask_qty: q.ask_size,
+            quantity_unit: "base".into(),
+        },
+    })
+}
+
 #[derive(Deserialize)]
 struct Mark<'a> {
     s: &'a str,
@@ -164,6 +277,7 @@ fn observation(
     received_ms: u64,
 ) -> Result<Observation> {
     let (id, source_ms, data) = match config.feed {
+        Feed::BookTicker => return quote(packet, symbol, received_ms),
         Feed::OrderBook => {
             let mut book: Book = packet.payload()?;
             // Spot sends asks highest first. Swaps already send best first.
@@ -317,12 +431,14 @@ impl Exchange for Bingx {
         let topic = match config.feed {
             Feed::Trades => format!("{symbol}@trade"),
             Feed::OrderBook => format!("{symbol}@depth{}", config.depth.unwrap_or(5)),
+            Feed::OrderBookL2 if config.market == Market::Spot => format!("{symbol}@incrDepth"),
+            Feed::BookTicker => format!("{symbol}@bookTicker"),
             Feed::MarkPrice => format!("{symbol}@markPrice"),
             Feed::OpenInterest => return self.interest(config, symbol, sink).await,
             _ => bail!("Unsupported BingX subscription"),
         };
         let url = match config.market {
-            Market::Spot => "wss://open-api-ws.bingx.com/market",
+            Market::Spot => SPOT_WS,
             Market::Futures => "wss://open-api-swap.bingx.com/swap-market",
         };
         pace(&self.next_connection, Duration::from_millis(350)).await;
@@ -332,6 +448,7 @@ impl Exchange for Bingx {
             .await?;
         let ack_deadline = Instant::now() + Duration::from_secs(10);
         let mut live = false;
+        let mut sequence = None;
         loop {
             let deadline = if live {
                 Instant::now() + Duration::from_secs(40)
@@ -363,12 +480,20 @@ impl Exchange for Bingx {
             } else {
                 ensure!(packet.id == Some("1"), "Unexpected BingX acknowledgement");
             }
-            if !live {
+            if !live && config.feed != Feed::OrderBookL2 {
                 sink.connected();
                 live = true;
             }
             if let Some(data) = packet.data {
                 match config.feed {
+                    Feed::OrderBookL2 => {
+                        let (snapshot, row) = spot_depth(&packet, &mut sequence, received_ms)?;
+                        sink.l2(snapshot, row, None, received).await?;
+                        if !live {
+                            sink.connected();
+                            live = true;
+                        }
+                    }
                     Feed::Trades if data.get().starts_with('[') => {
                         for fill in packet.payload::<Vec<Fill<'_>>>()? {
                             sink.push(fill.trade(symbol, received_ms)?, received)
@@ -386,6 +511,43 @@ impl Exchange for Bingx {
                     }
                 }
             }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "uses live BingX spot depth"]
+async fn live_bingx_spot_depth_continuity() -> Result<()> {
+    let topic = "BTC-USDT@incrDepth";
+    let mut socket = Socket::connect(SPOT_WS).await?;
+    socket
+        .send(json!({"id":"1","reqType":"sub","dataType":topic}).to_string())
+        .await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    let mut sequence = None;
+    let mut updates = 0;
+    loop {
+        let (text, _, received_ms) = timeout_at(deadline, socket.receive_gzip()).await??;
+        let packet = Packet::decode(text.as_bytes())?;
+        if let Some(ping) = packet.ping {
+            socket.send(json!({"pong":ping}).to_string()).await?;
+            continue;
+        }
+        if packet.data.is_none() {
+            continue;
+        }
+        assert_eq!(packet.topic, Some(topic));
+        let (snapshot, _) = spot_depth(&packet, &mut sequence, received_ms)?;
+        assert_eq!(snapshot, updates == 0);
+        updates += 1;
+        if updates == 6 {
+            // Replaying a real update must fail before it reaches the writer.
+            let error = spot_depth(&packet, &mut sequence, received_ms).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<BookFault>(),
+                Some(BookFault::Sequence)
+            ));
+            return Ok(());
         }
     }
 }

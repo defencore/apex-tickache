@@ -216,7 +216,8 @@
         "best_bid_qty": "Size at the highest bid",
         "best_ask": "Lowest remaining ask",
         "best_ask_qty": "Size at the lowest ask",
-        "quantity_unit": "\"base\""
+        "quantity_unit": "\"base\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
       "note": "The recorder joins a 1,000-level REST snapshot to buffered WebSocket updates. Each new U–u range must cover the next update ID. This example shows one delta for the top five levels. Best quotes include earlier changes.",
       "example": {
@@ -266,7 +267,8 @@
         "best_bid_qty": "Size at the highest bid",
         "best_ask": "Lowest remaining ask",
         "best_ask_qty": "Size at the lowest ask",
-        "quantity_unit": "\"base\""
+        "quantity_unit": "\"base\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
       "note": "The recorder joins a 1,000-level REST snapshot to buffered WebSocket updates. The first U–u range must contain lastUpdateId. Each subsequent pu must match the previous u. This example shows one delta for the top five levels. Best quotes include earlier changes.",
       "example": {
@@ -423,52 +425,53 @@
     },
     "spot.order_book_l2": {
       "transport": "WebSocket",
-      "channel": "{symbol}@depth5",
+      "channel": "{symbol}@incrDepth",
       "item": "data",
       "fields": {
-        "id": "lastUpdateId as a string if present, otherwise null",
-        "source_ms": "$.ts or $.timestamp as ms, otherwise null",
+        "id": "lastUpdateId as text",
+        "source_ms": "$.timestamp",
         "event_ms": "null",
         "kind": "Recorder output type",
         "reason": "Recorder snapshot trigger",
         "gap": "True on resync or reset, otherwise omitted",
         "depth": "Subscription depth per side",
-        "bids": "bids[]",
-        "asks": "asks[] in reverse order",
-        "best_bid": "Highest price in bids",
-        "best_ask": "Lowest price in asks",
-        "best_bid_qty": "size at the highest bid",
-        "best_ask_qty": "size at the lowest ask",
-        "quantity_unit": "\"base\""
+        "bids": "Visible bids after applying price and size entries from bids",
+        "asks": "Visible asks after applying price and size entries from asks",
+        "best_bid": "Highest bid after applying the row",
+        "best_ask": "Lowest ask after applying the row",
+        "best_bid_qty": "Quantity at the highest bid",
+        "best_ask_qty": "Quantity at the lowest ask",
+        "quantity_unit": "\"base\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
-      "note": "This five-level capture starts a new book. The recorder compares successive complete snapshots to produce deltas. Changes between samples are unavailable. The original asks are ordered highest first.",
+      "note": "Action all replaces the book. Each update must advance lastUpdateId by one. A zero quantity deletes a price. sourceUpdateId is a separate upstream cursor and may skip. The example shows a projected delta with best prices and sizes from the reconstructed book.",
       "example": {
-        "symbol": "BTCUSDT",
-        "received_ms": 1797690152612,
-        "row": "{\n  \"id\": \"16973137908\",\n  \"source_ms\": 1797690152530,\n  \"event_ms\": null,\n  \"received_ms\": 1797690152612,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"snapshot\",\n  \"reason\": \"sync\",\n  \"depth\": 5,\n  \"bids\": [\n    [\"47295.23\", \"0.007911\"],\n    [\"47292.78\", \"0.963225\"],\n    [\"47292.76\", \"0.222715\"],\n    [\"47292.54\", \"0.000245\"],\n    [\"47292.32\", \"0.000093\"]\n  ],\n  \"asks\": [\n    [\"47295.25\", \"0.005631\"],\n    [\"47297.71\", \"4.527152\"],\n    [\"47297.72\", \"0.946288\"],\n    [\"47298.01\", \"0.000172\"],\n    [\"47298.04\", \"0.004988\"]\n  ],\n  \"best_bid\": \"47295.23\",\n  \"best_ask\": \"47295.25\",\n  \"best_bid_qty\": \"0.007911\",\n  \"best_ask_qty\": \"0.005631\",\n  \"quantity_unit\": \"base\"\n}",
-        "original": "{\n  \"code\": 0,\n  \"data\": {\n    \"asks\": [\n      [\"47298.04\", \"0.004988\"],\n      [\"47298.01\", \"0.000172\"],\n      [\"47297.72\", \"0.946288\"],\n      [\"47297.71\", \"4.527152\"],\n      [\"47295.25\", \"0.005631\"]\n    ],\n    \"bids\": [\n      [\"47295.23\", \"0.007911\"],\n      [\"47292.78\", \"0.963225\"],\n      [\"47292.76\", \"0.222715\"],\n      [\"47292.54\", \"0.000245\"],\n      [\"47292.32\", \"0.000093\"]\n    ],\n    \"lastUpdateId\": 16973137908\n  },\n  \"dataType\": \"BTC-USDT@depth5\",\n  \"success\": true,\n  \"timestamp\": 1797690152530\n}"
+        "symbol": "XRPUSDC",
+        "received_ms": 1797716616719,
+        "row": "{\n  \"id\": \"2176689\",\n  \"source_ms\": 1797716616617,\n  \"event_ms\": null,\n  \"received_ms\": 1797716616719,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"delta\",\n  \"depth\": 20,\n  \"bids\": [\n    [\"0.7945\", \"0\"],\n    [\"0.7943\", \"24.47\"],\n    [\"0.7942\", \"0\"],\n    [\"0.7941\", \"2383.1\"],\n    [\"0.7940\", \"9252.75\"],\n    [\"0.7933\", \"38669.87\"],\n    [\"0.7932\", \"62859.85\"],\n    [\"0.7918\", \"0\"],\n    [\"0.7916\", \"90407.23\"],\n    [\"0.7902\", \"0\"],\n    [\"0.7900\", \"44573.5\"],\n    [\"0.7894\", \"0\"],\n    [\"0.7892\", \"1886.33\"],\n    [\"0.7886\", \"0\"],\n    [\"0.7884\", \"6874.45\"],\n    [\"0.7878\", \"0\"],\n    [\"0.7876\", \"1890.13\"],\n    [\"0.7870\", \"0\"],\n    [\"0.7868\", \"1892.04\"],\n    [\"0.7863\", \"0\"],\n    [\"0.7861\", \"3237.53\"]\n  ],\n  \"asks\": [\n    [\"0.7944\", \"22.61\"],\n    [\"0.7946\", \"3229.04\"],\n    [\"0.7947\", \"73824.3\"],\n    [\"0.7948\", \"23633.06\"],\n    [\"0.7950\", \"1270.72\"],\n    [\"0.7951\", \"5234.62\"],\n    [\"0.7952\", \"18995.07\"],\n    [\"0.7953\", \"84617.07\"],\n    [\"0.7956\", \"0\"],\n    [\"0.7957\", \"0\"],\n    [\"0.7979\", \"123423.7\"],\n    [\"0.7986\", \"0\"],\n    [\"0.7995\", \"32235.04\"],\n    [\"0.7997\", \"0\"],\n    [\"0.8003\", \"2438.1\"],\n    [\"0.8005\", \"0\"]\n  ],\n  \"best_bid\": \"0.7943\",\n  \"best_ask\": \"0.7944\",\n  \"best_bid_qty\": \"24.47\",\n  \"best_ask_qty\": \"22.61\",\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"code\": 0,\n  \"data\": {\n    \"action\": \"update\",\n    \"asks\": {\n      \"100000.0000\": \"1.5\",\n      \"10000.0000\": \"21\",\n      \"1000.0000\": \"100\",\n      \"589.0000\": \"3\",\n      \"488.0000\": \"54.74\",\n      \"440.0000\": \"400.5\",\n      \"270.0000\": \"0.09\",\n      \"111.1110\": \"500\",\n      \"100.0000\": \"362.14\",\n      \"99.8800\": \"500\",\n      \"87.8800\": \"500\",\n      \"76.7770\": \"500\",\n      \"65.6600\": \"500\",\n      \"54.7770\": \"500\",\n      \"43.9900\": \"500\",\n      \"32.6600\": \"500\",\n      \"32.0000\": \"500\",\n      \"31.6800\": \"511.9\",\n      \"31.0000\": \"500\",\n      \"30.6800\": \"453.94\",\n      \"30.0000\": \"500\",\n      \"27.0000\": \"100\",\n      \"26.0000\": \"500\",\n      \"24.7700\": \"500\",\n      \"20.0000\": \"249.86\",\n      \"19.9800\": \"100\",\n      \"19.8800\": \"500\",\n      \"15.0000\": \"500\",\n      \"13.0000\": \"2.58\",\n      \"12.0000\": \"0.09\",\n      \"10.1176\": \"34.56\",\n      \"10.0000\": \"167.88\",\n      \"9.9800\": \"100\",\n      \"9.8400\": \"5.16\",\n      \"9.0000\": \"10.28\",\n      \"8.2340\": \"0.63\",\n      \"7.3800\": \"9.92\",\n      \"7.0000\": \"500\",\n      \"6.1200\": \"65.86\",\n      \"5.1000\": \"4.79\",\n      \"5.0000\": \"123.97\",\n      \"4.9800\": \"100\",\n      \"4.9000\": \"500\",\n      \"4.7000\": \"2.12\",\n      \"4.6000\": \"25.99\",\n      \"4.4023\": \"8.94\",\n      \"4.1200\": \"400.03\",\n      \"4.0000\": \"2.88\",\n      \"3.8000\": \"51.79\",\n      \"3.6600\": \"0.61\",\n      \"3.6000\": \"343.19\",\n      \"3.5899\": \"52.84\",\n      \"3.5000\": \"4161.32\",\n      \"3.4200\": \"304.8\",\n      \"3.2900\": \"144.84\",\n      \"3.2393\": \"11.04\",\n      \"3.2000\": \"145.6\",\n      \"3.1868\": \"15.68\",\n      \"3.1800\": \"395.04\",\n      \"3.1105\": \"34.45\",\n      \"3.1000\": \"149.94\",\n      \"3.0230\": \"50\",\n      \"3.0200\": \"3.95\",\n      \"3.0000\": \"619.71\",\n      \"2.9200\": \"30.94\",\n      \"2.8500\": \"14.9\",\n      \"2.8400\": \"16.78\",\n      \"2.7086\": \"11.04\",\n      \"2.3400\": \"13.28\",\n      \"2.2100\": \"880.9\",\n      \"2.2000\": \"1\",\n      \"2.1779\": \"11.04\",\n      \"1.8500\": \"3.5\",\n      \"1.8300\": \"554.46\",\n      \"1.8250\": \"0.59\",\n      \"1.7000\": \"76.26\",\n      \"1.6900\": \"31\",\n      \"1.6472\": \"11.04\",\n      \"1.6000\": \"19.29\",\n      \"1.5500\": \"100\",\n      \"1.4970\": \"0.03000000000020009\",\n      \"1.4900\": \"3000\",\n      \"1.4500\": \"6.89\",\n      \"1.4000\": \"197.7\",\n      \"1.3501\": \"3000\",\n      \"1.3400\": \"3000\",\n      \"1.2920\": \"80.53\",\n      \"1.2150\": \"89\",\n      \"1.1900\": \"84.64\",\n      \"1.1450\": \"201.04\",\n      \"1.1400\": \"87.07\",\n      \"1.1165\": \"11.04\",\n      \"1.1054\": \"2261.67\",\n      \"1.0974\": \"6399.16\",\n      \"1.0895\": \"6445.83\",\n      \"1.0815\": \"6493.18\",\n      \"1.0736\": \"6541.24\",\n      \"1.0656\": \"6590.02\",\n      \"1.0577\": \"6639.52\",\n      \"1.0498\": \"6689.78\",\n      \"1.0418\": \"6740.8\",\n      \"1.0397\": \"0.01\",\n      \"1.0339\": \"6792.61\",\n      \"1.0300\": \"130\",\n      \"1.0259\": \"6845.22\",\n      \"1.0250\": \"262.89\",\n      \"1.0200\": \"56.44\",\n      \"1.0180\": \"6898.65\",\n      \"1.0100\": \"6952.92\",\n      \"1.0021\": \"7008.05\",\n      \"1.0000\": \"1\",\n      \"0.9941\": \"7064.07\",\n      \"0.9862\": \"7120.98\",\n      \"0.9782\": \"7178.82\",\n      \"0.9705\": \"8674.94\",\n      \"0.9626\": \"9104.04\",\n      \"0.9600\": \"260\",\n      \"0.9546\": \"9179.84\",\n      \"0.9467\": \"9256.91\",\n      \"0.9400\": \"260\",\n      \"0.9388\": \"9335.28\",\n      \"0.9379\": \"7355.32\",\n      \"0.9299\": \"7418.12\",\n      \"0.9220\": \"7482.01\",\n      \"0.9200\": \"260\",\n      \"0.9140\": \"7547\",\n      \"0.8990\": \"9894.87\",\n      \"0.8987\": \"7851.05\",\n      \"0.8831\": \"0\",\n      \"0.8829\": \"7954.12\",\n      \"0.8800\": \"428.55\",\n      \"0.8752\": \"87388.63\",\n      \"0.8686\": \"97088.4\",\n      \"0.8600\": \"130\",\n      \"0.8593\": \"89005.24\",\n      \"0.8583\": \"88515.89\",\n      \"0.8501\": \"100744.64\",\n      \"0.8422\": \"101694.05\",\n      \"0.8346\": \"0\",\n      \"0.8344\": \"841.61\",\n      \"0.8343\": \"0\",\n      \"0.8337\": \"0\",\n      \"0.8336\": \"842.41\",\n      \"0.8329\": \"0\",\n      \"0.8328\": \"843.22\",\n      \"0.8321\": \"0\",\n      \"0.8320\": \"844.02\",\n      \"0.8313\": \"844.83\",\n      \"0.8305\": \"845.64\",\n      \"0.8297\": \"846.45\",\n      \"0.8289\": \"847.26\",\n      \"0.8281\": \"848.07\",\n      \"0.8273\": \"848.89\",\n      \"0.8266\": \"0\",\n      \"0.8265\": \"849.7\",\n      \"0.8258\": \"0\",\n      \"0.8257\": \"850.52\",\n      \"0.8250\": \"0\",\n      \"0.8249\": \"851.34\",\n      \"0.8242\": \"0\",\n      \"0.8241\": \"852.16\",\n      \"0.8234\": \"1650.5\",\n      \"0.8226\": \"1652.1\",\n      \"0.8218\": \"1653.69\",\n      \"0.8209\": \"2376.73\",\n      \"0.8206\": \"1643.03\",\n      \"0.8198\": \"1644.62\",\n      \"0.8190\": \"1646.21\",\n      \"0.8182\": \"1602.05\",\n      \"0.8174\": \"1603.6\",\n      \"0.8166\": \"1605.16\",\n      \"0.8156\": \"2350.62\",\n      \"0.8151\": \"1608.28\",\n      \"0.8143\": \"1609.85\",\n      \"0.8135\": \"1611.41\",\n      \"0.8127\": \"1612.99\",\n      \"0.8119\": \"1660.69\",\n      \"0.8111\": \"1616.14\",\n      \"0.8103\": \"1617.72\",\n      \"0.8095\": \"1619.31\",\n      \"0.8087\": \"1620.89\",\n      \"0.8076\": \"0\",\n      \"0.8074\": \"1646.14\",\n      \"0.8066\": \"1647.76\",\n      \"0.8058\": \"1649.38\",\n      \"0.8050\": \"1651.01\",\n      \"0.8042\": \"1652.64\",\n      \"0.8034\": \"4952.5\",\n      \"0.8032\": \"2857.87\",\n      \"0.8021\": \"2393.06\",\n      \"0.8013\": \"2392.59\",\n      \"0.8005\": \"0\",\n      \"0.8003\": \"2438.1\",\n      \"0.7997\": \"0\",\n      \"0.7995\": \"32235.04\",\n      \"0.7994\": \"2394.86\",\n      \"0.7986\": \"0\",\n      \"0.7979\": \"123423.7\",\n      \"0.7973\": \"158928.48\",\n      \"0.7968\": \"235242.05\",\n      \"0.7957\": \"0\",\n      \"0.7956\": \"0\",\n      \"0.7955\": \"83442\",\n      \"0.7954\": \"24914.53\",\n      \"0.7953\": \"84617.07\",\n      \"0.7952\": \"18995.07\",\n      \"0.7951\": \"5234.62\",\n      \"0.7950\": \"1270.72\",\n      \"0.7949\": \"71561.37\",\n      \"0.7948\": \"23633.06\",\n      \"0.7947\": \"73824.3\",\n      \"0.7946\": \"3229.04\",\n      \"0.7944\": \"22.61\"\n    },\n    \"bids\": {\n      \"0.7945\": \"0\",\n      \"0.7943\": \"24.47\",\n      \"0.7942\": \"0\",\n      \"0.7941\": \"2383.1\",\n      \"0.7940\": \"9252.75\",\n      \"0.7933\": \"38669.87\",\n      \"0.7932\": \"62859.85\",\n      \"0.7918\": \"0\",\n      \"0.7916\": \"90407.23\",\n      \"0.7902\": \"0\",\n      \"0.7900\": \"44573.5\",\n      \"0.7894\": \"0\",\n      \"0.7892\": \"1886.33\",\n      \"0.7886\": \"0\",\n      \"0.7884\": \"6874.45\",\n      \"0.7878\": \"0\",\n      \"0.7876\": \"1890.13\",\n      \"0.7870\": \"0\",\n      \"0.7868\": \"1892.04\",\n      \"0.7863\": \"0\",\n      \"0.7861\": \"3237.53\",\n      \"0.7855\": \"0\",\n      \"0.7853\": \"6278.87\",\n      \"0.7847\": \"0\",\n      \"0.7829\": \"1901.64\",\n      \"0.7767\": \"0\",\n      \"0.7757\": \"1919.16\",\n      \"0.7600\": \"0\",\n      \"0.7598\": \"1959.27\",\n      \"0.7060\": \"0\",\n      \"0.7058\": \"16738.98\",\n      \"0.6981\": \"0\",\n      \"0.6979\": \"16929.43\",\n      \"0.6901\": \"0\",\n      \"0.6900\": \"17124.29\",\n      \"0.6822\": \"0\",\n      \"0.6741\": \"393429.45\",\n      \"0.6661\": \"192789.17\",\n      \"0.6650\": \"0\",\n      \"0.5630\": \"0\",\n      \"0.5629\": \"59448.29\",\n      \"0.5550\": \"60298.93\",\n      \"0.5470\": \"31652.51\"\n    },\n    \"lastUpdateId\": 2176689,\n    \"sourceUpdateId\": 3122745195\n  },\n  \"dataType\": \"XRP-USDC@incrDepth\",\n  \"success\": true,\n  \"timestamp\": 1797716616617\n}"
       }
     },
     "spot.book_ticker": {
       "transport": "WebSocket",
-      "channel": "{symbol}@depth5",
+      "channel": "{symbol}@bookTicker",
       "item": "data",
       "fields": {
-        "id": "lastUpdateId as a string if present, otherwise null",
-        "source_ms": "$.ts or $.timestamp as ms, otherwise null",
+        "id": "null",
+        "source_ms": "E",
         "event_ms": "null",
-        "best_bid": "Highest price in bids",
-        "best_ask": "Lowest price in asks",
-        "best_bid_qty": "size at the highest bid",
-        "best_ask_qty": "size at the lowest ask",
+        "best_bid": "b",
+        "best_ask": "a",
+        "best_bid_qty": "B",
+        "best_ask_qty": "A",
         "quantity_unit": "\"base\""
       },
-      "note": "The recorder extracts both best prices and their sizes from the same five-level snapshot. Changes between samples are unavailable. The original asks are ordered highest first.",
+      "note": "The native quote includes both prices and sizes. Spot provides the publication time E without a separate matching time or update ID.",
       "example": {
         "symbol": "BTCUSDT",
-        "received_ms": 1797690152612,
-        "row": "{\n  \"id\": \"16973137908\",\n  \"source_ms\": 1797690152530,\n  \"event_ms\": null,\n  \"received_ms\": 1797690152612,\n  \"feed\": \"book_ticker\",\n  \"best_bid\": \"47295.23\",\n  \"best_ask\": \"47295.25\",\n  \"best_bid_qty\": \"0.007911\",\n  \"best_ask_qty\": \"0.005631\",\n  \"quantity_unit\": \"base\"\n}",
-        "original": "{\n  \"code\": 0,\n  \"data\": {\n    \"asks\": [\n      [\"47298.04\", \"0.004988\"],\n      [\"47298.01\", \"0.000172\"],\n      [\"47297.72\", \"0.946288\"],\n      [\"47297.71\", \"4.527152\"],\n      [\"47295.25\", \"0.005631\"]\n    ],\n    \"bids\": [\n      [\"47295.23\", \"0.007911\"],\n      [\"47292.78\", \"0.963225\"],\n      [\"47292.76\", \"0.222715\"],\n      [\"47292.54\", \"0.000245\"],\n      [\"47292.32\", \"0.000093\"]\n    ],\n    \"lastUpdateId\": 16973137908\n  },\n  \"dataType\": \"BTC-USDT@depth5\",\n  \"success\": true,\n  \"timestamp\": 1797690152530\n}"
+        "received_ms": 1797716611980,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797716611980,\n  \"event_ms\": null,\n  \"received_ms\": 1797716611980,\n  \"feed\": \"book_ticker\",\n  \"best_bid\": \"47236.28\",\n  \"best_ask\": \"47236.29\",\n  \"best_bid_qty\": \"0.005377\",\n  \"best_ask_qty\": \"0.006847\",\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"code\": 0,\n  \"data\": {\n    \"A\": \"0.006847\",\n    \"B\": \"0.005377\",\n    \"E\": 1797716611980,\n    \"a\": \"47236.29\",\n    \"b\": \"47236.28\",\n    \"e\": \"bookTicker\",\n    \"s\": \"BTC-USDT\"\n  },\n  \"dataType\": \"BTC-USDT@bookTicker\",\n  \"success\": true,\n  \"timestamp\": 1797716611980\n}"
       }
     },
     "futures.order_book_l2": {
@@ -489,7 +492,8 @@
         "best_ask": "Lowest price in asks",
         "best_bid_qty": "size at the highest bid",
         "best_ask_qty": "size at the lowest ask",
-        "quantity_unit": "\"base\""
+        "quantity_unit": "\"base\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
       "note": "This five-level capture starts a new book. The recorder compares successive complete snapshots to produce deltas. Changes between samples are unavailable.",
       "example": {
@@ -501,24 +505,24 @@
     },
     "futures.book_ticker": {
       "transport": "WebSocket",
-      "channel": "{symbol}@depth5",
+      "channel": "{symbol}@bookTicker",
       "item": "data",
       "fields": {
-        "id": "lastUpdateId as a string if present, otherwise null",
-        "source_ms": "$.ts or $.timestamp as ms, otherwise null",
-        "event_ms": "null",
-        "best_bid": "Highest price in bids",
-        "best_ask": "Lowest price in asks",
-        "best_bid_qty": "size at the highest bid",
-        "best_ask_qty": "size at the lowest ask",
+        "id": "u as text",
+        "source_ms": "T",
+        "event_ms": "E",
+        "best_bid": "b",
+        "best_ask": "a",
+        "best_bid_qty": "B",
+        "best_ask_qty": "A",
         "quantity_unit": "\"base\""
       },
-      "note": "The recorder extracts both best prices and their sizes from the same five-level snapshot. Changes between samples are unavailable.",
+      "note": "The native quote includes both prices and sizes. Perpetuals report matching time T, publication time E and update ID u.",
       "example": {
         "symbol": "BTCUSDT",
-        "received_ms": 1797690150979,
-        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690150611,\n  \"event_ms\": null,\n  \"received_ms\": 1797690150979,\n  \"feed\": \"book_ticker\",\n  \"best_bid\": \"47275.1\",\n  \"best_ask\": \"47275.2\",\n  \"best_bid_qty\": \"15.2060\",\n  \"best_ask_qty\": \"52.7319\",\n  \"quantity_unit\": \"base\"\n}",
-        "original": "{\n  \"code\": 0,\n  \"dataType\": \"BTC-USDT@depth5\",\n  \"ts\": 1797690150611,\n  \"data\": {\n    \"bids\": [\n      [\"47275.1\", \"15.2060\"],\n      [\"47274.9\", \"0.4298\"],\n      [\"47274.7\", \"0.6539\"],\n      [\"47274.6\", \"0.5396\"],\n      [\"47274.4\", \"0.6181\"]\n    ],\n    \"asks\": [\n      [\"47275.2\", \"52.7319\"],\n      [\"47275.4\", \"5.4151\"],\n      [\"47275.7\", \"4.4633\"],\n      [\"47275.8\", \"0.2295\"],\n      [\"47276.0\", \"0.0242\"]\n    ]\n  }\n}"
+        "received_ms": 1797716614320,
+        "row": "{\n  \"id\": \"535451281\",\n  \"source_ms\": 1797716614317,\n  \"event_ms\": 1797716614322,\n  \"received_ms\": 1797716614320,\n  \"feed\": \"book_ticker\",\n  \"best_bid\": \"47209.8\",\n  \"best_ask\": \"47209.9\",\n  \"best_bid_qty\": \"1.1184\",\n  \"best_ask_qty\": \"49.0059\",\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"code\": 0,\n  \"dataType\": \"BTC-USDT@bookTicker\",\n  \"data\": {\n    \"e\": \"bookTicker\",\n    \"u\": 535451281,\n    \"E\": 1797716614322,\n    \"T\": 1797716614317,\n    \"s\": \"BTC-USDT\",\n    \"b\": \"47209.8\",\n    \"B\": \"1.1184\",\n    \"a\": \"47209.9\",\n    \"A\": \"49.0059\"\n  }\n}"
       }
     }
   },
@@ -712,7 +716,8 @@
         "best_ask": "Lowest ask after applying the row",
         "best_bid_qty": "Quantity at the highest bid",
         "best_ask_qty": "Quantity at the lowest ask",
-        "quantity_unit": "\"base\""
+        "quantity_unit": "\"base\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
       "note": "At depth 50 the recorder follows books50. At depth 200 it takes the first 200 levels from books, subject to the market limit. The pseq and seq fields link successive updates. The example shows a delta. Its best prices and sizes include unchanged levels from earlier messages.",
       "example": {
@@ -762,7 +767,8 @@
         "best_ask": "Lowest ask after applying the row",
         "best_bid_qty": "Quantity at the highest bid",
         "best_ask_qty": "Quantity at the lowest ask",
-        "quantity_unit": "\"base\""
+        "quantity_unit": "\"base\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
       "note": "At depth 50 the recorder follows books50. At depth 200 it takes the first 200 levels from books, subject to the market limit. The pseq and seq fields link successive updates. The example shows a delta. Its best prices and sizes include unchanged levels from earlier messages.",
       "example": {
@@ -963,7 +969,8 @@
         "best_ask": "Lowest ask after applying the row",
         "best_bid_qty": "Quantity at the highest bid",
         "best_ask_qty": "Quantity at the lowest ask",
-        "quantity_unit": "\"base\""
+        "quantity_unit": "\"base\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
       "note": "Each depth has its own update ID u. A full snapshot replaces the previous book. A broken sequence triggers a new subscription. The example shows a delta. Its best prices and sizes include unchanged levels from earlier messages.",
       "example": {
@@ -1013,7 +1020,8 @@
         "best_ask": "Lowest ask after applying the row",
         "best_bid_qty": "Quantity at the highest bid",
         "best_ask_qty": "Quantity at the lowest ask",
-        "quantity_unit": "\"base\""
+        "quantity_unit": "\"base\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
       "note": "Each depth has its own update ID u. A full snapshot replaces the previous book. A broken sequence triggers a new subscription. The example shows a delta. Its best prices and sizes include unchanged levels from earlier messages.",
       "example": {
@@ -1218,58 +1226,60 @@
     },
     "spot.order_book_l2": {
       "transport": "WebSocket",
-      "channel": "spot.order_book",
+      "channel": "spot.obu",
       "item": "result",
       "fields": {
-        "id": "lastUpdateId as text",
+        "id": "u as text",
         "source_ms": "t",
         "event_ms": "$.time_ms",
         "kind": "Recorder output type",
         "reason": "Recorder snapshot trigger",
         "gap": "True on resync or reset, otherwise omitted",
         "depth": "Subscription depth per side",
-        "bids": "bids[] as [price, size]",
-        "asks": "asks[] as [price, size]",
-        "best_bid": "Highest price in bids",
-        "best_ask": "Lowest price in asks",
+        "bids": "Visible bid changes after applying b[] to the local book",
+        "asks": "Visible ask changes after applying a[] to the local book",
+        "best_bid": "Highest bid after merging",
+        "best_ask": "Lowest ask after merging",
         "best_bid_qty": "size at the highest bid",
         "best_ask_qty": "size at the lowest ask",
-        "quantity_unit": "\"base\""
+        "quantity_unit": "\"base\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
-      "note": "This five-level capture starts a new book. The recorder compares successive complete snapshots to produce deltas. Changes between samples are unavailable.",
+      "note": "Gate sends a full 400-level book followed by updates every 100 ms. U must equal the previous u plus one. A gap triggers a fresh subscription. This five-level delta includes best quotes from earlier messages. At 1000 ms, Spot uses successive spot.order_book snapshots instead.",
       "example": {
-        "symbol": "BTCUSDT",
-        "received_ms": 1797690390641,
-        "row": "{\n  \"id\": \"43077690144\",\n  \"source_ms\": 1797690390158,\n  \"event_ms\": 1797690390159,\n  \"received_ms\": 1797690390641,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"snapshot\",\n  \"reason\": \"sync\",\n  \"depth\": 5,\n  \"bids\": [\n    [\"47260.4\", \"0.000264\"],\n    [\"47259.2\", \"0.0005\"],\n    [\"47259\", \"0.0002\"],\n    [\"47257.5\", \"0.009712\"],\n    [\"47257.4\", \"0.069087\"]\n  ],\n  \"asks\": [\n    [\"47260.5\", \"0.031615\"],\n    [\"47263.2\", \"0.062545\"],\n    [\"47263.3\", \"0.06327\"],\n    [\"47264.5\", \"0.033359\"],\n    [\"47265.2\", \"0.001\"]\n  ],\n  \"best_bid\": \"47260.4\",\n  \"best_ask\": \"47260.5\",\n  \"best_bid_qty\": \"0.000264\",\n  \"best_ask_qty\": \"0.031615\",\n  \"quantity_unit\": \"base\"\n}",
-        "original": "{\n  \"time\": 1797690390,\n  \"time_ms\": 1797690390159,\n  \"channel\": \"spot.order_book\",\n  \"event\": \"update\",\n  \"result\": {\n    \"t\": 1797690390158,\n    \"lastUpdateId\": 43077690144,\n    \"s\": \"BTC_USDT\",\n    \"l\": \"5\",\n    \"bids\": [\n      [\"47260.4\", \"0.000264\"],\n      [\"47259.2\", \"0.0005\"],\n      [\"47259\", \"0.0002\"],\n      [\"47257.5\", \"0.009712\"],\n      [\"47257.4\", \"0.069087\"]\n    ],\n    \"asks\": [\n      [\"47260.5\", \"0.031615\"],\n      [\"47263.2\", \"0.062545\"],\n      [\"47263.3\", \"0.06327\"],\n      [\"47264.5\", \"0.033359\"],\n      [\"47265.2\", \"0.001\"]\n    ]\n  }\n}"
+        "original": "{\n  \"channel\": \"spot.obu\",\n  \"result\": {\n    \"t\": 1797716209625,\n    \"s\": \"ob.BTC_USDT.400\",\n    \"u\": 43088728466,\n    \"U\": 43088728428,\n    \"b\": [\n      [\"47178\", \"0.05748\"],\n      [\"47177.9\", \"0.015905\"],\n      [\"47177.5\", \"0\"],\n      [\"47177.4\", \"0\"]\n    ],\n    \"a\": [\n      [\"47202.9\", \"0.02121\"],\n      [\"47200.5\", \"0\"]\n    ]\n  },\n  \"time_ms\": 1797716209629,\n  \"event\": \"update\"\n}",
+        "received_ms": 1797716209739,
+        "row": "{\n  \"id\": \"43088728466\",\n  \"source_ms\": 1797716209625,\n  \"event_ms\": 1797716209629,\n  \"received_ms\": 1797716209739,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"delta\",\n  \"depth\": 5,\n  \"bids\": [\n    [\"47178\", \"0.05748\"],\n    [\"47177.5\", \"0\"]\n  ],\n  \"asks\": [],\n  \"best_bid\": \"47181.4\",\n  \"best_ask\": \"47181.5\",\n  \"best_bid_qty\": \"0.070273\",\n  \"best_ask_qty\": \"0.029584\",\n  \"quantity_unit\": \"base\"\n}",
+        "symbol": "BTCUSDT"
       }
     },
     "futures.order_book_l2": {
       "transport": "WebSocket",
-      "channel": "futures.order_book",
+      "channel": "futures.obu",
       "item": "result",
       "fields": {
-        "id": "id as text",
+        "id": "u as text",
         "source_ms": "t",
         "event_ms": "$.time_ms",
         "kind": "Recorder output type",
         "reason": "Recorder snapshot trigger",
         "gap": "True on resync or reset, otherwise omitted",
         "depth": "Subscription depth per side",
-        "bids": "bids[] as [p, s]",
-        "asks": "asks[] as [p, s]",
-        "best_bid": "Highest price in bids",
-        "best_ask": "Lowest price in asks",
+        "bids": "Visible bid changes after applying b[] to the local book",
+        "asks": "Visible ask changes after applying a[] to the local book",
+        "best_bid": "Highest bid after merging",
+        "best_ask": "Lowest ask after merging",
         "best_bid_qty": "s at the highest bid",
         "best_ask_qty": "s at the lowest ask",
-        "quantity_unit": "\"contracts\""
+        "quantity_unit": "\"contracts\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
-      "note": "This five-level capture starts a new book. The recorder compares successive complete snapshots to produce deltas. Changes between samples are unavailable. Gate.io frames with event \"all\" supply the snapshots. Sizes count contracts.",
+      "note": "Gate sends a full 400-level book followed by updates every 100 ms. U must equal the previous u plus one. A gap triggers a fresh subscription. This five-level delta includes best quotes from earlier messages.",
       "example": {
-        "symbol": "BTCUSDT",
-        "received_ms": 1797690392049,
-        "row": "{\n  \"id\": \"142327329541\",\n  \"source_ms\": 1797690391960,\n  \"event_ms\": 1797690391962,\n  \"received_ms\": 1797690392049,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"snapshot\",\n  \"reason\": \"sync\",\n  \"depth\": 5,\n  \"bids\": [\n    [\"47235.6\", \"31901\"],\n    [\"47235.5\", \"1\"],\n    [\"47235.1\", \"1\"],\n    [\"47234.3\", \"3\"],\n    [\"47234.2\", \"297\"]\n  ],\n  \"asks\": [\n    [\"47235.7\", \"40388\"],\n    [\"47235.8\", \"1\"],\n    [\"47237.2\", \"424\"],\n    [\"47238.3\", \"2\"],\n    [\"47238.4\", \"1046\"]\n  ],\n  \"best_bid\": \"47235.6\",\n  \"best_ask\": \"47235.7\",\n  \"best_bid_qty\": \"31901\",\n  \"best_ask_qty\": \"40388\",\n  \"quantity_unit\": \"contracts\"\n}",
-        "original": "{\n  \"time\": 1797690391,\n  \"time_ms\": 1797690391962,\n  \"channel\": \"futures.order_book\",\n  \"event\": \"all\",\n  \"result\": {\n    \"t\": 1797690391960,\n    \"id\": 142327329541,\n    \"contract\": \"BTC_USDT\",\n    \"asks\": [\n      {\"p\": \"47235.7\", \"s\": \"40388\"},\n      {\"p\": \"47235.8\", \"s\": \"1\"},\n      {\"p\": \"47237.2\", \"s\": \"424\"},\n      {\"p\": \"47238.3\", \"s\": \"2\"},\n      {\"p\": \"47238.4\", \"s\": \"1046\"}\n    ],\n    \"bids\": [\n      {\"p\": \"47235.6\", \"s\": \"31901\"},\n      {\"p\": \"47235.5\", \"s\": \"1\"},\n      {\"p\": \"47235.1\", \"s\": \"1\"},\n      {\"p\": \"47234.3\", \"s\": \"3\"},\n      {\"p\": \"47234.2\", \"s\": \"297\"}\n    ],\n    \"l\": \"5\"\n  }\n}"
+        "original": "{\n  \"time\": 1797716213,\n  \"time_ms\": 1797716213580,\n  \"channel\": \"futures.obu\",\n  \"event\": \"update\",\n  \"result\": {\n    \"t\": 1797716213578,\n    \"s\": \"ob.BTC_USDT.400\",\n    \"U\": 142400147948,\n    \"u\": 142400148070,\n    \"b\": [\n      [\"47076.9\", \"592844\"],\n      [\"47015.6\", \"713309\"]\n    ],\n    \"a\": [\n      [\"47163.7\", \"35\"],\n      [\"47235.9\", \"74567\"],\n      [\"47286.7\", \"1158757\"],\n      [\"47357.7\", \"1282133\"],\n      [\"47163.2\", \"0\"]\n    ]\n  }\n}",
+        "received_ms": 1797716213746,
+        "row": "{\n  \"id\": \"142400148070\",\n  \"source_ms\": 1797716213578,\n  \"event_ms\": 1797716213580,\n  \"received_ms\": 1797716213746,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"delta\",\n  \"depth\": 5,\n  \"bids\": [],\n  \"asks\": [\n    [\"47163.2\", \"0\"],\n    [\"47163.7\", \"35\"]\n  ],\n  \"best_bid\": \"47161.8\",\n  \"best_ask\": \"47161.9\",\n  \"best_bid_qty\": \"16804\",\n  \"best_ask_qty\": \"27770\",\n  \"quantity_unit\": \"contracts\"\n}",
+        "symbol": "BTCUSDT"
       }
     }
   },
@@ -1469,58 +1479,60 @@
     },
     "spot.order_book_l2": {
       "transport": "WebSocket",
-      "channel": "market.{symbol}.mbp.refresh.5",
+      "channel": "market.{symbol}.mbp.150",
       "item": "tick",
       "fields": {
         "id": "seqNum as text",
-        "source_ms": "ts or $.ts",
-        "event_ms": "$.ts if ts is present, otherwise null",
-        "kind": "Recorder output type",
+        "source_ms": "$.ts",
+        "event_ms": "null",
+        "kind": "Snapshot at sync, reset, window start or checkpoint. Delta otherwise.",
         "reason": "Recorder snapshot trigger",
-        "gap": "True on resync or reset, otherwise omitted",
-        "depth": "Subscription depth per side",
-        "bids": "bids[]",
-        "asks": "asks[]",
-        "best_bid": "Highest price in bids",
-        "best_ask": "Lowest price in asks",
-        "best_bid_qty": "size at the highest bid",
-        "best_ask_qty": "size at the lowest ask",
-        "quantity_unit": "\"base\""
+        "gap": "True after resync or venue reset",
+        "depth": "Configured levels per side",
+        "bids": "Visible bid levels from bids[][0:2] after merging",
+        "asks": "Visible ask levels from asks[][0:2] after merging",
+        "best_bid": "Highest bid after applying the row",
+        "best_ask": "Lowest ask after applying the row",
+        "best_bid_qty": "Quantity at the highest bid",
+        "best_ask_qty": "Quantity at the lowest ask",
+        "quantity_unit": "\"base\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
-      "note": "This five-level capture starts a new book. The recorder compares successive complete snapshots to produce deltas. Changes between samples are unavailable.",
+      "note": "Subscribe to MBP 150 and request a snapshot on the same socket. Join data.seqNum to tick.prevSeqNum, then check each link. Sequence numbers may skip. A broken chain triggers a fresh subscription. This delta includes best prices and sizes from the reconstructed book.",
       "example": {
-        "symbol": "TRXUSDT",
-        "received_ms": 1797690155819,
-        "row": "{\n  \"id\": \"122506574131\",\n  \"source_ms\": 1797690155687,\n  \"event_ms\": null,\n  \"received_ms\": 1797690155819,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"snapshot\",\n  \"reason\": \"sync\",\n  \"depth\": 5,\n  \"bids\": [\n    [\"0.283091\", \"2278.28\"],\n    [\"0.28309\", \"28228.92\"],\n    [\"0.283077\", \"16.87\"],\n    [\"0.28305\", \"1389.89\"],\n    [\"0.283035\", \"1139.77\"]\n  ],\n  \"asks\": [\n    [\"0.283092\", \"706.5\"],\n    [\"0.283096\", \"24.0\"],\n    [\"0.283172\", \"876.66\"],\n    [\"0.283175\", \"2965.35\"],\n    [\"0.283207\", \"1914.766865472958\"]\n  ],\n  \"best_bid\": \"0.283091\",\n  \"best_ask\": \"0.283092\",\n  \"best_bid_qty\": \"2278.28\",\n  \"best_ask_qty\": \"706.5\",\n  \"quantity_unit\": \"base\"\n}",
-        "original": "{\n  \"ch\": \"market.trxusdt.mbp.refresh.5\",\n  \"ts\": 1797690155687,\n  \"tick\": {\n    \"seqNum\": 122506574131,\n    \"bids\": [\n      [0.283091, 2278.28],\n      [0.28309, 28228.92],\n      [0.283077, 16.87],\n      [0.28305, 1389.89],\n      [0.283035, 1139.77]\n    ],\n    \"asks\": [\n      [0.283092, 706.5],\n      [0.283096, 24.0],\n      [0.283172, 876.66],\n      [0.283175, 2965.35],\n      [0.283207, 1914.766865472958]\n    ]\n  }\n}"
+        "symbol": "BTCUSDT",
+        "received_ms": 1797716218671,
+        "row": "{\n  \"id\": \"196736526214\",\n  \"source_ms\": 1797716218615,\n  \"event_ms\": null,\n  \"received_ms\": 1797716218671,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"delta\",\n  \"depth\": 20,\n  \"bids\": [\n    [\"47170.12\", \"0.430985\"],\n    [\"47160.09\", \"0\"],\n    [\"47160.03\", \"0.101465\"],\n    [\"47152.87\", \"1.063383\"],\n    [\"47151.84\", \"0\"]\n  ],\n  \"asks\": [],\n  \"best_bid\": \"47176.94\",\n  \"best_ask\": \"47176.95\",\n  \"best_bid_qty\": \"0.038044\",\n  \"best_ask_qty\": \"0.041926\",\n  \"quantity_unit\": \"base\"\n}",
+        "original": "{\n  \"ch\": \"market.btcusdt.mbp.150\",\n  \"ts\": 1797716218615,\n  \"tick\": {\n    \"seqNum\": 196736526214,\n    \"prevSeqNum\": 196736526177,\n    \"bids\": [\n      [47170.12, 0.430985],\n      [47160.09, 0.0],\n      [47160.03, 0.101465],\n      [47152.87, 1.063383],\n      [47150.04, 1.003082],\n      [47143.91, 0.98816],\n      [47141.56, 1.041524],\n      [47136.84, 1.069596],\n      [47134.12, 0.0],\n      [47134.1, 0.395696],\n      [47122.33, 0.0],\n      [47122.29, 2.173085],\n      [47110.53, 0.0],\n      [47098.73, 5.379163],\n      [47098.69, 0.0],\n      [47086.93, 0.0],\n      [47086.9, 2.350986],\n      [47063.36, 0.0],\n      [47063.32, 17.744769],\n      [47063.04, 7.678525],\n      [47015.88, 7.93362],\n      [46968.73, 17.085356],\n      [46822.25, 0.012317],\n      [46759.82, 0.0]\n    ],\n    \"asks\": [\n      [47299.21, 0.851249]\n    ]\n  }\n}"
       }
     },
     "futures.order_book_l2": {
       "transport": "WebSocket",
-      "channel": "market.{contract_code}.depth.step6",
+      "channel": "market.{symbol}.depth.size_{20|150}.high_freq",
       "item": "tick",
       "fields": {
-        "id": "mrid as text",
-        "source_ms": "ts or $.ts",
-        "event_ms": "$.ts if ts is present, otherwise null",
-        "kind": "Recorder output type",
+        "id": "version as text",
+        "source_ms": "ts",
+        "event_ms": "$.ts",
+        "kind": "Snapshot at sync, reset, window start or checkpoint. Delta otherwise.",
         "reason": "Recorder snapshot trigger",
-        "gap": "True on resync or reset, otherwise omitted",
-        "depth": "Subscription depth per side",
-        "bids": "first 5 bids[]",
-        "asks": "first 5 asks[]",
-        "best_bid": "Highest price in bids",
-        "best_ask": "Lowest price in asks",
-        "best_bid_qty": "size at the highest bid",
-        "best_ask_qty": "size at the lowest ask",
-        "quantity_unit": "\"contracts\""
+        "gap": "True after resync or venue reset",
+        "depth": "Configured levels per side",
+        "bids": "Visible bid levels from bids[][0:2] after merging",
+        "asks": "Visible ask levels from asks[][0:2] after merging",
+        "best_bid": "Highest bid after applying the row",
+        "best_ask": "Lowest ask after applying the row",
+        "best_bid_qty": "Quantity at the highest bid",
+        "best_ask_qty": "Quantity at the lowest ask",
+        "quantity_unit": "\"contracts\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
-      "note": "This five-level capture starts a new book. The recorder compares successive complete snapshots to produce deltas. Changes between samples are unavailable. Sizes count contracts.",
+      "note": "Subscribe with data_type=incremental. Use size_20 for depths 5 and 20 or size_150 for depth 150. Each snapshot replaces the book. Update versions must advance by one. A broken chain triggers a fresh subscription. This delta includes best prices and sizes from the reconstructed book.",
       "example": {
         "symbol": "BTCUSDT",
-        "received_ms": 1797690147169,
-        "row": "{\n  \"id\": \"100138191662281\",\n  \"source_ms\": 1797690147009,\n  \"event_ms\": 1797690147010,\n  \"received_ms\": 1797690147169,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"snapshot\",\n  \"reason\": \"sync\",\n  \"depth\": 5,\n  \"bids\": [\n    [\"47271.5\", \"67\"],\n    [\"47270.4\", \"131\"],\n    [\"47269.7\", \"1\"],\n    [\"47269.6\", \"423\"],\n    [\"47269.5\", \"1\"]\n  ],\n  \"asks\": [\n    [\"47271.6\", \"4005\"],\n    [\"47278.2\", \"1\"],\n    [\"47279.7\", \"32\"],\n    [\"47280.1\", \"2269\"],\n    [\"47280.2\", \"2574\"]\n  ],\n  \"best_bid\": \"47271.5\",\n  \"best_ask\": \"47271.6\",\n  \"best_bid_qty\": \"67\",\n  \"best_ask_qty\": \"4005\",\n  \"quantity_unit\": \"contracts\"\n}",
-        "original": "{\n  \"ch\": \"market.BTC-USDT.depth.step6\",\n  \"ts\": 1797690147010,\n  \"tick\": {\n    \"mrid\": 100138191662281,\n    \"id\": 1797690147,\n    \"bids\": [\n      [47271.5, 67],\n      [47270.4, 131],\n      [47269.7, 1],\n      [47269.6, 423],\n      [47269.5, 1],\n      [47269.4, 423],\n      [47265.9, 1],\n      [47264.8, 9],\n      [47264.6, 765],\n      [47264.5, 2562],\n      [47262, 1],\n      [47261.5, 1],\n      [47261, 112],\n      [47260.9, 375],\n      [47258.2, 52],\n      [47258, 1767],\n      [47257.7, 1],\n      [47257.1, 1],\n      [47256.8, 5124],\n      [47256.7, 423],\n      [47256.6, 26],\n      [47255, 130],\n      [47254.1, 765],\n      [47254, 2562],\n      [47253.6, 377],\n      [47252.7, 32],\n      [47252.5, 41],\n      [47251.1, 1],\n      [47251, 36],\n      [47250.8, 19]\n    ],\n    \"asks\": [\n      [47271.6, 4005],\n      [47278.2, 1],\n      [47279.7, 32],\n      [47280.1, 2269],\n      [47280.2, 2574],\n      [47280.3, 19],\n      [47280.4, 1],\n      [47280.6, 5374],\n      [47281.6, 376],\n      [47282.1, 752],\n      [47283.9, 376],\n      [47284.4, 111],\n      [47284.5, 1125],\n      [47285, 52],\n      [47285.5, 375],\n      [47285.9, 130],\n      [47286.2, 6653],\n      [47286.3, 20376],\n      [47286.7, 21172],\n      [47287.3, 7],\n      [47287.6, 7],\n      [47287.8, 375],\n      [47288.3, 3],\n      [47288.7, 2256],\n      [47288.9, 32],\n      [47289.2, 4493],\n      [47289.8, 1],\n      [47290.2, 29],\n      [47290.5, 6],\n      [47290.6, 2683]\n    ],\n    \"ts\": 1797690147009,\n    \"version\": 1797690147,\n    \"ch\": \"market.BTC-USDT.depth.step6\"\n  }\n}"
+        "received_ms": 1797716221724,
+        "row": "{\n  \"id\": \"1796210689944\",\n  \"source_ms\": 1797716221668,\n  \"event_ms\": 1797716221670,\n  \"received_ms\": 1797716221724,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"delta\",\n  \"depth\": 20,\n  \"bids\": [],\n  \"asks\": [\n    [\"47175.2\", \"376\"],\n    [\"47178.2\", \"0\"]\n  ],\n  \"best_bid\": \"47157.8\",\n  \"best_ask\": \"47157.9\",\n  \"best_bid_qty\": \"1352\",\n  \"best_ask_qty\": \"1848\",\n  \"quantity_unit\": \"contracts\"\n}",
+        "original": "{\n  \"ch\": \"market.BTC-USDT.depth.size_20.high_freq\",\n  \"ts\": 1797716221670,\n  \"tick\": {\n    \"asks\": [\n      [47175.2, 376],\n      [47178.2, 0]\n    ],\n    \"bids\": [],\n    \"ch\": \"market.BTC-USDT.depth.size_20.high_freq\",\n    \"event\": \"update\",\n    \"id\": 100138214075264,\n    \"mrid\": 100138214075264,\n    \"ts\": 1797716221668,\n    \"version\": 1796210689944\n  }\n}"
       }
     }
   },
@@ -1653,107 +1665,106 @@
       }
     },
     "spot.order_book_l2": {
-      "transport": "REST",
-      "channel": "/info",
-      "item": "$",
+      "transport": "WebSocket",
+      "channel": "l2",
+      "item": "data",
       "fields": {
         "id": "null",
-        "source_ms": "time as ms",
+        "source_ms": "s.time or decoded diff t",
         "event_ms": "null",
         "kind": "Recorder output type",
         "reason": "Recorder snapshot trigger",
         "gap": "True on resync or reset, otherwise omitted",
         "depth": "Subscription depth per side",
-        "bids": "levels[0][] as [px, sz], first five",
-        "asks": "levels[1][] as [px, sz], first five",
-        "best_bid": "Highest price in levels[0]",
-        "best_ask": "Lowest price in levels[1]",
+        "bids": "s.levels[0], then r[0] removals and l[0] price updates",
+        "asks": "s.levels[1], then r[1] removals and l[1] price updates",
+        "best_bid": "Highest bid after merging",
+        "best_ask": "Lowest ask after merging",
         "best_bid_qty": "sz at the highest bid",
         "best_ask_qty": "sz at the lowest ask",
-        "quantity_unit": "\"base\""
+        "quantity_unit": "\"base\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
-      "note": "This five-level capture starts a new book. The recorder compares successive complete snapshots to produce deltas. Changes between samples are unavailable. The source is a periodic l2Book request for the native coin.",
+      "note": "The l2 snapshot (s) contains up to 20 levels per side. Each diff (u or base64 + raw DEFLATE in c) removes previous indexes r before applying prices and sizes from l. This five-level view includes unchanged best quotes. There is no sequence ID to prove continuity.",
       "example": {
-        "symbol": "HYPEUSDC",
-        "received_ms": 1797690148708,
-        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690146920,\n  \"event_ms\": null,\n  \"received_ms\": 1797690148708,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"snapshot\",\n  \"reason\": \"sync\",\n  \"depth\": 5,\n  \"bids\": [\n    [\"66.037\", \"84.91\"],\n    [\"66.032\", \"22.91\"],\n    [\"66.031\", \"5.76\"],\n    [\"66.028\", \"5.76\"],\n    [\"66.022\", \"5.76\"]\n  ],\n  \"asks\": [\n    [\"66.038\", \"14.96\"],\n    [\"66.047\", \"41.86\"],\n    [\"66.051\", \"30.28\"],\n    [\"66.052\", \"5.76\"],\n    [\"66.053\", \"20.78\"]\n  ],\n  \"best_bid\": \"66.037\",\n  \"best_ask\": \"66.038\",\n  \"best_bid_qty\": \"84.91\",\n  \"best_ask_qty\": \"14.96\",\n  \"quantity_unit\": \"base\"\n}",
-        "original": "{\n  \"coin\": \"@107\",\n  \"time\": 1797690146920,\n  \"levels\": [\n    [\n      {\"px\": \"66.037\", \"sz\": \"84.91\", \"n\": 2},\n      {\"px\": \"66.032\", \"sz\": \"22.91\", \"n\": 1},\n      {\"px\": \"66.031\", \"sz\": \"5.76\", \"n\": 1},\n      {\"px\": \"66.028\", \"sz\": \"5.76\", \"n\": 1},\n      {\"px\": \"66.022\", \"sz\": \"5.76\", \"n\": 1}\n    ],\n    [\n      {\"px\": \"66.038\", \"sz\": \"14.96\", \"n\": 1},\n      {\"px\": \"66.047\", \"sz\": \"41.86\", \"n\": 3},\n      {\"px\": \"66.051\", \"sz\": \"30.28\", \"n\": 1},\n      {\"px\": \"66.052\", \"sz\": \"5.76\", \"n\": 1},\n      {\"px\": \"66.053\", \"sz\": \"20.78\", \"n\": 2}\n    ]\n  ]\n}",
-        "note": "The response excerpt shows the five best levels on each side."
+        "original": "{\n  \"channel\": \"l2\",\n  \"data\": {\n    \"u\": {\n      \"c\": \"@107\",\n      \"t\": 1797716501679,\n      \"l\": [\n        [\n          {\n            \"p\": \"66.91\",\n            \"s\": \"84.6\"\n          }\n        ],\n        []\n      ],\n      \"r\": [\n        [],\n        []\n      ]\n    }\n  }\n}",
+        "received_ms": 1797716502046,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797716501679,\n  \"event_ms\": null,\n  \"received_ms\": 1797716502046,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"delta\",\n  \"depth\": 5,\n  \"bids\": [\n    [\"66.91\", \"84.6\"]\n  ],\n  \"asks\": [],\n  \"best_bid\": \"66.91\",\n  \"best_ask\": \"66.911\",\n  \"best_bid_qty\": \"84.6\",\n  \"best_ask_qty\": \"11.9\",\n  \"quantity_unit\": \"base\"\n}",
+        "symbol": "HYPEUSDC"
       }
     },
     "spot.book_ticker": {
-      "transport": "REST",
-      "channel": "/info",
-      "item": "$",
+      "transport": "WebSocket",
+      "channel": "bbo",
+      "item": "data",
       "fields": {
         "id": "null",
-        "source_ms": "time as ms",
+        "source_ms": "time",
         "event_ms": "null",
-        "best_bid": "Highest price in levels[0]",
-        "best_ask": "Lowest price in levels[1]",
-        "best_bid_qty": "sz at the highest bid",
-        "best_ask_qty": "sz at the lowest ask",
+        "best_bid": "bbo[0].px",
+        "best_ask": "bbo[1].px",
+        "best_bid_qty": "bbo[0].sz",
+        "best_ask_qty": "bbo[1].sz",
         "quantity_unit": "\"base\""
       },
-      "note": "The recorder extracts both best prices and their sizes from the same five-level snapshot. Changes between samples are unavailable. The source is a periodic l2Book request for the native coin.",
+      "note": "Hyperliquid sends a native bbo update when the best quotes change in a block. The recorder only publishes two-sided quotes.",
       "example": {
-        "symbol": "HYPEUSDC",
-        "received_ms": 1797690148708,
-        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690146920,\n  \"event_ms\": null,\n  \"received_ms\": 1797690148708,\n  \"feed\": \"book_ticker\",\n  \"best_bid\": \"66.037\",\n  \"best_ask\": \"66.038\",\n  \"best_bid_qty\": \"84.91\",\n  \"best_ask_qty\": \"14.96\",\n  \"quantity_unit\": \"base\"\n}",
-        "original": "{\n  \"coin\": \"@107\",\n  \"time\": 1797690146920,\n  \"levels\": [\n    [\n      {\"px\": \"66.037\", \"sz\": \"84.91\", \"n\": 2},\n      {\"px\": \"66.032\", \"sz\": \"22.91\", \"n\": 1},\n      {\"px\": \"66.031\", \"sz\": \"5.76\", \"n\": 1},\n      {\"px\": \"66.028\", \"sz\": \"5.76\", \"n\": 1},\n      {\"px\": \"66.022\", \"sz\": \"5.76\", \"n\": 1}\n    ],\n    [\n      {\"px\": \"66.038\", \"sz\": \"14.96\", \"n\": 1},\n      {\"px\": \"66.047\", \"sz\": \"41.86\", \"n\": 3},\n      {\"px\": \"66.051\", \"sz\": \"30.28\", \"n\": 1},\n      {\"px\": \"66.052\", \"sz\": \"5.76\", \"n\": 1},\n      {\"px\": \"66.053\", \"sz\": \"20.78\", \"n\": 2}\n    ]\n  ]\n}",
-        "note": "The response excerpt shows the five best levels on each side."
+        "original": "{\n  \"channel\": \"bbo\",\n  \"data\": {\n    \"coin\": \"@107\",\n    \"time\": 1797716487725,\n    \"bbo\": [\n      {\n        \"px\": \"66.915\",\n        \"sz\": \"84.85\",\n        \"n\": 2\n      },\n      {\n        \"px\": \"66.916\",\n        \"sz\": \"14.94\",\n        \"n\": 1\n      }\n    ]\n  }\n}",
+        "received_ms": 1797716488003,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797716487725,\n  \"event_ms\": null,\n  \"received_ms\": 1797716488003,\n  \"feed\": \"book_ticker\",\n  \"best_bid\": \"66.915\",\n  \"best_ask\": \"66.916\",\n  \"best_bid_qty\": \"84.85\",\n  \"best_ask_qty\": \"14.94\",\n  \"quantity_unit\": \"base\"\n}",
+        "symbol": "HYPEUSDC"
       }
     },
     "futures.order_book_l2": {
-      "transport": "REST",
-      "channel": "/info",
-      "item": "$",
+      "transport": "WebSocket",
+      "channel": "l2",
+      "item": "data",
       "fields": {
         "id": "null",
-        "source_ms": "time as ms",
+        "source_ms": "s.time or decoded diff t",
         "event_ms": "null",
         "kind": "Recorder output type",
         "reason": "Recorder snapshot trigger",
         "gap": "True on resync or reset, otherwise omitted",
         "depth": "Subscription depth per side",
-        "bids": "levels[0][] as [px, sz], first five",
-        "asks": "levels[1][] as [px, sz], first five",
-        "best_bid": "Highest price in levels[0]",
-        "best_ask": "Lowest price in levels[1]",
+        "bids": "s.levels[0], then r[0] removals and l[0] price updates",
+        "asks": "s.levels[1], then r[1] removals and l[1] price updates",
+        "best_bid": "Highest bid after merging",
+        "best_ask": "Lowest ask after merging",
         "best_bid_qty": "sz at the highest bid",
         "best_ask_qty": "sz at the lowest ask",
-        "quantity_unit": "\"base\""
+        "quantity_unit": "\"base\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
-      "note": "This five-level capture starts a new book. The recorder compares successive complete snapshots to produce deltas. Changes between samples are unavailable. The source is a periodic l2Book request for the native coin.",
+      "note": "The l2 snapshot (s) contains up to 20 levels per side. Each diff (u or base64 + raw DEFLATE in c) removes previous indexes r before applying prices and sizes from l. This five-level view includes unchanged best quotes. There is no sequence ID to prove continuity.",
       "example": {
+        "original": "{\n  \"channel\": \"l2\",\n  \"data\": {\n    \"c\": \"TY4xDgIxDAT/srUVxY4d45TwBbpTKloKBHSn/J3Q5K5czc5qdzzQcL3fQPiisYc7V3U1D8ITbdt2vGZFnS+WMgifmTgnVlHBoIU9Fi7JS1XF6HTSffGcRIrZ2Y5jXBOLRZ12J7z/F+ZM7+MH\"\n  }\n}",
+        "received_ms": 1797716474969,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797716474579,\n  \"event_ms\": null,\n  \"received_ms\": 1797716474969,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"delta\",\n  \"depth\": 5,\n  \"bids\": [\n    [\"47185.0\", \"10.14242\"]\n  ],\n  \"asks\": [\n    [\"47187.0\", \"0.22355\"]\n  ],\n  \"best_bid\": \"47185.0\",\n  \"best_ask\": \"47186.0\",\n  \"best_bid_qty\": \"10.14242\",\n  \"best_ask_qty\": \"0.39167\",\n  \"quantity_unit\": \"base\"\n}",
         "symbol": "BTCUSD",
-        "received_ms": 1797690147851,
-        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690146920,\n  \"event_ms\": null,\n  \"received_ms\": 1797690147851,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"snapshot\",\n  \"reason\": \"sync\",\n  \"depth\": 5,\n  \"bids\": [\n    [\"47278.0\", \"2.22015\"],\n    [\"47277.0\", \"0.15\"],\n    [\"47275.0\", \"0.03797\"],\n    [\"47274.0\", \"0.3199\"],\n    [\"47273.0\", \"0.21543\"]\n  ],\n  \"asks\": [\n    [\"47279.0\", \"11.21324\"],\n    [\"47280.0\", \"0.444\"],\n    [\"47281.0\", \"1.5777\"],\n    [\"47282.0\", \"4.47184\"],\n    [\"47283.0\", \"5.28258\"]\n  ],\n  \"best_bid\": \"47278.0\",\n  \"best_ask\": \"47279.0\",\n  \"best_bid_qty\": \"2.22015\",\n  \"best_ask_qty\": \"11.21324\",\n  \"quantity_unit\": \"base\"\n}",
-        "original": "{\n  \"coin\": \"BTC\",\n  \"time\": 1797690146920,\n  \"levels\": [\n    [\n      {\"px\": \"47278.0\", \"sz\": \"2.22015\", \"n\": 5},\n      {\"px\": \"47277.0\", \"sz\": \"0.15\", \"n\": 1},\n      {\"px\": \"47275.0\", \"sz\": \"0.03797\", \"n\": 1},\n      {\"px\": \"47274.0\", \"sz\": \"0.3199\", \"n\": 5},\n      {\"px\": \"47273.0\", \"sz\": \"0.21543\", \"n\": 6}\n    ],\n    [\n      {\"px\": \"47279.0\", \"sz\": \"11.21324\", \"n\": 41},\n      {\"px\": \"47280.0\", \"sz\": \"0.444\", \"n\": 1},\n      {\"px\": \"47281.0\", \"sz\": \"1.5777\", \"n\": 7},\n      {\"px\": \"47282.0\", \"sz\": \"4.47184\", \"n\": 6},\n      {\"px\": \"47283.0\", \"sz\": \"5.28258\", \"n\": 11}\n    ]\n  ]\n}",
-        "note": "The response excerpt shows the five best levels on each side."
+        "note": "Decoded diff: {\"c\":\"BTC\",\"t\":1797716474579,\"l\":[[{\"p\":\"47185.0\",\"s\":\"10.14242\"},{\"p\":\"47179.0\",\"s\":\"3.73644\"}],[{\"p\":\"47187.0\",\"s\":\"0.22355\"},{\"p\":\"47195.0\",\"s\":\"4.12596\"}]],\"r\":[[],[]]}"
       }
     },
     "futures.book_ticker": {
-      "transport": "REST",
-      "channel": "/info",
-      "item": "$",
+      "transport": "WebSocket",
+      "channel": "bbo",
+      "item": "data",
       "fields": {
         "id": "null",
-        "source_ms": "time as ms",
+        "source_ms": "time",
         "event_ms": "null",
-        "best_bid": "Highest price in levels[0]",
-        "best_ask": "Lowest price in levels[1]",
-        "best_bid_qty": "sz at the highest bid",
-        "best_ask_qty": "sz at the lowest ask",
+        "best_bid": "bbo[0].px",
+        "best_ask": "bbo[1].px",
+        "best_bid_qty": "bbo[0].sz",
+        "best_ask_qty": "bbo[1].sz",
         "quantity_unit": "\"base\""
       },
-      "note": "The recorder extracts both best prices and their sizes from the same five-level snapshot. Changes between samples are unavailable. The source is a periodic l2Book request for the native coin.",
+      "note": "Hyperliquid sends a native bbo update when the best quotes change in a block. The recorder only publishes two-sided quotes.",
       "example": {
-        "symbol": "BTCUSD",
-        "received_ms": 1797690147851,
-        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690146920,\n  \"event_ms\": null,\n  \"received_ms\": 1797690147851,\n  \"feed\": \"book_ticker\",\n  \"best_bid\": \"47278.0\",\n  \"best_ask\": \"47279.0\",\n  \"best_bid_qty\": \"2.22015\",\n  \"best_ask_qty\": \"11.21324\",\n  \"quantity_unit\": \"base\"\n}",
-        "original": "{\n  \"coin\": \"BTC\",\n  \"time\": 1797690146920,\n  \"levels\": [\n    [\n      {\"px\": \"47278.0\", \"sz\": \"2.22015\", \"n\": 5},\n      {\"px\": \"47277.0\", \"sz\": \"0.15\", \"n\": 1},\n      {\"px\": \"47275.0\", \"sz\": \"0.03797\", \"n\": 1},\n      {\"px\": \"47274.0\", \"sz\": \"0.3199\", \"n\": 5},\n      {\"px\": \"47273.0\", \"sz\": \"0.21543\", \"n\": 6}\n    ],\n    [\n      {\"px\": \"47279.0\", \"sz\": \"11.21324\", \"n\": 41},\n      {\"px\": \"47280.0\", \"sz\": \"0.444\", \"n\": 1},\n      {\"px\": \"47281.0\", \"sz\": \"1.5777\", \"n\": 7},\n      {\"px\": \"47282.0\", \"sz\": \"4.47184\", \"n\": 6},\n      {\"px\": \"47283.0\", \"sz\": \"5.28258\", \"n\": 11}\n    ]\n  ]\n}",
-        "note": "The response excerpt shows the five best levels on each side."
+        "original": "{\n  \"channel\": \"bbo\",\n  \"data\": {\n    \"coin\": \"BTC\",\n    \"time\": 1797716472440,\n    \"bbo\": [\n      {\n        \"px\": \"47185.0\",\n        \"sz\": \"11.67284\",\n        \"n\": 40\n      },\n      {\n        \"px\": \"47186.0\",\n        \"sz\": \"0.11517\",\n        \"n\": 2\n      }\n    ]\n  }\n}",
+        "received_ms": 1797716472751,
+        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797716472440,\n  \"event_ms\": null,\n  \"received_ms\": 1797716472751,\n  \"feed\": \"book_ticker\",\n  \"best_bid\": \"47185.0\",\n  \"best_ask\": \"47186.0\",\n  \"best_bid_qty\": \"11.67284\",\n  \"best_ask_qty\": \"0.11517\",\n  \"quantity_unit\": \"base\"\n}",
+        "symbol": "BTCUSD"
       }
     }
   },
@@ -1885,102 +1896,104 @@
     },
     "spot.order_book_l2": {
       "transport": "WebSocket",
-      "channel": "/spotMarket/level2Depth5:{symbol}",
-      "item": "data",
+      "channel": "obu.SPOT (increment@10ms)",
+      "item": "d",
       "fields": {
-        "id": "sequence as a string if present, otherwise null",
-        "source_ms": "timestamp as ms",
-        "event_ms": "null",
-        "kind": "Recorder output type",
+        "id": "C",
+        "source_ms": "M (nanoseconds to milliseconds)",
+        "event_ms": "$.P (nanoseconds to milliseconds)",
+        "kind": "Snapshot at sync, reset, window start or checkpoint. Delta otherwise.",
         "reason": "Recorder snapshot trigger",
-        "gap": "True on resync or reset, otherwise omitted",
-        "depth": "Subscription depth per side",
-        "bids": "bids[] as [price, size] decimal strings",
-        "asks": "asks[] as [price, size] decimal strings",
-        "best_bid": "Highest price in bids",
-        "best_ask": "Lowest price in asks",
-        "best_bid_qty": "size at the highest bid",
-        "best_ask_qty": "size at the lowest ask",
-        "quantity_unit": "\"base\""
+        "gap": "True after resync or venue reset",
+        "depth": "Configured levels per side",
+        "bids": "Visible bid levels from b[][0:2] after merging",
+        "asks": "Visible ask levels from a[][0:2] after merging",
+        "best_bid": "Highest bid after applying the row",
+        "best_ask": "Lowest ask after applying the row",
+        "best_bid_qty": "Quantity at the highest bid",
+        "best_ask_qty": "Quantity at the lowest ask",
+        "quantity_unit": "\"base\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
-      "note": "This five-level capture starts a new book. The recorder compares successive complete snapshots to produce deltas. Changes between samples are unavailable.",
+      "note": "The public UTA stream starts with up to 500 levels per side. Each delta covers O through C. A missing sequence triggers resubscription and a new snapshot. The example shows a delta at depth 500. Best prices and sizes include unchanged levels.",
       "example": {
-        "symbol": "BTCUSDT",
-        "received_ms": 1797690149924,
-        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690149634,\n  \"event_ms\": null,\n  \"received_ms\": 1797690149924,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"snapshot\",\n  \"reason\": \"sync\",\n  \"depth\": 5,\n  \"bids\": [\n    [\"47312.9\", \"0.21679553\"],\n    [\"47312.1\", \"0.00049269\"],\n    [\"47311.9\", \"0.20205255\"],\n    [\"47311.8\", \"0.0004927\"],\n    [\"47310.8\", \"0.00049269\"]\n  ],\n  \"asks\": [\n    [\"47313\", \"0.34061188\"],\n    [\"47314\", \"0.08082836\"],\n    [\"47316\", \"0.00030729\"],\n    [\"47316.2\", \"0.04528587\"],\n    [\"47316.6\", \"0.00918242\"]\n  ],\n  \"best_bid\": \"47312.9\",\n  \"best_ask\": \"47313\",\n  \"best_bid_qty\": \"0.21679553\",\n  \"best_ask_qty\": \"0.34061188\",\n  \"quantity_unit\": \"base\"\n}",
-        "original": "{\n  \"topic\": \"/spotMarket/level2Depth5:BTC-USDT\",\n  \"type\": \"message\",\n  \"subject\": \"level2\",\n  \"data\": {\n    \"asks\": [\n      [\"47313\", \"0.34061188\"],\n      [\"47314\", \"0.08082836\"],\n      [\"47316\", \"0.00030729\"],\n      [\"47316.2\", \"0.04528587\"],\n      [\"47316.6\", \"0.00918242\"]\n    ],\n    \"bids\": [\n      [\"47312.9\", \"0.21679553\"],\n      [\"47312.1\", \"0.00049269\"],\n      [\"47311.9\", \"0.20205255\"],\n      [\"47311.8\", \"0.0004927\"],\n      [\"47310.8\", \"0.00049269\"]\n    ],\n    \"timestamp\": 1797690149634\n  }\n}"
+        "original": "{\n  \"T\": \"obu.SPOT\",\n  \"dp\": \"increment@10ms\",\n  \"t\": \"delta\",\n  \"P\": 1797716210586959749,\n  \"d\": {\n    \"C\": 43019037562,\n    \"M\": 1797716210571000000,\n    \"O\": 43019037546,\n    \"a\": [\n      [\"47180\", \"0.61041839\"]\n    ],\n    \"b\": [],\n    \"s\": \"BTC-USDT\"\n  }\n}",
+        "received_ms": 1797716210827,
+        "row": "{\n  \"id\": 43019037562,\n  \"source_ms\": 1797716210571,\n  \"event_ms\": 1797716210586,\n  \"received_ms\": 1797716210827,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"delta\",\n  \"depth\": 500,\n  \"bids\": [],\n  \"asks\": [\n    [\"47180\", \"0.61041839\"]\n  ],\n  \"best_bid\": \"47179.9\",\n  \"best_ask\": \"47180\",\n  \"best_bid_qty\": \"0.24797691\",\n  \"best_ask_qty\": \"0.61041839\",\n  \"quantity_unit\": \"base\"\n}",
+        "symbol": "BTCUSDT"
       }
     },
     "spot.book_ticker": {
       "transport": "WebSocket",
-      "channel": "/spotMarket/level2Depth5:{symbol}",
-      "item": "data",
+      "channel": "obu.SPOT (1)",
+      "item": "d",
       "fields": {
-        "id": "sequence as a string if present, otherwise null",
-        "source_ms": "timestamp as ms",
-        "event_ms": "null",
-        "best_bid": "Highest price in bids",
-        "best_ask": "Lowest price in asks",
-        "best_bid_qty": "size at the highest bid",
-        "best_ask_qty": "size at the lowest ask",
+        "id": "C",
+        "source_ms": "M (nanoseconds to milliseconds)",
+        "event_ms": "$.P (nanoseconds to milliseconds)",
+        "best_bid": "b[0][0]",
+        "best_ask": "a[0][0]",
+        "best_bid_qty": "b[0][1]",
+        "best_ask_qty": "a[0][1]",
         "quantity_unit": "\"base\""
       },
-      "note": "The recorder extracts both best prices and their sizes from the same five-level snapshot. Changes between samples are unavailable.",
+      "note": "The public UTA level-one channel sends a complete bid and ask on each update.",
       "example": {
-        "symbol": "BTCUSDT",
-        "received_ms": 1797690149924,
-        "row": "{\n  \"id\": null,\n  \"source_ms\": 1797690149634,\n  \"event_ms\": null,\n  \"received_ms\": 1797690149924,\n  \"feed\": \"book_ticker\",\n  \"best_bid\": \"47312.9\",\n  \"best_ask\": \"47313\",\n  \"best_bid_qty\": \"0.21679553\",\n  \"best_ask_qty\": \"0.34061188\",\n  \"quantity_unit\": \"base\"\n}",
-        "original": "{\n  \"topic\": \"/spotMarket/level2Depth5:BTC-USDT\",\n  \"type\": \"message\",\n  \"subject\": \"level2\",\n  \"data\": {\n    \"asks\": [\n      [\"47313\", \"0.34061188\"],\n      [\"47314\", \"0.08082836\"],\n      [\"47316\", \"0.00030729\"],\n      [\"47316.2\", \"0.04528587\"],\n      [\"47316.6\", \"0.00918242\"]\n    ],\n    \"bids\": [\n      [\"47312.9\", \"0.21679553\"],\n      [\"47312.1\", \"0.00049269\"],\n      [\"47311.9\", \"0.20205255\"],\n      [\"47311.8\", \"0.0004927\"],\n      [\"47310.8\", \"0.00049269\"]\n    ],\n    \"timestamp\": 1797690149634\n  }\n}"
+        "original": "{\n  \"T\": \"obu.SPOT\",\n  \"dp\": \"1\",\n  \"t\": \"snapshot\",\n  \"P\": 1797716213245001419,\n  \"d\": {\n    \"C\": 43019037902,\n    \"M\": 1797716213244000000,\n    \"O\": 43019037902,\n    \"a\": [\n      [\"47180\", \"0.6147724\"]\n    ],\n    \"b\": [\n      [\"47179.9\", \"0.24782616\"]\n    ],\n    \"s\": \"BTC-USDT\"\n  }\n}",
+        "received_ms": 1797716213413,
+        "row": "{\n  \"id\": 43019037902,\n  \"source_ms\": 1797716213244,\n  \"event_ms\": 1797716213245,\n  \"received_ms\": 1797716213413,\n  \"feed\": \"book_ticker\",\n  \"best_bid\": \"47179.9\",\n  \"best_ask\": \"47180\",\n  \"best_bid_qty\": \"0.24782616\",\n  \"best_ask_qty\": \"0.6147724\",\n  \"quantity_unit\": \"base\"\n}",
+        "symbol": "BTCUSDT"
       }
     },
     "futures.order_book_l2": {
       "transport": "WebSocket",
-      "channel": "/contractMarket/level2Depth5:{symbol}",
-      "item": "data",
+      "channel": "obu.FUTURES (increment@10ms)",
+      "item": "d",
       "fields": {
-        "id": "sequence as a string if present, otherwise null",
-        "source_ms": "timestamp as ms",
-        "event_ms": "null",
-        "kind": "Recorder output type",
+        "id": "C",
+        "source_ms": "M (nanoseconds to milliseconds)",
+        "event_ms": "$.P (nanoseconds to milliseconds)",
+        "kind": "Snapshot at sync, reset, window start or checkpoint. Delta otherwise.",
         "reason": "Recorder snapshot trigger",
-        "gap": "True on resync or reset, otherwise omitted",
-        "depth": "Subscription depth per side",
-        "bids": "bids[] as [price, size] decimal strings",
-        "asks": "asks[] as [price, size] decimal strings",
-        "best_bid": "Highest price in bids",
-        "best_ask": "Lowest price in asks",
-        "best_bid_qty": "size at the highest bid",
-        "best_ask_qty": "size at the lowest ask",
-        "quantity_unit": "\"contracts\""
+        "gap": "True after resync or venue reset",
+        "depth": "Configured levels per side",
+        "bids": "Visible bid levels from b[][0:2] after merging",
+        "asks": "Visible ask levels from a[][0:2] after merging",
+        "best_bid": "Highest bid after applying the row",
+        "best_ask": "Lowest ask after applying the row",
+        "best_bid_qty": "Quantity at the highest bid",
+        "best_ask_qty": "Quantity at the lowest ask",
+        "quantity_unit": "\"contracts\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
-      "note": "This five-level capture starts a new book. The recorder compares successive complete snapshots to produce deltas. Changes between samples are unavailable. Sizes count contracts.",
+      "note": "The public UTA stream starts with up to 500 levels per side. Each delta covers O through C. A missing sequence triggers resubscription and a new snapshot. The example shows a delta at depth 500. Best prices and sizes include unchanged levels.",
       "example": {
-        "symbol": "BTCUSDT",
-        "received_ms": 1797690150977,
-        "row": "{\n  \"id\": \"1751904973166\",\n  \"source_ms\": 1797690150860,\n  \"event_ms\": null,\n  \"received_ms\": 1797690150977,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"snapshot\",\n  \"reason\": \"sync\",\n  \"depth\": 5,\n  \"bids\": [\n    [\"47316.2\", \"184\"],\n    [\"47315.9\", \"40\"],\n    [\"47315.8\", \"139\"],\n    [\"47315.2\", \"21\"],\n    [\"47315.1\", \"53\"]\n  ],\n  \"asks\": [\n    [\"47316.3\", \"110\"],\n    [\"47317.2\", \"40\"],\n    [\"47317.5\", \"22\"],\n    [\"47317.9\", \"1\"],\n    [\"47318.3\", \"1713\"]\n  ],\n  \"best_bid\": \"47316.2\",\n  \"best_ask\": \"47316.3\",\n  \"best_bid_qty\": \"184\",\n  \"best_ask_qty\": \"110\",\n  \"quantity_unit\": \"contracts\"\n}",
-        "original": "{\n  \"topic\": \"/contractMarket/level2Depth5:XBTUSDTM\",\n  \"type\": \"message\",\n  \"subject\": \"level2\",\n  \"sn\": 1797690150860,\n  \"data\": {\n    \"sequence\": 1751904973166,\n    \"asks\": [\n      [\"47316.3\", 110],\n      [\"47317.2\", 40],\n      [\"47317.5\", 22],\n      [\"47317.9\", 1],\n      [\"47318.3\", 1713]\n    ],\n    \"bids\": [\n      [\"47316.2\", 184],\n      [\"47315.9\", 40],\n      [\"47315.8\", 139],\n      [\"47315.2\", 21],\n      [\"47315.1\", 53]\n    ],\n    \"timestamp\": 1797690150860,\n    \"ts\": 1797690150860\n  }\n}"
+        "original": "{\n  \"T\": \"obu.FUTURES\",\n  \"dp\": \"increment@10ms\",\n  \"t\": \"delta\",\n  \"P\": 1797716214869236312,\n  \"d\": {\n    \"a\": [],\n    \"b\": [\n      [\"47018.6\", \"0\"],\n      [\"44577\", \"1\"]\n    ],\n    \"C\": 1751908769692,\n    \"s\": \"XBTUSDTM\",\n    \"M\": 1797716214859000000,\n    \"O\": 1751908769688\n  }\n}",
+        "received_ms": 1797716215010,
+        "row": "{\n  \"id\": 1751908769692,\n  \"source_ms\": 1797716214859,\n  \"event_ms\": 1797716214869,\n  \"received_ms\": 1797716215010,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"delta\",\n  \"depth\": 500,\n  \"bids\": [\n    [\"47018.6\", \"0\"],\n    [\"44577\", \"1\"]\n  ],\n  \"asks\": [],\n  \"best_bid\": \"47201.7\",\n  \"best_ask\": \"47201.8\",\n  \"best_bid_qty\": \"125\",\n  \"best_ask_qty\": \"351\",\n  \"quantity_unit\": \"contracts\"\n}",
+        "symbol": "BTCUSDT"
       }
     },
     "futures.book_ticker": {
       "transport": "WebSocket",
-      "channel": "/contractMarket/level2Depth5:{symbol}",
-      "item": "data",
+      "channel": "obu.FUTURES (1)",
+      "item": "d",
       "fields": {
-        "id": "sequence as a string if present, otherwise null",
-        "source_ms": "timestamp as ms",
-        "event_ms": "null",
-        "best_bid": "Highest price in bids",
-        "best_ask": "Lowest price in asks",
-        "best_bid_qty": "size at the highest bid",
-        "best_ask_qty": "size at the lowest ask",
+        "id": "C",
+        "source_ms": "M (nanoseconds to milliseconds)",
+        "event_ms": "$.P (nanoseconds to milliseconds)",
+        "best_bid": "b[0][0]",
+        "best_ask": "a[0][0]",
+        "best_bid_qty": "b[0][1]",
+        "best_ask_qty": "a[0][1]",
         "quantity_unit": "\"contracts\""
       },
-      "note": "The recorder extracts both best prices and their sizes from the same five-level snapshot. Changes between samples are unavailable. Sizes count contracts.",
+      "note": "The public UTA level-one channel sends a complete bid and ask on each update.",
       "example": {
-        "symbol": "BTCUSDT",
-        "received_ms": 1797690150977,
-        "row": "{\n  \"id\": \"1751904973166\",\n  \"source_ms\": 1797690150860,\n  \"event_ms\": null,\n  \"received_ms\": 1797690150977,\n  \"feed\": \"book_ticker\",\n  \"best_bid\": \"47316.2\",\n  \"best_ask\": \"47316.3\",\n  \"best_bid_qty\": \"184\",\n  \"best_ask_qty\": \"110\",\n  \"quantity_unit\": \"contracts\"\n}",
-        "original": "{\n  \"topic\": \"/contractMarket/level2Depth5:XBTUSDTM\",\n  \"type\": \"message\",\n  \"subject\": \"level2\",\n  \"sn\": 1797690150860,\n  \"data\": {\n    \"sequence\": 1751904973166,\n    \"asks\": [\n      [\"47316.3\", 110],\n      [\"47317.2\", 40],\n      [\"47317.5\", 22],\n      [\"47317.9\", 1],\n      [\"47318.3\", 1713]\n    ],\n    \"bids\": [\n      [\"47316.2\", 184],\n      [\"47315.9\", 40],\n      [\"47315.8\", 139],\n      [\"47315.2\", 21],\n      [\"47315.1\", 53]\n    ],\n    \"timestamp\": 1797690150860,\n    \"ts\": 1797690150860\n  }\n}"
+        "original": "{\n  \"T\": \"obu.FUTURES\",\n  \"dp\": \"1\",\n  \"t\": \"snapshot\",\n  \"P\": 1797716216469479563,\n  \"d\": {\n    \"a\": [\n      [\"47201.8\", \"351\"]\n    ],\n    \"b\": [\n      [\"47201.7\", \"147\"]\n    ],\n    \"s\": \"XBTUSDTM\",\n    \"C\": 1751908769730,\n    \"M\": 1797716216462000000,\n    \"O\": 1751908769730\n  }\n}",
+        "received_ms": 1797716216744,
+        "row": "{\n  \"id\": 1751908769730,\n  \"source_ms\": 1797716216462,\n  \"event_ms\": 1797716216469,\n  \"received_ms\": 1797716216744,\n  \"feed\": \"book_ticker\",\n  \"best_bid\": \"47201.7\",\n  \"best_ask\": \"47201.8\",\n  \"best_bid_qty\": \"147\",\n  \"best_ask_qty\": \"351\",\n  \"quantity_unit\": \"contracts\"\n}",
+        "symbol": "BTCUSDT"
       }
     }
   },
@@ -2113,82 +2126,82 @@
     },
     "spot.order_book_l2": {
       "transport": "WebSocket · Protobuf",
-      "channel": "spot@public.limit.depth.v3.api.pb@{symbol}@5",
-      "item": "publicLimitDepths",
+      "channel": "spot@public.aggre.depth.v3.api.pb@100ms@{symbol}",
+      "item": "publicAggreDepths",
       "fields": {
-        "id": "version or null if empty",
+        "id": "toVersion",
         "source_ms": "lastOrderCreateTime if nonzero, otherwise $.sendTime",
         "event_ms": "$.sendTime if lastOrderCreateTime is nonzero, otherwise null",
-        "kind": "Recorder output type",
+        "kind": "Snapshot at sync, reset, window start or checkpoint. Delta otherwise.",
         "reason": "Recorder snapshot trigger",
-        "gap": "True on resync or reset, otherwise omitted",
-        "depth": "Subscription depth per side",
-        "bids": "bids[] as [price, quantity]",
-        "asks": "asks[] as [price, quantity]",
-        "best_bid": "Highest price in bids",
-        "best_ask": "Lowest price in asks",
-        "best_bid_qty": "quantity at the highest bid",
-        "best_ask_qty": "quantity at the lowest ask",
-        "quantity_unit": "\"base\""
+        "gap": "True after resync or venue reset",
+        "depth": "Configured levels per side",
+        "bids": "Visible bid changes from bids[] as [price, quantity]",
+        "asks": "Visible ask changes from asks[] as [price, quantity]",
+        "best_bid": "Highest bid after applying the row",
+        "best_ask": "Lowest ask after applying the row",
+        "best_bid_qty": "Quantity at the highest bid",
+        "best_ask_qty": "Quantity at the lowest ask",
+        "quantity_unit": "\"base\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
-      "note": "This five-level capture starts a new book. The recorder compares successive complete snapshots to produce deltas. Changes between samples are unavailable.",
+      "note": "A 1,000-level REST seed joins the first contiguous WebSocket range. The example shows a delta at depth 50. Best prices and sizes include unchanged levels. A missing version triggers a fresh subscription and seed.",
       "example": {
-        "symbol": "BTCUSDT",
-        "received_ms": 1797690150925,
-        "row": "{\n  \"id\": \"89899948627\",\n  \"source_ms\": 1797690150757,\n  \"event_ms\": 1797690150803,\n  \"received_ms\": 1797690150925,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"snapshot\",\n  \"reason\": \"sync\",\n  \"depth\": 5,\n  \"bids\": [\n    [\"47293.26\", \"2.12471446\"],\n    [\"47293.25\", \"0.00199976\"],\n    [\"47293.24\", \"0.52784820\"],\n    [\"47291.35\", \"9.43982472\"],\n    [\"47289.57\", \"7.81439665\"]\n  ],\n  \"asks\": [\n    [\"47293.27\", \"13.94467191\"],\n    [\"47293.28\", \"2.32875720\"],\n    [\"47293.30\", \"0.00197316\"],\n    [\"47295.49\", \"7.84036243\"],\n    [\"47297.33\", \"9.16162403\"]\n  ],\n  \"best_bid\": \"47293.26\",\n  \"best_ask\": \"47293.27\",\n  \"best_bid_qty\": \"2.12471446\",\n  \"best_ask_qty\": \"13.94467191\",\n  \"quantity_unit\": \"base\"\n}",
-        "original": "{\n  \"channel\": \"spot@public.limit.depth.v3.api.pb@BTCUSDT@5\",\n  \"symbol\": \"BTCUSDT\",\n  \"sendTime\": 1797690150803,\n  \"publicLimitDepths\": {\n    \"asks\": [\n      {\"price\": \"47293.27\", \"quantity\": \"13.94467191\"},\n      {\"price\": \"47293.28\", \"quantity\": \"2.32875720\"},\n      {\"price\": \"47293.30\", \"quantity\": \"0.00197316\"},\n      {\"price\": \"47295.49\", \"quantity\": \"7.84036243\"},\n      {\"price\": \"47297.33\", \"quantity\": \"9.16162403\"}\n    ],\n    \"bids\": [\n      {\"price\": \"47293.26\", \"quantity\": \"2.12471446\"},\n      {\"price\": \"47293.25\", \"quantity\": \"0.00199976\"},\n      {\"price\": \"47293.24\", \"quantity\": \"0.52784820\"},\n      {\"price\": \"47291.35\", \"quantity\": \"9.43982472\"},\n      {\"price\": \"47289.57\", \"quantity\": \"7.81439665\"}\n    ],\n    \"eventType\": \"spot@public.limit.depth.v3.api.pb\",\n    \"version\": \"89899948627\",\n    \"lastOrderCreateTime\": 1797690150757\n  }\n}",
-        "note": "The original binary Protobuf message is shown as decoded JSON."
+        "original": "{\n  \"channel\": \"spot@public.aggre.depth.v3.api.pb@100ms@BTCUSDT\",\n  \"symbol\": \"BTCUSDT\",\n  \"sendTime\": 1797716474000,\n  \"publicAggreDepths\": {\n    \"asks\": [\n      {\"price\": \"47202.44\", \"quantity\": \"0.00207315\"},\n      {\"price\": \"47203.26\", \"quantity\": \"0\"},\n      {\"price\": \"47434.27\", \"quantity\": \"64.96675024\"},\n      {\"price\": \"47434.31\", \"quantity\": \"0\"},\n      {\"price\": \"47633.97\", \"quantity\": \"0\"},\n      {\"price\": \"47653.47\", \"quantity\": \"61.74925561\"},\n      {\"price\": \"47843.36\", \"quantity\": \"62.83086629\"},\n      {\"price\": \"47857.95\", \"quantity\": \"0\"}\n    ],\n    \"bids\": [\n      {\"price\": \"47194.7\", \"quantity\": \"8.43208842\"},\n      {\"price\": \"47194.66\", \"quantity\": \"0\"},\n      {\"price\": \"47192.76\", \"quantity\": \"9.07610645\"},\n      {\"price\": \"47192.64\", \"quantity\": \"0\"},\n      {\"price\": \"46960.52\", \"quantity\": \"67.06139845\"},\n      {\"price\": \"46960.51\", \"quantity\": \"0\"},\n      {\"price\": \"46742.46\", \"quantity\": \"0\"},\n      {\"price\": \"46713.64\", \"quantity\": \"61.22563276\"},\n      {\"price\": \"46536.66\", \"quantity\": \"0\"},\n      {\"price\": \"46441.14\", \"quantity\": \"69.07819315\"}\n    ],\n    \"eventType\": \"spot@public.aggre.depth.v3.api.pb@100ms\",\n    \"fromVersion\": \"89916069815\",\n    \"toVersion\": \"89916069832\",\n    \"lastOrderCreateTime\": 1797716473957\n  }\n}",
+        "received_ms": 1797716474214,
+        "row": "{\n  \"id\": \"89916069832\",\n  \"source_ms\": 1797716473957,\n  \"event_ms\": 1797716474000,\n  \"received_ms\": 1797716474214,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"delta\",\n  \"depth\": 50,\n  \"bids\": [\n    [\"47194.7\", \"8.43208842\"],\n    [\"47194.66\", \"0\"],\n    [\"47192.76\", \"9.07610645\"],\n    [\"47192.64\", \"0\"]\n  ],\n  \"asks\": [\n    [\"47202.44\", \"0.00207315\"],\n    [\"47203.26\", \"0\"]\n  ],\n  \"best_bid\": \"47196.63\",\n  \"best_ask\": \"47196.64\",\n  \"best_bid_qty\": \"5.58652465\",\n  \"best_ask_qty\": \"4.77314765\",\n  \"quantity_unit\": \"base\"\n}",
+        "symbol": "BTCUSDT"
       }
     },
     "spot.book_ticker": {
       "transport": "WebSocket · Protobuf",
-      "channel": "spot@public.limit.depth.v3.api.pb@{symbol}@5",
-      "item": "publicLimitDepths",
+      "channel": "spot@public.aggre.bookTicker.v3.api.pb@100ms@{symbol}",
+      "item": "publicAggreBookTicker",
       "fields": {
         "id": "version or null if empty",
         "source_ms": "lastOrderCreateTime if nonzero, otherwise $.sendTime",
         "event_ms": "$.sendTime if lastOrderCreateTime is nonzero, otherwise null",
-        "best_bid": "Highest price in bids",
-        "best_ask": "Lowest price in asks",
-        "best_bid_qty": "quantity at the highest bid",
-        "best_ask_qty": "quantity at the lowest ask",
+        "best_bid": "bidPrice",
+        "best_ask": "askPrice",
+        "best_bid_qty": "bidQuantity",
+        "best_ask_qty": "askQuantity",
         "quantity_unit": "\"base\""
       },
-      "note": "The recorder extracts both best prices and their sizes from the same five-level snapshot. Changes between samples are unavailable.",
+      "note": "The public aggregated Spot book ticker sends the best prices and sizes directly every 100 ms when they change.",
       "example": {
-        "symbol": "BTCUSDT",
-        "received_ms": 1797690150925,
-        "row": "{\n  \"id\": \"89899948627\",\n  \"source_ms\": 1797690150757,\n  \"event_ms\": 1797690150803,\n  \"received_ms\": 1797690150925,\n  \"feed\": \"book_ticker\",\n  \"best_bid\": \"47293.26\",\n  \"best_ask\": \"47293.27\",\n  \"best_bid_qty\": \"2.12471446\",\n  \"best_ask_qty\": \"13.94467191\",\n  \"quantity_unit\": \"base\"\n}",
-        "original": "{\n  \"channel\": \"spot@public.limit.depth.v3.api.pb@BTCUSDT@5\",\n  \"symbol\": \"BTCUSDT\",\n  \"sendTime\": 1797690150803,\n  \"publicLimitDepths\": {\n    \"asks\": [\n      {\"price\": \"47293.27\", \"quantity\": \"13.94467191\"},\n      {\"price\": \"47293.28\", \"quantity\": \"2.32875720\"},\n      {\"price\": \"47293.30\", \"quantity\": \"0.00197316\"},\n      {\"price\": \"47295.49\", \"quantity\": \"7.84036243\"},\n      {\"price\": \"47297.33\", \"quantity\": \"9.16162403\"}\n    ],\n    \"bids\": [\n      {\"price\": \"47293.26\", \"quantity\": \"2.12471446\"},\n      {\"price\": \"47293.25\", \"quantity\": \"0.00199976\"},\n      {\"price\": \"47293.24\", \"quantity\": \"0.52784820\"},\n      {\"price\": \"47291.35\", \"quantity\": \"9.43982472\"},\n      {\"price\": \"47289.57\", \"quantity\": \"7.81439665\"}\n    ],\n    \"eventType\": \"spot@public.limit.depth.v3.api.pb\",\n    \"version\": \"89899948627\",\n    \"lastOrderCreateTime\": 1797690150757\n  }\n}",
-        "note": "The original binary Protobuf message is shown as decoded JSON."
+        "original": "{\n  \"channel\": \"spot@public.aggre.bookTicker.v3.api.pb@100ms@BTCUSDT\",\n  \"symbol\": \"BTCUSDT\",\n  \"sendTime\": 1797716476700,\n  \"publicAggreBookTicker\": {\n    \"bidPrice\": \"47196.63\",\n    \"bidQuantity\": \"2.49104612\",\n    \"askPrice\": \"47196.64\",\n    \"askQuantity\": \"4.78054631\",\n    \"version\": \"89916070765\",\n    \"lastOrderCreateTime\": 1797716476667\n  }\n}",
+        "received_ms": 1797716476795,
+        "row": "{\n  \"id\": \"89916070765\",\n  \"source_ms\": 1797716476667,\n  \"event_ms\": 1797716476700,\n  \"received_ms\": 1797716476795,\n  \"feed\": \"book_ticker\",\n  \"best_bid\": \"47196.63\",\n  \"best_ask\": \"47196.64\",\n  \"best_bid_qty\": \"2.49104612\",\n  \"best_ask_qty\": \"4.78054631\",\n  \"quantity_unit\": \"base\"\n}",
+        "symbol": "BTCUSDT"
       }
     },
     "futures.order_book_l2": {
       "transport": "WebSocket",
-      "channel": "push.depth.full",
+      "channel": "sub.depth → push.depth",
       "item": "data",
       "fields": {
         "id": "version as a string",
         "source_ms": "cts if nonzero, otherwise $.ts",
         "event_ms": "$.ts if cts is nonzero, otherwise null",
-        "kind": "Recorder output type",
+        "kind": "Snapshot at sync, reset, window start or checkpoint. Delta otherwise.",
         "reason": "Recorder snapshot trigger",
-        "gap": "True on resync or reset, otherwise omitted",
-        "depth": "Subscription depth per side",
-        "bids": "bids[] columns 0 and 1 as decimal strings",
-        "asks": "asks[] columns 0 and 1 as decimal strings",
-        "best_bid": "Highest price in bids",
-        "best_ask": "Lowest price in asks",
-        "best_bid_qty": "size at the highest bid",
-        "best_ask_qty": "size at the lowest ask",
-        "quantity_unit": "\"contracts\""
+        "gap": "True after resync or venue reset",
+        "depth": "Configured levels per side",
+        "bids": "Visible bid changes from bids[][0:2]",
+        "asks": "Visible ask changes from asks[][0:2]",
+        "best_bid": "Highest bid after applying the row",
+        "best_ask": "Lowest ask after applying the row",
+        "best_bid_qty": "Quantity at the highest bid",
+        "best_ask_qty": "Quantity at the lowest ask",
+        "quantity_unit": "\"contracts\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
-      "note": "This five-level capture starts a new book. The recorder compares successive complete snapshots to produce deltas. Changes between samples are unavailable. Sizes count contracts.",
+      "note": "A 1,000-level REST seed joins the first contiguous WebSocket range. The example shows a delta at depth 50. Best prices and sizes include unchanged levels. A missing version triggers a fresh subscription and seed.",
       "example": {
-        "symbol": "BTCUSDT",
-        "received_ms": 1797690162847,
-        "row": "{\n  \"id\": \"45113498016\",\n  \"source_ms\": 1797690162480,\n  \"event_ms\": 1797690162483,\n  \"received_ms\": 1797690162847,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"snapshot\",\n  \"reason\": \"sync\",\n  \"depth\": 5,\n  \"bids\": [\n    [\"47274.6\", \"141517\"],\n    [\"47274.5\", \"9229\"],\n    [\"47274.4\", \"8480\"],\n    [\"47274.3\", \"8858\"],\n    [\"47274.2\", \"8685\"]\n  ],\n  \"asks\": [\n    [\"47274.7\", \"592374\"],\n    [\"47274.8\", \"8530\"],\n    [\"47274.9\", \"45445\"],\n    [\"47275.0\", \"13376\"],\n    [\"47275.1\", \"10649\"]\n  ],\n  \"best_bid\": \"47274.6\",\n  \"best_ask\": \"47274.7\",\n  \"best_bid_qty\": \"141517\",\n  \"best_ask_qty\": \"592374\",\n  \"quantity_unit\": \"contracts\"\n}",
-        "original": "{\n  \"symbol\": \"BTC_USDT\",\n  \"data\": {\n    \"cts\": 1797690162480,\n    \"asks\": [\n      [47274.7, 592374, 1],\n      [47274.8, 8530, 1],\n      [47274.9, 45445, 1],\n      [47275.0, 13376, 1],\n      [47275.1, 10649, 1]\n    ],\n    \"bids\": [\n      [47274.6, 141517, 1],\n      [47274.5, 9229, 1],\n      [47274.4, 8480, 1],\n      [47274.3, 8858, 1],\n      [47274.2, 8685, 1]\n    ],\n    \"version\": 45113498016\n  },\n  \"channel\": \"push.depth.full\",\n  \"ts\": 1797690162483\n}"
+        "original": "{\n  \"symbol\": \"BTC_USDT\",\n  \"data\": {\n    \"cts\": 1797716478004,\n    \"asks\": [],\n    \"bids\": [\n      [\n        47178.4,\n        220140,\n        1\n      ]\n    ],\n    \"end\": 45119584432,\n    \"begin\": 45119584432,\n    \"version\": 45119584432\n  },\n  \"channel\": \"push.depth\",\n  \"ts\": 1797716478006\n}",
+        "received_ms": 1797716478668,
+        "row": "{\n  \"id\": \"45119584432\",\n  \"source_ms\": 1797716478004,\n  \"event_ms\": 1797716478006,\n  \"received_ms\": 1797716478668,\n  \"feed\": \"order_book_l2\",\n  \"kind\": \"delta\",\n  \"depth\": 50,\n  \"bids\": [\n    [\"47178.4\", \"220140\"]\n  ],\n  \"asks\": [],\n  \"best_bid\": \"47178.4\",\n  \"best_ask\": \"47178.5\",\n  \"best_bid_qty\": \"220140\",\n  \"best_ask_qty\": \"236909\",\n  \"quantity_unit\": \"contracts\"\n}",
+        "symbol": "BTCUSDT"
       }
     },
     "futures.book_ticker": {
@@ -2446,7 +2459,8 @@
         "best_ask": "Lowest ask after applying the row",
         "best_bid_qty": "Quantity at the highest bid",
         "best_ask_qty": "Quantity at the lowest ask",
-        "quantity_unit": "\"contracts\""
+        "quantity_unit": "\"contracts\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
       "note": "Each update links prevSeqId to the preceding seqId. The recorder skips empty keepalives and keeps price and size from each level. The example shows a delta. Its best prices and sizes include unchanged levels from earlier messages.",
       "example": {
@@ -2496,7 +2510,8 @@
         "best_ask": "Lowest ask after applying the row",
         "best_bid_qty": "Quantity at the highest bid",
         "best_ask_qty": "Quantity at the lowest ask",
-        "quantity_unit": "\"base\""
+        "quantity_unit": "\"base\"",
+        "book_mode": "Recorder source mode on new snapshots"
       },
       "note": "Each update links prevSeqId to the preceding seqId. The recorder skips empty keepalives and keeps price and size from each level. The example shows a delta. Its best prices and sizes include unchanged levels from earlier messages.",
       "example": {

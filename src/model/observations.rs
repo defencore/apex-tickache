@@ -78,6 +78,8 @@ pub enum MarketData {
     OrderBookL2 {
         kind: BookKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        book_mode: Option<super::books::Mode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<BookReason>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         gap: bool,
@@ -177,6 +179,7 @@ impl Observation {
             (
                 MarketData::OrderBookL2 {
                     kind,
+                    book_mode,
                     reason,
                     gap,
                     depth,
@@ -191,6 +194,13 @@ impl Observation {
                 Feed::OrderBookL2,
             ) => {
                 let snapshot = *kind == BookKind::Snapshot;
+                if let Some(mode) = book_mode {
+                    use super::books::Mode;
+                    ensure!(
+                        snapshot && matches!(mode, Mode::SnapshotDiff | Mode::Incremental),
+                        "Invalid L2 source mode"
+                    );
+                }
                 ensure!(
                     snapshot == reason.is_some()
                         && *gap == matches!(reason, Some(BookReason::Resync | BookReason::Reset)),

@@ -1,5 +1,6 @@
-//! KuCoin public Classic WebSockets and market history. Each connection
-//! discovers its server and heartbeat limits using a public bullet token.
+//! KuCoin uses public UTA books and Classic feeds. Only Classic connections
+//! require server discovery via a public bullet token.
+mod depth;
 use super::common::{
     Catalog, Client, Instruments, Pairs, Socket, check_amount, decimal, deserialize_ms, epoch_ms,
     pace,
@@ -434,6 +435,9 @@ impl Exchange for Kucoin {
 
     async fn stream(&self, cfg: &Subscription, sink: &mut Sink) -> Result<()> {
         let wire = self.wire(cfg).await?;
+        if matches!(cfg.feed, Feed::OrderBookL2 | Feed::BookTicker) {
+            return self.stream_book(cfg, &wire, sink).await;
+        }
         let prefix = match (cfg.market, cfg.feed) {
             (Market::Spot, Feed::Trades) => "/market/match",
             (Market::Spot, Feed::OrderBook) => "/spotMarket/level2Depth",

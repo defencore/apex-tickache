@@ -184,10 +184,10 @@ impl Binance {
     }
 
     pub(super) async fn socket(&self, config: &Subscription, sink: &mut Sink) -> Result<()> {
-        let mut socket = self.connect(config).await?;
         if config.feed == Feed::OrderBookL2 {
-            return self.depth(config, sink, &mut socket).await;
+            return self.depth(config, sink).await;
         }
+        let mut socket = self.connect(config).await?;
         sink.connected();
         loop {
             let (text, received, received_ms) = receive(&mut socket).await?;

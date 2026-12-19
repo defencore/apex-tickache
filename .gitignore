@@ -4,6 +4,8 @@
 *.profraw
 *.profdata
 /coverage/
+__pycache__/
+*.pyc
 
 # Tickache state and credentials, including custom data directories
 /data/

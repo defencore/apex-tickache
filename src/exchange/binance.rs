@@ -17,7 +17,7 @@ use anyhow::{Context, Result, ensure};
 use reqwest::Client;
 use serde::Deserialize;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 const SPOT_INFO: &str = "https://data-api.binance.vision/api/v3/exchangeInfo?permissions=SPOT&showPermissionSets=false&symbolStatus=TRADING";
 const FUTURES_INFO: &str = "https://fapi.binance.com/fapi/v1/exchangeInfo";
@@ -26,6 +26,7 @@ struct MarketState {
     catalog: Mutex<Option<(Instant, Vec<String>)>>,
     blocked_until: Mutex<Option<Instant>>,
     next_recovery: Mutex<Instant>,
+    depth_joins: Semaphore,
 }
 
 impl Default for MarketState {
@@ -34,6 +35,9 @@ impl Default for MarketState {
             catalog: Mutex::default(),
             blocked_until: Mutex::default(),
             next_recovery: Mutex::new(Instant::now()),
+            // One REST seed can be in flight while the next socket connects.
+            // Trade backfills use the same pacing clock but need no join slot.
+            depth_joins: Semaphore::new(2),
         }
     }
 }

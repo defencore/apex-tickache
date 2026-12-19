@@ -21,6 +21,7 @@ use std::{
 };
 use tokio::sync::Mutex;
 pub use worker::Sink;
+pub(crate) use worker::rotation::Fence as RotationFence;
 use worker::{Control, Worker};
 
 pub type Adapters = BTreeMap<String, Arc<dyn Exchange>>;
@@ -225,6 +226,17 @@ impl Engine {
             Err(_) => busy.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(30),
         }
     }
+    pub async fn readiness(&self) -> (bool, serde_json::Value) {
+        let workers = self.workers.lock().await;
+        let streams: Vec<_> = workers
+            .values()
+            .filter(|w| w.enabled)
+            .map(Worker::readiness)
+            .collect();
+        let ready = !self.pressure.suspended() && streams.iter().all(|s| s["ready"] == true);
+        (ready, serde_json::json!({"ready":ready,"streams":streams}))
+    }
+
     pub async fn status(&self) -> Vec<serde_json::Value> {
         self.workers
             .lock()

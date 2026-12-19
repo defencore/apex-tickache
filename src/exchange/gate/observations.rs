@@ -1,5 +1,6 @@
 use super::super::ticker::{Publisher, Tick};
 use super::{Instant, decimal, epoch_ms, signed_size};
+use crate::engine::BookFault;
 use crate::model::{Feed, Market, MarketData, Observation, Subscription, TradeId};
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
@@ -33,6 +34,77 @@ fn quantity_unit(market: Market) -> String {
         Market::Futures => "contracts",
     }
     .into()
+}
+
+/// Gate V2 seeds its 100 ms channel in-band. The initial snapshot may
+/// precede the subscription acknowledgement, and later snapshots replace it.
+pub(super) struct Depth {
+    pub stream: String,
+    market: Market,
+    last: Option<u64>,
+}
+
+impl Depth {
+    pub fn new(pair: &str, market: Market) -> Self {
+        Self {
+            stream: format!("ob.{pair}.400"),
+            market,
+            last: None,
+        }
+    }
+
+    pub fn apply(
+        &mut self,
+        result: &str,
+        event_ms: u64,
+        received_ms: u64,
+    ) -> Result<(bool, Observation)> {
+        #[derive(Deserialize)]
+        struct Update<'a> {
+            t: u64,
+            s: &'a str,
+            #[serde(default)]
+            full: bool,
+            #[serde(rename = "U")]
+            first: Option<u64>,
+            u: u64,
+            // A delta containing changes on just one side omits the other.
+            #[serde(default)]
+            b: Vec<[String; 2]>,
+            #[serde(default)]
+            a: Vec<[String; 2]>,
+        }
+        let msg: Update<'_> = serde_json::from_str(result)?;
+        ensure!(msg.s == self.stream, "Unexpected Gate depth stream");
+        let limit = if msg.full { 400 } else { 800 };
+        ensure!(
+            msg.a.len().max(msg.b.len()) <= limit,
+            "Oversized Gate order book"
+        );
+        if !msg.full {
+            let next = self
+                .last
+                .and_then(|id| id.checked_add(1))
+                .ok_or(BookFault::Sequence)?;
+            ensure!(
+                msg.first == Some(next) && msg.u >= next,
+                BookFault::Sequence
+            );
+        }
+        let row = Observation {
+            id: TradeId::Text(msg.u.to_string()),
+            source_ms: Some(epoch_ms(msg.t)?),
+            event_ms: Some(event_ms),
+            received_ms,
+            data: MarketData::OrderBook {
+                bids: msg.b,
+                asks: msg.a,
+                quantity_unit: quantity_unit(self.market),
+            },
+        };
+        self.last = Some(msg.u);
+        Ok((msg.full, row))
+    }
 }
 
 pub(super) fn quote(

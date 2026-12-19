@@ -46,12 +46,17 @@ impl Service {
         min_free: u64,
         settings: &[(&str, &str)],
     ) -> Result<Self> {
+        // Serialise the short reservation-to-bind handoff between private
+        // recorders. Public API requests from other tests still run in parallel.
+        static START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _start = START.lock().await;
         let dir = tempfile::tempdir()?;
         let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
         let mut command = Command::new(env!("CARGO_BIN_EXE_apex-tickache"));
         command
             .env("TICKACHE_DATA_DIR", dir.path())
             .env("TICKACHE_BIND", addr.to_string())
+            .stderr(fs::File::create(dir.path().join("startup.err"))?)
             .env_remove("NOTIFY_SOCKET")
             .env("TICKACHE_ORIGINS", origin)
             .env("TICKACHE_MAX_CACHE_BYTES", max_cache.to_string())
@@ -71,16 +76,36 @@ impl Service {
         Ok(s)
     }
     async fn ready(&mut self) -> Result<()> {
+        let mut retries = 0;
         for _ in 0..100 {
             if let Some(exit) = self.process.try_wait()? {
-                bail!("Service exited: {exit}");
+                let error = fs::read_to_string(self.dir.path().join("startup.err"))?;
+                // Another outbound connection may take an ephemeral port
+                // between dropping the reservation and spawning the child.
+                if retries < 3
+                    && !self.dir.path().join("token").exists()
+                    && error.contains("Cannot bind API listener")
+                    && error.contains("Address already in use")
+                {
+                    retries += 1;
+                    let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+                    self.address = format!("http://{addr}");
+                    self.process = self
+                        .command
+                        .env("TICKACHE_BIND", addr.to_string())
+                        .stderr(fs::File::create(self.dir.path().join("startup.err"))?)
+                        .spawn()?;
+                    continue;
+                }
+                bail!("Service exited: {exit}. {error}");
             }
-            if self
-                .client
-                .get(format!("{}/healthz", self.address))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
+            if self.dir.path().join("token").exists()
+                && self
+                    .client
+                    .get(format!("{}/healthz", self.address))
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success())
             {
                 return Ok(());
             }
@@ -171,6 +196,37 @@ async fn pages_origin_reaches_local_api_with_deployment_settings() -> Result<()>
         .error_for_status()?;
     assert_eq!(response.headers()["access-control-allow-origin"], origin);
     assert_eq!(response.json::<Value>().await?["subscriptions"], json!([]));
+    service.stop().await
+}
+
+#[tokio::test]
+async fn readiness_requires_authorization_and_is_separate_from_liveness() -> Result<()> {
+    let mut service = Service::start_with_limits("", 0, u64::MAX).await?;
+    let probe = format!("{}/api/v1/readiness", service.address);
+    let get = || service.client.get(&probe);
+    assert_eq!(get().send().await?.status(), StatusCode::UNAUTHORIZED);
+    let reader = service
+        .post("reader-token")
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    let response = get()
+        .bearer_auth(reader["token"].as_str().unwrap())
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.json::<Value>().await?,
+        json!({"ready":false, "streams":[]})
+    );
+    service
+        .client
+        .get(format!("{}/healthz", service.address))
+        .send()
+        .await?
+        .error_for_status()?;
     service.stop().await
 }
 

@@ -393,12 +393,18 @@ function renderAccess(status) {
   $("#revoke-reader").hidden = !session.hasReader;
 }
 
+function quarantineSummary(count, journals) {
+  return counted(count, "quarantined window") + (journals ? ", including " + counted(journals, "damaged journal") : "") +
+    ". Downloads exclude quarantined data.";
+}
+
 function renderIntegrity() {
   const count = streams.reduce((total, s) => total + (s.integrity?.quarantined_windows ?? 0), 0);
   const alert = $("#integrity-alert");
   alert.hidden = !count;
   if (count) {
-    const message = counted(count, "quarantined window") + ". Downloads exclude these windows. Check the affected streams before using their data.";
+    const journals = streams.reduce((total, s) => total + (s.integrity?.quarantined_journals ?? 0), 0);
+    const message = quarantineSummary(count, journals) + " Check the affected streams before using their data.";
     if (alert.textContent !== message) alert.textContent = message;
   }
 }
@@ -482,7 +488,9 @@ function renderStreams() {
     const book = bookLabel(s);
     if (s.integrity?.quarantined_windows) status.append(element("span", "sub failed", number(s.integrity.quarantined_windows) + " quarantined"));
     else if (s.last_error) status.append(element("span", "sub failed", "See details"));
+    else if (s.book_sync?.sync_state === "stale") status.append(element("span", "sub failed", "Stale book"));
     else if (s.book_sync?.sync_state === "syncing") status.append(element("span", "sub", "Syncing book"));
+    else if (s.state === "live" && s.freshness?.ready === false) status.append(element("span", "sub caution", "Not ready"));
     else if ((hasSequence(s) && s.gaps) || incompleteCheck(s) || s.recovery?.last_error || s.late_rows ||
         s.book_sync?.sequence_gaps || s.book_sync?.checksum_errors) status.append(element("span", "sub caution", "Check coverage"));
     else if (s.pending_checks) status.append(element("span", "sub", counted(s.pending_checks, "pending check")));
@@ -539,8 +547,9 @@ function quarantineNote(s) {
     sha256: "The SHA-256 checksum failed.",
     gzip: "The archive could not be decompressed.",
     trade_history: "The trade history could not be verified.",
+    journal: "A damaged open journal was isolated during recovery.",
   }[info.last_reason];
-  return counted(info.quarantined_windows, "quarantined window") + " excluded from downloads." +
+  return quarantineSummary(info.quarantined_windows, info.quarantined_journals) +
     (latest == null ? "" : " Last affected window started " + stamp(latest) + " UTC.") +
     (reason ? " " + reason : "");
 }
@@ -565,7 +574,7 @@ function streamSummary(s) {
   } else if (isTradeFeed(s.feed)) {
     summary.append(element("p", "hint", "Automatic recovery is unavailable for this feed. ID gaps remain unknown."));
   } else {
-    summary.append(element("p", "hint", feedInfo(s.exchange, s.market, s.feed)));
+    summary.append(element("p", "hint", feedInfo(s)));
   }
   if (s.late_rows) summary.append(element("p", "caution", counted(s.late_rows, "late row") + ". Check snapshot coverage before use."));
   return summary;
@@ -578,6 +587,7 @@ function timingPanel(initial, modal, summary) {
   const status = element("strong");
   status.setAttribute("role", "status");
   const reason = element("span");
+  const readiness = element("p");
   const failure = element("p", "caution");
   failure.hidden = true;
   const sample = element("p", "hint");
@@ -598,15 +608,35 @@ function timingPanel(initial, modal, summary) {
     metrics.map(([label], i) => [label, ...cells[i]]), false);
   chart.tabIndex = 0;
   chart.setAttribute("aria-label", "Rolling timing percentiles in milliseconds");
-  const readings = element("div", "", element("p", "", status, " ", reason), times, sample, chart, limits, note);
+  const readings = element("div", "", readiness, element("p", "", status, " ", reason), times, sample, chart, limits, note);
   const panel = element("details", "quality", element("summary", "", "Performance and data quality"),
     failure, readings, totals, element("p", "hint", "Stream ID " + initial.id));
 
   function update(s) {
     const age = s[source + "_age_p999_ms"];
+    const fresh = s.freshness;
+    readiness.hidden = !fresh;
+    if (fresh) {
+      const paused = s.state === "paused";
+      const state = paused ? "Paused" : fresh.ready ? "Ready" : "Not ready";
+      const indicator = element("strong", paused ? "" : fresh.ready ? "live" : "failed", "Live data · " + state);
+      const elapsed = ms => ms == null ? "unavailable" : number(ms) + " ms";
+      indicator.title = "Since receipt " + elapsed(fresh.receive_age_ms) + " · " + label + " age " + elapsed(fresh.source_age_ms);
+      const explanation = {
+        waiting: "Waiting for an event",
+        syncing: "Waiting for a synchronized book",
+        receipt_only: "Receipt time only",
+        idle: "No recent receipt",
+        stale_source: "Exchange data is stale",
+        clock_skew: "Timestamp ahead of server clock",
+        unhealthy: "Writer unhealthy",
+      }[fresh.reason] ?? capitalize(fresh.reason.replaceAll("_", " "));
+      readiness.replaceChildren(indicator, paused || fresh.reason === "fresh" ? "" : " · " + explanation);
+    }
     totals.replaceChildren(details({
       "Received": number(s.received), "Queue depth": number(s.queue_depth) + (s.queue_capacity ? " / " + number(s.queue_capacity) : ""),
       "Reconnects": number(s.reconnects), "Late rows": number(s.late_rows),
+      ...(fresh ? {"Watchdog reconnects": number(fresh.watchdog_reconnects)} : {}),
       "Overall receive p99.9": latency(s.receive_p999_ms),
       ["Overall " + source + " age p99.9"]: age == null ? "—" : number(age) + " ms",
     }));
@@ -651,11 +681,12 @@ function timingPanel(initial, modal, summary) {
     }
     const integrity = s.integrity;
     if (integrity) {
-      totals.append(element("h3", "", "Snapshot integrity"), details({
+      totals.append(element("h3", "", "Cache integrity"), details({
         "Successful checks": number(integrity.verified_windows),
         "Last verified window (UTC)": preciseStamp(integrity.last_verified_start_ms),
         "Check errors": number(integrity.check_errors),
         "Quarantined windows": number(integrity.quarantined_windows),
+        ...(integrity.quarantined_journals ? {"Including damaged journals": number(integrity.quarantined_journals)} : {}),
         ...(integrity.quarantined_windows ? {"In quarantine": bytes(storage?.quarantine_bytes)} : {}),
       }), element("p", "hint", "Successful checks include repeat scans." + (integrity.quarantined_windows
         ? " Inspect the preserved files in this stream’s .quarantine directory on the server." : "")));
@@ -820,7 +851,7 @@ function configureFeeds(preferred, saved) {
   bookSettings.configure(exchange, $("#market").value, $("#feed").value, saved);
   if ($("#exchange").disabled) $("#feed").disabled = true;
 }
-function feedInfo(exchange, market, feed) {
+function feedInfo({exchange, market, feed, update_ms, book_mode}) {
   const contracts = market === "futures" && ["gate", "htx", "kucoin", "mexc", "okx"].includes(exchange);
   const sizeNote = contracts ? " Quantities are in contracts." : "";
   if (feed === "liquidations") {
@@ -829,19 +860,21 @@ function feedInfo(exchange, market, feed) {
   }
   if (!isTradeFeed(feed)) {
     const book = bookOptions(exchange, market, feed);
+    const cadence = update_ms ?? book?.update_ms?.[0];
+    const mode = book_mode ?? (book?.snapshot_diff_update_ms?.includes(cadence) ? "snapshot_diff" : book?.mode);
     const notes = {
       order_book: book ? "Complete samples up to the selected depth per side. Changes between samples are omitted."
         : "Sampled order book with up to five bid and five ask levels. Changes between samples are omitted.",
-      order_book_l2: (book?.mode === "snapshot_diff"
+      order_book_l2: (mode === "snapshot_diff"
         ? "Deltas between sampled books. Changes between samples are omitted."
         : "Deltas from the exchange’s incremental feed.") + " Each window starts with a snapshot. Includes best bid and ask with sizes.",
-      book_ticker: book?.mode === "native" ? "Best bid and ask with sizes from the exchange’s quote stream."
+      book_ticker: mode === "native" ? "Best bid and ask with sizes from the exchange’s quote stream."
         : "Best bid and ask with sizes from each sampled book. Changes between samples are omitted.",
       mark_price: "Mark price with index price and funding details when available.",
       open_interest: "Outstanding position size for the instrument at each sample.",
     };
     const hints = [notes[feed] ?? feedName(feed)];
-    const sampledBook = feed === "order_book" || ["snapshot_diff", "derived"].includes(book?.mode);
+    const sampledBook = feed === "order_book" || ["snapshot_diff", "derived"].includes(mode);
     const bybitTicker = exchange === "bybit" && ["mark_price", "open_interest"].includes(feed);
     if (bybitTicker || (sampledBook && ["bybit", "hyperliquid"].includes(exchange))) hints.push("REST polling about once a second.");
     if (bybitTicker) hints.push("Source time is the exchange response time.");
@@ -882,7 +915,7 @@ function estimate() {
   const feed = $("#feed").value;
   $("#settings .primary").disabled = !!invalid || !supportsFeed(exchange, $("#market").value, feed) || !symbols.includes(normalize($("#pair").value));
   const locked = $("#exchange").disabled && !$("#settings .book-options").hidden;
-  $("#feed-info").textContent = feedInfo(exchange, $("#market").value, feed) +
+  $("#feed-info").textContent = feedInfo({exchange, market: $("#market").value, feed, ...bookSettings.values()}) +
     (locked ? " Choose New stream to use different book settings." : "");
 }
 async function loadPairs() {
@@ -945,7 +978,7 @@ $("#feed").oninput = () => {
   bookSettings.configure($("#exchange").value, $("#market").value, $("#feed").value);
   estimate();
 };
-for (const field of ["interval", "retention"]) $("#" + field).oninput = estimate;
+for (const field of ["interval", "retention", "update-ms"]) $("#" + field).oninput = estimate;
 $("#settings").onsubmit = async event => {
   event.preventDefault();
   const submit = $("#settings .primary");
@@ -999,7 +1032,7 @@ function renderSnapshots() {
   } else if (checksHistory(s)) {
     $("#coverage").append(element("span", "coverage-note", historyNote(s)));
   } else if (!isTradeFeed(s.feed)) {
-    $("#coverage").append(element("span", "coverage-note", feedInfo(s.exchange, s.market, s.feed)));
+    $("#coverage").append(element("span", "coverage-note", feedInfo(s)));
   }
   if (!snapshots.length) {
     $("#files").replaceChildren(empty("No closed snapshots", s.feed === "liquidations"
@@ -1211,7 +1244,7 @@ async function preview(s, file) {
     if (!Array.isArray(rows)) throw new Error("Unexpected snapshot format.");
     info.textContent = counted(rows.length, "preview row") + " from the compressed snapshot.";
     if (!rows.length) return;
-    if (!trades) target.append(element("p", "hint", feedInfo(s.exchange, s.market, s.feed)));
+    if (!trades) target.append(element("p", "hint", feedInfo(s)));
     target.append(trades ? tradePreview(rows, file) : recordPreview(s.feed, rows),
       element("details", "", element("summary", "", "View JSON Lines"),
         element("pre", "", rows.map(row => JSON.stringify(row)).join("\n"))));

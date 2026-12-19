@@ -25,7 +25,7 @@ const schemaGuide = (() => {
   };
   const tradeId = {type: ["integer", "string"], minimum: 0, minLength: 1};
   const optional = new Set(["trade_count", "quote_quantity", "is_rpi_trade", "recovered",
-    "average_price", "filled_quantity", "index_price", "funding_rate", "next_funding_ms", "reason", "gap"]);
+    "average_price", "filled_quantity", "index_price", "funding_rate", "next_funding_ms", "reason", "gap", "book_mode"]);
   const choices = (...values) => ({type: "string", enum: values});
 
   // Each entry defines both the field reference and the copyable JSON Schema.
@@ -75,6 +75,7 @@ const schemaGuide = (() => {
       },
       book_ticker: quote,
       order_book_l2: {
+        book_mode: [choices("incremental", "snapshot_diff"), "Source of this checkpoint and subsequent changes. Absent from deltas and older archives."],
         kind: [choices("snapshot", "delta"), "Replace both sides on a snapshot. Apply deltas in recording order."],
         reason: [choices("sync", "resync", "window", "checkpoint", "reset"), "Why a full snapshot was recorded."],
         gap: [{type: "boolean", const: true}, "Present on a fresh snapshot after a reconnect or exchange reset. Intermediate changes remain unknown."],
@@ -128,7 +129,7 @@ const schemaGuide = (() => {
       schema.oneOf = [
         {properties: {...snapshot, reason: choices("sync", "window", "checkpoint"), gap: false}, required: ["reason"]},
         {properties: {...snapshot, reason: choices("resync", "reset")}, required: ["reason", "gap"]},
-        {properties: {kind: {const: "delta"}, reason: false, gap: false}},
+        {properties: {kind: {const: "delta"}, book_mode: false, reason: false, gap: false}},
       ];
     }
     const rows = [];

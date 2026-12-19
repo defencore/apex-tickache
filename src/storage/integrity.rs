@@ -1,7 +1,8 @@
-//! Isolate damaged published windows without touching the active journal.
+//! Isolate damaged published windows and corrupt startup journals.
 //! Only the single-owner writer or startup recovery may move a directory.
 use super::{
-    IdPolicy, META, QUARANTINE, Recent, Snapshot, Store, TradeId, archive_path, packed, repair,
+    CURRENT, IdPolicy, META, QUARANTINE, Recent, Snapshot, Store, TradeId, archive_path, packed,
+    repair,
 };
 use anyhow::{Result, ensure};
 use flate2::bufread::GzDecoder;
@@ -10,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{self, BufReader, Read, Take},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::sync::Semaphore;
@@ -18,6 +19,7 @@ use tokio::sync::Semaphore;
 #[derive(Clone, Copy, Default, Serialize)]
 pub(crate) struct Status {
     pub quarantined_windows: u64,
+    pub quarantined_journals: u64,
     last_quarantined_start_ms: Option<u64>,
     last_reason: Option<&'static str>,
     last_verified_start_ms: Option<u64>,
@@ -25,6 +27,8 @@ pub(crate) struct Status {
     check_errors: u64,
     #[serde(skip)]
     pub(super) generation: u64,
+    #[serde(skip)]
+    last_journal_ms: Option<u64>,
 }
 
 const REASONS: [&str; 6] = [
@@ -103,13 +107,18 @@ impl Status {
                 let Some((start, rest)) = parts.split_once('-') else {
                     continue;
                 };
-                let Some((reason, _)) = rest.split_once('-') else {
+                let Some((reason, tail)) = rest.split_once('-') else {
                     continue;
                 };
-                if let Ok(start) = start.parse()
-                    && let Some(reason) = REASONS.iter().find(|r| **r == reason)
+                let Ok(stamp) = start.parse() else {
+                    continue;
+                };
+                if reason == "journal"
+                    && let Some((window, _)) = tail.split_once('-')
                 {
-                    status.note(start, reason);
+                    status.note_journal(stamp, window.parse().ok());
+                } else if let Some(reason) = REASONS.iter().find(|r| **r == reason) {
+                    status.note(stamp, reason);
                 }
             }
         }
@@ -121,19 +130,66 @@ impl Status {
         if self
             .last_quarantined_start_ms
             .is_none_or(|last| last <= start)
+            && self.last_journal_ms.is_none_or(|detected| detected < start)
         {
             self.last_quarantined_start_ms = Some(start);
             self.last_reason = Some(reason);
         }
     }
 
-    fn isolate(&mut self, dir: &Path, start: u64, reason: &'static str) -> Result<()> {
+    fn note_journal(&mut self, detected: u64, start: Option<u64>) {
+        self.quarantined_windows += 1;
+        self.quarantined_journals += 1;
+        if self.last_journal_ms.is_none_or(|last| last <= detected) {
+            self.last_journal_ms = Some(detected);
+            if self
+                .last_quarantined_start_ms
+                .is_none_or(|last| last <= detected)
+            {
+                self.last_quarantined_start_ms = start;
+                self.last_reason = Some("journal");
+            }
+        }
+    }
+
+    pub(super) fn journal_interrupted(&self, latest: Option<&Snapshot>) -> bool {
+        self.last_journal_ms
+            .is_some_and(|ms| latest.is_none_or(|s| ms >= s.end_ms))
+    }
+
+    fn folder(dir: &Path) -> Result<PathBuf> {
         let folder = dir.join(QUARANTINE);
         fs::create_dir_all(&folder)?;
         ensure!(
             fs::symlink_metadata(&folder)?.is_dir(),
             "Invalid quarantine folder"
         );
+        Ok(folder)
+    }
+
+    pub(super) fn isolate_journal(
+        &mut self,
+        dir: &Path,
+        detected: u64,
+        start: Option<u64>,
+    ) -> Result<()> {
+        let folder = Self::folder(dir)?;
+        // The first block may be unreadable. Persist detection time separately
+        // so an unknown window start remains null after a second restart.
+        let window = start.map_or_else(|| "unknown".to_owned(), |s| s.to_string());
+        let dst = folder.join(format!(
+            "{detected}-journal-{window}-{:032x}",
+            rand::random::<u128>()
+        ));
+        fs::rename(dir.join(CURRENT), dst)?;
+        File::open(&folder)?.sync_all()?;
+        File::open(dir)?.sync_all()?;
+        self.note_journal(detected, start);
+        Ok(())
+    }
+
+    fn isolate(&mut self, dir: &Path, start: u64, reason: &'static str) -> Result<()> {
+        let folder = Self::folder(dir)?;
         let dst = folder.join(format!("{start}-{reason}-{:032x}", rand::random::<u128>()));
         let src = dir.join(start.to_string());
         match fs::rename(&src, &dst) {

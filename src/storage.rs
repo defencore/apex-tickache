@@ -34,6 +34,8 @@ const LEGACY_JOURNAL: &str = "trades.jsonl";
 const BATCH: usize = 8 * 1024;
 const ACTIVE_RANGES: usize = 64;
 const ARCHIVE: &str = "trades.jsonl.gz";
+const REPLAY_ARCHIVE: &str = ".replaying.gz";
+const LATE: &str = ".late";
 const META: &str = "snapshot.json";
 // A complete 500-level replacement can evict 1000 prices and add 1000
 // [price, quantity] pairs. This stays below the live ring's single-frame limit.
@@ -69,16 +71,7 @@ struct Window {
 }
 
 impl Window {
-    fn begin(
-        dir: &Path,
-        start_ms: u64,
-        interval: u64,
-        partial: bool,
-        id: &TradeId,
-        zstd: bool,
-    ) -> Result<Self> {
-        let current = dir.join(CURRENT);
-        fs::create_dir_all(&current)?;
+    fn discard_stale_metadata(current: &Path) -> Result<()> {
         // A crash before the directory rename leaves the journal authoritative.
         for old in [packed::FILE, META] {
             let file = current.join(old);
@@ -86,8 +79,33 @@ impl Window {
                 fs::remove_file(file)?;
             }
         }
+        Ok(())
+    }
+
+    fn begin(
+        dir: &Path,
+        start_ms: u64,
+        interval: u64,
+        partial: bool,
+        id: &TradeId,
+        zstd: bool,
+        replay: bool,
+    ) -> Result<Self> {
+        let current = dir.join(CURRENT);
+        fs::create_dir_all(&current)?;
         let journal = journal::Writer::open(&current, zstd)?;
-        let archive = File::create(current.join(ARCHIVE))?;
+        // A later block can still fail validation. Keep the original archive
+        // and publication metadata intact until every block has been read.
+        let archive = if replay {
+            let scratch = current.join(REPLAY_ARCHIVE);
+            if scratch.try_exists()? {
+                fs::remove_file(&scratch)?;
+            }
+            File::create_new(scratch)?
+        } else {
+            Self::discard_stale_metadata(&current)?;
+            File::create(current.join(ARCHIVE))?
+        };
         Ok(Self {
             missing: Vec::new(),
             stats: Snapshot {
@@ -337,10 +355,13 @@ impl Store {
         starts.sort_unstable();
         let mut snapshots = Vec::with_capacity(starts.len());
         for start_ms in starts {
-            let Some(snapshot) = integrity.load(dir, start_ms, interval, policy)? else {
+            let Some(mut snapshot) = integrity.load(dir, start_ms, interval, policy)? else {
                 continue;
             };
             let path = dir.join(start_ms.to_string());
+            if !snapshot.partial {
+                snapshot.partial = path.join(LATE).try_exists()?;
+            }
             // Crash after the publication rename, before journal cleanup.
             for name in [JOURNAL, LEGACY_JOURNAL] {
                 if path.join(name).try_exists()? {
@@ -371,6 +392,7 @@ impl Store {
             }
             snapshots.push(snapshot);
         }
+        let pending_partial = integrity.journal_interrupted(snapshots.last());
         let mut store = Self {
             stream: config.id(),
             integrity,
@@ -392,12 +414,31 @@ impl Store {
             snapshots,
             active: None,
             opened_ms: now_ms,
-            pending_partial: false,
+            pending_partial,
             line: Vec::with_capacity(256),
             totals: Totals::default(),
             settings: Settings::read()?,
         };
-        store.recover()?;
+        let sealed_cursor = (store.floor_ms, store.last_id);
+        match store.recover() {
+            Err(error) if error.is::<journal::Corrupt>() => {
+                let start = store.current_start_ms();
+                // Reject the whole untrusted window, including any successfully
+                // decoded prefix. Keep only the cursor from published data.
+                store.active = None;
+                if start.is_some() {
+                    fs::remove_file(dir.join(CURRENT).join(REPLAY_ARCHIVE))?;
+                }
+                store.integrity.isolate_journal(dir, now_ms, start)?;
+                tracing::error!(stream = %store.stream, ?start, ?error, "Quarantined active journal");
+                (store.floor_ms, store.last_id) = sealed_cursor;
+                store.pending_partial = true;
+                store.resume = None;
+                store.recent = (policy == IdPolicy::Opaque).then(Recent::default);
+                store.line.clear();
+            }
+            result => result?,
+        }
         store.tick(now_ms)?;
         if history {
             store.restore_legacy_tail()?;
@@ -411,40 +452,68 @@ impl Store {
         Ok(store)
     }
 
-    fn recover(&mut self) -> Result<()> {
-        let valid = journal::recover(&self.dir.join(CURRENT), |line| {
-            self.line.clear();
-            self.line.extend_from_slice(line);
-            let row: Record = if self.line.starts_with(br#"{"resume_after":"#) {
-                #[derive(serde::Deserialize)]
-                struct Resume {
-                    resume_after: TradeKey,
-                    trade: Trade,
-                }
-                ensure!(
-                    self.policy == IdPolicy::Opaque && self.feed == Feed::Trades,
-                    "Invalid recovery marker"
-                );
-                let resume: Resume = serde_json::from_slice(&self.line)?;
-                self.resume = Some(resume.resume_after);
-                self.line.clear();
-                serde_json::to_writer(&mut self.line, &resume.trade)?;
-                self.line.push(b'\n');
-                Record::Trade(resume.trade)
-            } else {
-                serde_json::from_slice(&self.line).context("invalid journal row")?
-            };
-            match &row {
-                Record::Observation(data) => data.validate(self.feed)?,
-                Record::Trade(t) => ensure!(
-                    self.feed.is_trade() && t.id != TradeId::Absent,
-                    "Invalid trade journal"
-                ),
+    fn journal_row(&mut self, line: &[u8]) -> Result<Record> {
+        self.line.clear();
+        self.line.extend_from_slice(line);
+        let row: Record = if self.line.starts_with(br#"{"resume_after":"#) {
+            #[derive(serde::Deserialize)]
+            struct Resume {
+                resume_after: TradeKey,
+                trade: Trade,
             }
-            ensure!(self.record(&row, true)?, "out-of-order journal");
+            ensure!(
+                self.policy == IdPolicy::Opaque && self.feed == Feed::Trades,
+                "Invalid recovery marker"
+            );
+            let resume: Resume = serde_json::from_slice(&self.line)?;
+            self.resume = Some(resume.resume_after);
+            self.line.clear();
+            serde_json::to_writer(&mut self.line, &resume.trade)?;
+            self.line.push(b'\n');
+            Record::Trade(resume.trade)
+        } else {
+            serde_json::from_slice(&self.line).context("invalid journal row")?
+        };
+        match &row {
+            Record::Observation(data) => data.validate(self.feed)?,
+            Record::Trade(t) => ensure!(
+                self.feed.is_trade() && t.id != TradeId::Absent,
+                "Invalid trade journal"
+            ),
+        }
+        if self.policy == IdPolicy::Sequential {
+            ensure!(row.id().number().is_some(), "Expected numeric trade ID");
+        }
+        let start = row.received_ms() / self.interval * self.interval;
+        ensure!(
+            start.checked_add(self.interval).is_some(),
+            "Invalid journal time"
+        );
+        if self.active.is_some() {
+            ensure!(start == self.floor_ms, "multiple intervals in one journal");
+        } else {
+            ensure!(!row.is_book_delta(), "L2 window must start with a snapshot");
+        }
+        Ok(row)
+    }
+
+    fn recover(&mut self) -> Result<()> {
+        let current = self.dir.join(CURRENT);
+        let valid = journal::recover(&current, |line| {
+            let row = self
+                .journal_row(line)
+                .context(journal::Corrupt("invalid journal row"))?;
+            // A writer error here can be ENOSPC or another transient I/O
+            // failure. Never classify it as an error in the source data.
+            ensure!(
+                self.record(&row, true)?,
+                journal::Corrupt("out-of-order journal")
+            );
             Ok(())
         })?;
         if let Some(window) = &mut self.active {
+            fs::rename(current.join(REPLAY_ARCHIVE), current.join(ARCHIVE))?;
+            Window::discard_stale_metadata(&current)?;
             window.journal.recovered = valid;
         }
         Ok(())
@@ -466,10 +535,67 @@ impl Store {
     }
 
     pub fn is_late(&self, row: &Record) -> bool {
-        row.received_ms() < self.floor_ms
+        if row.received_ms() >= self.floor_ms {
+            return false;
+        }
+        if let (Some(recent), Record::Trade(t)) = (&self.recent, row) {
+            let key = t.key();
+            return !recent.older.contains(&key) && !recent.newer.contains(&key);
+        }
+        if self.policy != IdPolicy::Sequential {
+            return true;
+        }
+        let Some(id) = row.id().number() else {
+            return false;
+        };
+        if self.last_id.is_none_or(|last| id > last) {
+            return true;
+        }
+        // A newer trade may already have advanced the cursor past a missing
+        // ID. Only reject a duplicate when its presence is known.
+        let i = self
+            .snapshots
+            .partition_point(|s| s.last_id.number() < Some(id));
+        let window = self
+            .snapshots
+            .get(i)
+            .or_else(|| self.active.as_ref().map(|w| &w.stats));
+        !window.is_some_and(|s| {
+            let (Some(first), Some(last)) = (s.first_id.number(), s.last_id.number()) else {
+                return false;
+            };
+            id == first || id == last || (first < id && id < last && last - first == s.rows - 1)
+        })
+    }
+
+    fn late_index(&self, row: &Record) -> Option<usize> {
+        if !self.is_late(row) {
+            return None;
+        }
+        let start = row.received_ms() / self.interval * self.interval;
+        self.snapshots
+            .binary_search_by_key(&start, |s| s.start_ms)
+            .ok()
+    }
+
+    pub fn late_window(&self, row: &Record) -> Option<&Snapshot> {
+        self.late_index(row).map(|i| &self.snapshots[i])
     }
 
     fn record(&mut self, row: &Record, replay: bool) -> Result<bool> {
+        let start = row.received_ms() / self.interval * self.interval;
+        if start < self.floor_ms {
+            // Never rewrite published bytes or mark the next window on
+            // account of an event from an earlier receipt interval.
+            if !replay
+                && let Some(i) = self.late_index(row)
+                && !self.snapshots[i].partial
+            {
+                crate::files::replace(&self.dir.join(start.to_string()).join(LATE), b"")?;
+                self.snapshots[i].partial = true;
+            }
+            return Ok(false);
+        }
         let next_id = if self.policy == IdPolicy::Sequential {
             let n = row.id().number().context("Expected numeric trade ID")?;
             if self.last_id.is_some_and(|id| n <= id) {
@@ -479,11 +605,6 @@ impl Store {
         } else {
             None
         };
-        let start = row.received_ms() / self.interval * self.interval;
-        if start < self.floor_ms {
-            self.mark_partial();
-            return Ok(false);
-        }
         if let (Some(recent), Record::Trade(trade)) = (&mut self.recent, row)
             && !recent.insert(trade.key())
             // A journal consists of accepted rows. The previous generation
@@ -511,6 +632,7 @@ impl Store {
                 replay || start < self.opened_ms || self.pending_partial,
                 row.id(),
                 self.settings.zstd,
+                replay,
             )?);
             self.floor_ms = start;
         }
@@ -629,12 +751,8 @@ impl Store {
         Ok(())
     }
 
-    pub fn tick(&mut self, now_ms: u64) -> Result<()> {
-        let start = now_ms / self.interval * self.interval;
-        if start > self.floor_ms {
-            self.seal()?;
-            self.floor_ms = start;
-        } else if let Some(window) = &mut self.active {
+    pub fn flush_due(&mut self, now_ms: u64) -> Result<()> {
+        if let Some(window) = &mut self.active {
             window.flush_batch()?;
             window.journal.periodic_sync(self.settings.sync_ms)?;
         }
@@ -652,6 +770,15 @@ impl Store {
             self.resume = None;
         }
         Ok(())
+    }
+
+    pub fn tick(&mut self, now_ms: u64) -> Result<()> {
+        let start = now_ms / self.interval * self.interval;
+        if start > self.floor_ms {
+            self.seal()?;
+            self.floor_ms = start;
+        }
+        self.flush_due(now_ms)
     }
 
     pub fn configure(&mut self, config: &Subscription, now_ms: u64) -> Result<()> {
@@ -733,8 +860,8 @@ impl Store {
 
     // Heavy gzip work is already complete. Serialize only the publication
     // with append, expiry and clear on this stream's writer thread.
-    pub fn commit_repair(&mut self, prepared: repair::Prepared) -> Result<bool> {
-        let new = &prepared.snapshot;
+    pub fn commit_repair(&mut self, mut prepared: repair::Prepared) -> Result<bool> {
+        let new = &mut prepared.snapshot;
         let Ok(index) = self
             .snapshots
             .binary_search_by_key(&new.start_ms, |s| s.start_ms)
@@ -745,6 +872,8 @@ impl Store {
         if old.packed || prepared.base_recovered != old.recovered || new.recovered < old.recovered {
             return Ok(false);
         }
+        // A late receipt may have arrived while this revision was prepared.
+        new.partial |= old.partial;
         let added = new.recovered - old.recovered;
         if added == 0 && self.policy == IdPolicy::Sequential {
             return Ok(false);

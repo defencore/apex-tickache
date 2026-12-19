@@ -180,6 +180,11 @@ async fn verify_stream(service: &Service, stream: &Value) -> Result<()> {
                 live.remove(0);
             }
             if stream["feed"] == "order_book_l2" {
+                if row["kind"] == "snapshot" {
+                    assert_eq!(row["book_mode"], stream["book_mode"]);
+                } else {
+                    assert!(row.get("book_mode").is_none());
+                }
                 if count == 0 {
                     ensure!(
                         row["kind"] == "snapshot",

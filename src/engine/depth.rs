@@ -19,6 +19,7 @@ pub(super) struct Change {
 pub(super) struct Depth {
     depth: usize,
     capacity: usize,
+    finite_seed: bool,
     bids: Side,
     asks: Side,
     synced: bool,
@@ -36,20 +37,32 @@ struct Side {
 struct Frame {
     depth: usize,
     capacity: usize,
+    finite_seed: bool,
     snapshot: bool,
     emit_snapshot: bool,
 }
 
 impl Depth {
+    #[cfg(test)]
     pub(super) fn new(depth: u16, capacity: usize) -> Self {
+        Self::with_reserve(depth, capacity, capacity > usize::from(depth))
+    }
+
+    pub(super) fn with_reserve(depth: u16, capacity: usize, finite_seed: bool) -> Self {
         Self {
             depth: usize::from(depth),
             capacity,
+            finite_seed,
             bids: Side::default(),
             asks: Side::default(),
             synced: false,
             checksum_input: Vec::new(),
         }
+    }
+
+    pub(crate) fn book_price(&self, bid: bool, index: usize) -> Option<&str> {
+        let side = if bid { &self.bids } else { &self.asks };
+        side.levels.get(index).map(|level| level[0].as_str())
     }
 
     pub(super) fn apply(
@@ -71,6 +84,7 @@ impl Depth {
         let frame = Frame {
             depth: self.depth,
             capacity: self.capacity,
+            finite_seed: self.finite_seed,
             snapshot,
             emit_snapshot,
         };
@@ -133,7 +147,7 @@ impl Side {
             // A bridged REST seed may include buffered updates appended
             // after its sorted prefix. Capture the boundary before merging.
             self.edge = input.get(..frame.capacity).and_then(|seed| {
-                (frame.capacity > frame.depth
+                (frame.finite_seed
                     && seed.iter().all(|[_, q]| !zero(q))
                     && seed.windows(2).all(|w| cmp(&w[0][0], &w[1][0]).is_lt()))
                 .then(|| seed[frame.capacity - 1][0].clone())
@@ -222,7 +236,7 @@ impl Side {
                 next.push(level);
             }
         }
-        if truncated && frame.capacity > frame.depth {
+        if truncated && frame.finite_seed {
             self.edge = Some(next[frame.capacity - 1][0].clone());
         }
         delta

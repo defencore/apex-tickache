@@ -5,7 +5,7 @@ use super::{JOURNAL, LEGACY_JOURNAL, MAX_ROW};
 use anyhow::{Context, Result, ensure};
 use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
 use std::{
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, ErrorKind, Read, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -21,12 +21,33 @@ const HEADER: usize = 20;
 // An interruption marker can wrap one full-size row.
 const MAX_BLOCK: usize = MAX_ROW + 1024;
 
+/// Only a proven content error can move a journal out of service. Filesystem
+/// and replay writer failures must leave the authoritative journal in place.
+#[derive(Debug)]
+pub(super) struct Corrupt(pub &'static str);
+
+impl std::fmt::Display for Corrupt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Corrupt {}
+
 fn name(dir: &Path) -> Result<&'static str> {
-    if dir.join(LEGACY_JOURNAL).try_exists()? {
-        ensure!(
-            !dir.join(JOURNAL).try_exists()?,
-            "conflicting active journals"
-        );
+    let exists = |file| -> Result<bool> {
+        match fs::symlink_metadata(dir.join(file)) {
+            Ok(meta) => {
+                ensure!(meta.is_file(), "Invalid active journal path");
+                Ok(true)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    };
+    let binary = exists(JOURNAL)?;
+    if exists(LEGACY_JOURNAL)? {
+        ensure!(!binary, "conflicting active journals");
         Ok(LEGACY_JOURNAL)
     } else {
         Ok(JOURNAL)
@@ -142,12 +163,17 @@ impl Writer {
 fn check_row(line: &[u8]) -> Result<()> {
     ensure!(
         line.len() <= MAX_ROW || line.starts_with(br#"{"resume_after":"#),
-        "oversized journal record"
+        Corrupt("oversized journal record")
     );
     Ok(())
 }
 
 pub(super) fn recover(dir: &Path, mut accept: impl FnMut(&[u8]) -> Result<()>) -> Result<u64> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => ensure!(meta.is_dir(), "Invalid active directory"),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    }
     let name = name(dir)?;
     let file = match OpenOptions::new()
         .read(true)
@@ -171,7 +197,7 @@ pub(super) fn recover(dir: &Path, mut accept: impl FnMut(&[u8]) -> Result<()>) -
                 .by_ref()
                 .take(MAX_BLOCK as u64 + 1)
                 .read_until(b'\n', &mut payload)?;
-            ensure!(size <= MAX_BLOCK, "oversized journal record");
+            ensure!(size <= MAX_BLOCK, Corrupt("oversized journal record"));
             check_row(&payload)?;
             if !payload.ends_with(b"\n") {
                 break;
@@ -187,7 +213,7 @@ pub(super) fn recover(dir: &Path, mut accept: impl FnMut(&[u8]) -> Result<()>) -
         let prefix = available.min(MAGIC.len());
         ensure!(
             header[..prefix] == MAGIC[..prefix] || header[..prefix] == ZSTD[..prefix],
-            "unknown journal format at byte {valid}"
+            Corrupt("unknown journal format")
         );
         if available < HEADER {
             break;
@@ -195,13 +221,13 @@ pub(super) fn recover(dir: &Path, mut accept: impl FnMut(&[u8]) -> Result<()>) -
         let field = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
         ensure!(
             field(16) == crc32fast::hash(&header[..16]),
-            "invalid journal header at byte {valid}"
+            Corrupt("invalid journal header")
         );
         let raw = field(4) as usize;
         let stored = field(8) as usize;
         ensure!(
             stored > 0 && stored <= raw && raw <= MAX_BLOCK,
-            "invalid journal block lengths at byte {valid}"
+            Corrupt("invalid journal block lengths")
         );
         let size = (HEADER + stored) as u64;
         if size > len - valid {
@@ -224,16 +250,18 @@ pub(super) fn recover(dir: &Path, mut accept: impl FnMut(&[u8]) -> Result<()>) -
                 decoder
                     .as_mut()
                     .unwrap()
-                    .decompress_to_buffer(&payload[..stored], &mut decoded[..raw])?
+                    .decompress_to_buffer(&payload[..stored], &mut decoded[..raw])
+                    .context(Corrupt("invalid Zstandard journal block"))?
             } else {
-                decompress_into(&payload[..stored], &mut decoded[..raw])?
+                decompress_into(&payload[..stored], &mut decoded[..raw])
+                    .context(Corrupt("invalid LZ4 journal block"))?
             };
-            ensure!(count == raw, "invalid decoded size at byte {valid}");
+            ensure!(count == raw, Corrupt("invalid journal decoded size"));
             &decoded[..raw]
         };
         ensure!(
             crc32fast::hash(rows) == field(12) && rows.ends_with(b"\n"),
-            "invalid journal block at byte {valid}"
+            Corrupt("invalid journal block checksum or boundary")
         );
         for line in rows.split_inclusive(|b| *b == b'\n') {
             check_row(line)?;

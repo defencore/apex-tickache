@@ -637,6 +637,10 @@ async fn live_subscribe_pause_reload_reconfigure_resume_and_forget() {
     assert_eq!(streams[0]["id"], ID);
     assert_eq!(streams[0]["symbol"], "SOLUSDT");
     assert_eq!(streams[0]["state"], "live");
+    let probe = client.get("/readiness").await;
+    assert_eq!(probe["ready"], true);
+    assert_eq!(probe["streams"][0]["id"], ID);
+    assert_eq!(probe["streams"][0]["reason"], "fresh");
 
     let path = format!("/subscriptions/{ID}");
     let forget = format!("{path}?forget=true");
@@ -648,6 +652,7 @@ async fn live_subscribe_pause_reload_reconfigure_resume_and_forget() {
     let client = Client::open(dir.path()).await;
     let paused = &client.get("/subscriptions").await["subscriptions"][0];
     assert_eq!(paused["state"], "paused");
+    assert_eq!(client.get("/readiness").await["streams"], json!([]));
     assert!(paused["cache_bytes"].as_u64().unwrap() > 0);
     client.subscribe(config.clone(), 409).await;
     client.call(Method::DELETE, &forget, None, 409).await;

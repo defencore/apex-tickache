@@ -21,12 +21,12 @@ pub(super) struct Pressure {
     reason: Mutex<Option<&'static str>>,
 }
 
-fn limit(key: &str) -> Result<u64> {
+fn limit(key: &str, default: u64) -> Result<u64> {
     match env::var(key) {
         Ok(value) => value
             .parse()
             .with_context(|| format!("Invalid byte limit in {key}")),
-        Err(env::VarError::NotPresent) => Ok(0),
+        Err(env::VarError::NotPresent) => Ok(default),
         Err(error) => Err(error).context(format!("Invalid byte limit in {key}")),
     }
 }
@@ -67,8 +67,8 @@ impl Engine {
     ) -> Result<Arc<Self>> {
         crate::storage::Settings::read()?;
         let pressure = Pressure {
-            max_cache_bytes: limit("TICKACHE_MAX_CACHE_BYTES")?,
-            min_free_bytes: limit("TICKACHE_MIN_FREE_BYTES")?,
+            max_cache_bytes: limit("TICKACHE_MAX_CACHE_BYTES", 4 << 30)?,
+            min_free_bytes: limit("TICKACHE_MIN_FREE_BYTES", 1 << 30)?,
             ..Pressure::default()
         };
         if !pressure.configured() {
@@ -202,6 +202,9 @@ mod tests {
         let stop = CancellationToken::new();
         engine.apply_pressure(None, true, &stop).await?;
         assert_eq!(engine.storage_pressure()["reason"], "disk_unavailable");
+        let (ready, status) = engine.readiness().await;
+        assert!(!ready);
+        assert_eq!(status["streams"][0]["reason"], "suspended");
         assert_eq!(engine.status().await[0]["state"], "suspended");
         assert!(engine.healthy());
         // Repeating an already enabled subscription stays idempotent.
@@ -235,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn limits_are_opt_in_and_have_independent_boundaries() {
+    fn explicit_zero_disables_each_limit_independently() {
         let mut p = Pressure::default();
         assert!(!p.configured());
         assert_eq!(p.check(u64::MAX, None, false), None);

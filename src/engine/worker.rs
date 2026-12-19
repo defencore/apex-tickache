@@ -1,6 +1,8 @@
 use super::{book, live};
+mod freshness;
 mod reconcile;
 mod recovery;
+pub(crate) mod rotation;
 
 use crate::{
     metrics::{Latency, quality::Quality},
@@ -114,6 +116,8 @@ struct Health {
 }
 
 struct Stats {
+    fence: rotation::Fence,
+    upstream_pending: Mutex<Option<Box<dyn Fn() -> bool + Send + Sync>>>,
     live: live::Hub,
     sync: book::SyncStats,
     latency: Latency,
@@ -124,6 +128,7 @@ struct Stats {
     replay: Mutex<Option<(Interruption, Vec<Trade>)>>,
     last_received: AtomicU64,
     retries: AtomicU64,
+    watchdog_reconnects: AtomicU64,
     late: AtomicU64,
     health: Mutex<Health>,
     cache: Mutex<Cache>,
@@ -133,6 +138,8 @@ impl Stats {
         let mut cache = Cache::default();
         cache.update(store, 0);
         Self {
+            fence: rotation::Fence::default(),
+            upstream_pending: Mutex::default(),
             live: live::Hub::default(),
             sync: book::SyncStats::default(),
             latency: Latency::default(),
@@ -143,6 +150,7 @@ impl Stats {
             replay: Mutex::default(),
             last_received: AtomicU64::new(0),
             retries: AtomicU64::new(0),
+            watchdog_reconnects: AtomicU64::new(0),
             late: AtomicU64::new(0),
             health: Mutex::new(Health {
                 state: "paused",
@@ -165,6 +173,7 @@ enum Command {
     Integrity(integrity::Report),
     Row(Record),
     Tick(u64),
+    Flush(u64),
     Interrupted,
     Replay(Vec<Trade>),
     LoadNumeric(u64, oneshot::Sender<Result<crate::storage::staged::Load>>),
@@ -207,16 +216,29 @@ impl Sink {
     pub fn started_ms(&self) -> u64 {
         self.started
     }
+    pub(crate) fn book_price(&self, bid: bool, index: usize) -> Option<&str> {
+        self.book.as_ref()?.book_price(bid, index)
+    }
+
     pub fn last_id(&self) -> Option<u64> {
         self.cursor
     }
     /// The initial replay from a venue is history. It must never enter
     /// live timing samples or populate a newly created subscription.
     pub async fn replay(&self, rows: Vec<Trade>) -> Result<()> {
+        let _queue = self.stats.fence.enter();
         self.tx
             .send(Command::Replay(rows))
             .await
             .context("Writer unavailable")
+    }
+
+    pub(crate) fn track_upstream(&self, pending: impl Fn() -> bool + Send + Sync + 'static) {
+        *self.stats.upstream_pending.lock().unwrap() = Some(Box::new(pending));
+    }
+
+    pub(crate) fn connecting(&self) {
+        self.stats.state("connecting", None);
     }
 
     pub fn connected(&self) {
@@ -285,6 +307,7 @@ impl Sink {
             Record::Observation(o) => (o.source_ms, o.event_ms, BookCheck::inspect(&o.data)),
         };
         let age = source_ms.and_then(|ms| arrival.checked_sub(ms));
+        let _queue = self.stats.fence.enter();
         self.tx
             .send(Command::Row(row))
             .await
@@ -307,9 +330,17 @@ impl Sink {
         let stream_id = config.id();
         config.feed = config.wire_feed();
         let mut backoff = 1;
+        let mut cooldown = tokio::time::Instant::now();
         loop {
             let since = Instant::now();
-            let result = adapter.stream(&config, &mut self).await;
+            let stats = self.stats.clone();
+            let feed = self.feed;
+            stats.quality.reset();
+            let result = tokio::select! {
+                result = stats.fence.protect(adapter.stream(&config, &mut self)) => result,
+                result = stats.watch_book(feed, &mut cooldown) => result,
+            };
+            *stats.upstream_pending.lock().unwrap() = None;
             if let Some(book) = &mut self.book {
                 book.disconnected();
                 self.stats
@@ -356,6 +387,17 @@ fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) 
                 new_gap = store.current_gaps() > previous_gaps;
                 if !accepted && store.is_late(&row) {
                     stats.late.fetch_add(1, Relaxed);
+                    if let Some(window) = store.late_window(&row) {
+                        let start = window.start_ms;
+                        let mut cache = stats.cache.lock().unwrap();
+                        if let Ok(i) = cache.snapshots.binary_search_by_key(&start, |s| s.start_ms)
+                            && !cache.snapshots[i].partial
+                        {
+                            cache.snapshots[i].partial = true;
+                            drop(cache);
+                            stats.live.snapshot(start, true);
+                        }
+                    }
                 }
                 if !replay.is_empty()
                     && let Some((_, checks)) = store.active_checks()
@@ -375,6 +417,7 @@ fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) 
                 }
             }
             Command::Tick(now) => store.tick(now)?,
+            Command::Flush(now) => store.flush_due(now)?,
             Command::Integrity(report) => {
                 store.checked(report);
                 stats.cache.lock().unwrap().update(&store, peak);
@@ -582,16 +625,28 @@ impl Worker {
                 let _ = done.send(result);
             })?;
         let timer = tx.clone();
+        let producer = stats.clone();
         let clock = tokio::spawn(async move {
             loop {
                 // Allow in-flight decoding to finish. Insert ticks into the
                 // same FIFO as trades so backlogs drain before rotation.
                 sleep(Duration::from_millis(1050 - now_ms() % 1000)).await;
-                if timer
-                    .send(Command::Tick(now_ms().saturating_sub(50)))
-                    .await
-                    .is_err()
-                {
+                // Sample the cutoff before observing the producer. Frames
+                // starting after this check belong beyond that cutoff.
+                let cutoff = now_ms().saturating_sub(50);
+                // Check in delivery order, from shared producer to queue.
+                let upstream = producer
+                    .upstream_pending
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|busy| busy());
+                let command = if upstream || producer.fence.busy() {
+                    Command::Flush(cutoff)
+                } else {
+                    Command::Tick(cutoff)
+                };
+                if timer.send(command).await.is_err() {
                     break;
                 }
             }
@@ -618,7 +673,6 @@ impl Worker {
         self.enabled = true;
         self.stats.state("connecting", None);
         self.stats.sync.invalidate(None);
-        self.stats.quality.reset();
         let policy = self.config.feed.policy(&*adapter);
         if policy == IdPolicy::Sequential {
             self.recovery = Some(tokio::spawn(recovery::run(
@@ -671,6 +725,7 @@ impl Worker {
         *self.stats.recovery.lock().unwrap() = recovery::Status::default();
         self.restored_id = None;
         *self.stats.replay.lock().unwrap() = None;
+        *self.stats.upstream_pending.lock().unwrap() = None;
         self.stats.state("paused", None);
     }
     pub async fn control(&self, command: Control) -> Result<()> {
@@ -749,6 +804,7 @@ impl Worker {
             let h = self.stats.health.lock().unwrap();
             (h.state, h.error.clone())
         };
+        let freshness = self.freshness(state);
         let quality = self
             .stats
             .quality
@@ -761,7 +817,7 @@ impl Worker {
             "id":self.config.id(),"state":state,"last_error":last_error,
             "storage":cache.storage,
             "integrity":cache.integrity,
-            "quality":quality,"recovery":recovery,"recovery_mode":self.recovery_mode,"recovered":cache.recovered,
+            "freshness":freshness,"quality":quality,"recovery":recovery,"recovery_mode":self.recovery_mode,"recovered":cache.recovered,
             "last_received_ms":(received>0).then_some(received),
             "received":self.stats.latency.samples(),"receive_p999_ms":self.stats.latency.p999_ms(),
             (if self.config.feed.is_trade() { "trade_age_p999_ms" } else { "source_age_p999_ms" }):self.stats.age.p999_ms().map(|n| n as u64),
@@ -774,7 +830,12 @@ impl Worker {
             value["book_mode"] = json!(options.mode);
         }
         if self.config.feed == Feed::OrderBookL2 {
-            value["book_sync"] = self.stats.sync.report(state);
+            let sync_state = if state == "live" && !freshness.ready && self.stats.sync.synced() {
+                "stale"
+            } else {
+                state
+            };
+            value["book_sync"] = self.stats.sync.report(sync_state);
         }
         let allocation = *self.allocation.borrow();
         value["storage"]["allocated_bytes"] = json!(allocation.allocated_bytes);
@@ -865,6 +926,50 @@ mod tests {
         assert_eq!(cache.snapshots[0].start_ms, first.start_ms);
         assert_eq!(cache.bytes, first.bytes);
         assert_eq!(cache.gaps, first.gaps);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_receipt_revises_the_published_coverage_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = Subscription {
+            exchange: "binance".into(),
+            market: Market::Futures,
+            symbol: "SOLUSDT".into(),
+            feed: Feed::Trades,
+            interval_minutes: 1,
+            retention_hours: 48,
+            depth: None,
+            update_ms: None,
+        };
+        let rows = recorded_trades();
+        let start = rows[0].received_ms / config.interval_ms() * config.interval_ms();
+        let mut store = Store::open(dir.path(), &config, start, IdPolicy::Sequential)?;
+        assert!(store.append(&rows[0])?);
+        store.tick(start + config.interval_ms())?;
+        let original = &store.snapshots()[0];
+        assert!(!original.partial);
+        let digest = original.sha256.clone();
+        let stats = Arc::new(Stats::new(&store));
+        let mut reader = stats.live.subscribe(None).unwrap();
+        let (tx, rx) = mpsc::channel(3);
+        for row in &rows[..3] {
+            tx.send(Command::Row(Record::Trade(row.clone())))
+                .await
+                .unwrap();
+        }
+        drop(tx);
+        let writer = stats.clone();
+        tokio::task::spawn_blocking(move || write_loop(store, rx, &writer)).await??;
+        stats.live.close();
+        let event: Value = serde_json::from_slice(&reader.next().await.unwrap().unwrap().bytes)?;
+        assert_eq!(event["change"], "revised");
+        assert_eq!(event["start_ms"], start);
+        assert!(reader.next().await.unwrap().is_none());
+        assert_eq!(stats.late.load(Relaxed), 2);
+        let cache = stats.cache.lock().unwrap();
+        assert!(cache.snapshots[0].partial);
+        assert_eq!(cache.snapshots[0].sha256, digest);
         Ok(())
     }
 

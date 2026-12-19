@@ -132,6 +132,7 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
         )
         .route("/pairs", get(pairs))
         .route("/status", get(status))
+        .route("/readiness", get(readiness))
         .route("/subscriptions", get(subscriptions).post(subscribe))
         .route("/subscriptions/{id}", delete(pause))
         .route("/subscriptions/{id}/live", get(live::connect))
@@ -234,6 +235,18 @@ async fn pairs(State(app): State<App>, Query(q): Query<Catalog>) -> Result<Json<
         .await?;
     Ok(Json(json!({"symbols":symbols})))
 }
+async fn readiness(State(app): State<App>) -> (StatusCode, Json<Value>) {
+    let (ready, report) = app.engine.readiness().await;
+    (
+        if ready {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        Json(report),
+    )
+}
+
 async fn status(State(app): State<App>, Extension(role): Extension<Role>) -> Json<Value> {
     let subscriptions = app.engine.status().await;
     let mut v = if app.host.has_changed().is_err() {

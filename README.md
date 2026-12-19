@@ -111,16 +111,23 @@ The API publishes the recorder's supported choices under `books[exchange][market
 | Bybit | 5, 10, 20, 50, 100, 200 | 50, 200 | Incremental | Native |
 | OKX | 5 | 400 | Incremental | Native |
 | Bitget | 5 | 50, 200 | Incremental | Native |
-| Gate.io | 5, 10, 20, 50, 100 plus 1 on Futures | Same as snapshots | Snapshot differences | Native |
-| HTX | 5, 10, 20 / 5, 20, 150 | Same as snapshots | Snapshot differences | Native |
-| BingX | 5, 10, 20, 50, 100 | Same as snapshots | Snapshot differences | Derived |
-| Hyperliquid | 5, 10, 20 | Same as snapshots | Snapshot differences | Derived |
-| KuCoin | 5, 50 | Same as snapshots | Snapshot differences | Derived |
-| MEXC | 5, 10, 20 / 5, 10, 20, 50, 200 | Same as snapshots | Snapshot differences | Derived |
+| Gate.io | 5, 10, 20, 50, 100 plus 1 on Futures | Same as snapshots | Incremental, except Spot at 1,000 ms | Native |
+| HTX | 5, 10, 20 / 5, 20, 150 | Same as snapshots | Incremental | Native |
+| BingX | 5, 10, 20, 50, 100 | Same as snapshots | Incremental / Snapshot differences | Native |
+| Hyperliquid | 5, 10, 20 | Same as snapshots | Incremental without sequence IDs | Native |
+| KuCoin | 5, 50 | 5, 50, 100, 200, 500 | Incremental | Native |
+| MEXC | 5, 10, 20 / 5, 10, 20, 50, 200 | 5, 10, 20, 50, 100, 200, 500 | Incremental | Native / Derived |
 
-A single list applies to both markets. Binance Spot accepts 100 or 1,000 ms and USDⓈ-M accepts 100, 250 or 500 ms. Gate.io Spot accepts 100 or 1,000 ms. Other channels set their cadence upstream. The API returns the effective settings, `book_mode` and stream ID in `GET /api/v1/subscriptions`. Non-default options append `-d{depth}` and then `-u{update_ms}` to the ID. Different settings can run concurrently.
+A single list applies to both markets. Binance Spot accepts 100 or 1,000 ms and USDⓈ-M accepts 100, 250 or 500 ms. Gate.io Spot accepts 100 or 1,000 ms. Its 1,000 ms L2 option compares samples, as indicated by `snapshot_diff_update_ms`. Other channels set their cadence upstream. The API returns the effective settings, `book_mode` and stream ID in `GET /api/v1/subscriptions`. Non-default options append `-d{depth}` and then `-u{update_ms}` to the ID. Different settings can run concurrently.
 
-In `incremental` mode, Binance joins a 1,000-level REST seed to buffered WebSocket ranges. The recorder checks Spot update ranges and the Futures previous update ID. Bybit uses the channel update ID, OKX links previous sequence IDs, and Bitget checks previous sequence IDs with an initial overlap allowance. On a failed check the recorder discards the untrusted state and reconnects. The first accepted replacement book has `gap: true` and the affected window is partial. In `snapshot_diff` mode the recorder compares successive complete samples. It cannot observe changes between samples. A `derived` quote uses the best prices and sizes in the same kind of sample. A `native` quote uses a dedicated exchange channel.
+Each new L2 snapshot records `book_mode` for the following sequence of deltas. Older checkpoints may omit the field. Preserve that distinction when reading archives across an upgrade. The available continuity checks for `incremental` mode depend on the venue.
+
+- Binance and MEXC join a 1,000-level REST seed with WebSocket update ranges. Binance checks the previous update ID on USDⓈ-M. During a cold start Binance allows two simultaneous joins per market and shares the REST request budget with trade recovery.
+- Bybit uses the channel update ID. OKX links previous sequence IDs. Bitget also checks previous sequence IDs with an initial overlap allowance.
+- Gate.io and KuCoin seed the book on the socket and check update ranges. HTX Spot links the previous sequence number. HTX Futures checks increasing versions. BingX Spot starts with the full book and checks consecutive updates.
+- Hyperliquid applies indexed removals against the previous book before inserting or replacing prices. The public [L2 channel](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions) has no sequence IDs. Structural and time checks cannot detect every missing update.
+
+On a failed check the recorder discards the untrusted state and reconnects. The first accepted replacement book has `gap: true` and the affected window is partial. In `snapshot_diff` mode the recorder compares successive complete samples. It cannot observe changes between samples. A `derived` quote uses the best prices and sizes in the same kind of sample. A `native` quote uses a dedicated exchange channel.
 
 #### Replay L2 in a consumer
 
@@ -131,7 +138,7 @@ In `incremental` mode, Binance joins a 1,000-level REST seed to buffered WebSock
 
 Snapshot reasons are `sync` for initialization, `resync` for a restart or reconnect with previous data, `reset` for a new upstream snapshot, `window` for rotation and `checkpoint` for a periodic or reader-requested snapshot. A running book gets a checkpoint on the next update after 60 seconds. Connecting to `/live` without `after` requests an earlier checkpoint and waits for a snapshot as the first L2 record. Requests coalesce, with a one-second minimum between reader-triggered checkpoints. Resume with `after` only when you also have the matching book state. The live envelope `type: "snapshot"` announces a file. Only a `type: "record"` envelope contains book levels.
 
-Use `book_sync.sync_state`, `sequence_gaps`, `resync_count` and `checksum_errors` to monitor L2. Checksum verification applies only to feeds supplying a usable checksum. The current incremental adapters use update and sequence IDs. Trade ID gap counts and trade backfills are separate.
+Use `book_sync.sync_state`, `sequence_gaps`, `resync_count` and `checksum_errors` to monitor L2. Checksum verification applies only to feeds supplying a usable checksum. Trade ID gap counts and trade backfills are separate.
 
 ### Browse data schemas
 
@@ -218,6 +225,7 @@ tickache_api --output SOLUSDT.ndjson.gz "$API/subscriptions/$ID/download" &&
 | `GET /exchanges` | List registered adapters, feeds, book sources, depths and cadences |
 | `GET /pairs?exchange=binance&market=spot` | List tradable pairs for Spot or Futures |
 | `GET /status` | Read CPU, RAM, disk space, [storage limits](#storage-limits), latency and per-stream state |
+| `GET /readiness` | Check [stream readiness](#stream-readiness) by ID. Paused streams are excluded. |
 | `GET /subscriptions` | List all streams, including paused and suspended ones, with timing and write metrics |
 | `POST /subscriptions` | Create or resume a stream, or update a paused stream |
 | `DELETE /subscriptions/{id}` | Pause collection and retain the cache |
@@ -276,7 +284,7 @@ Read `application/x-ndjson` one complete UTF-8 line at a time. A single HTTP chu
 | `record` | Apply `data` provisionally to `window_start_ms`. It has the same row schema as a downloaded record. The writer has accepted it and may still have it in memory. |
 | `snapshot` | Refresh the manifest for `start_ms`. The `change` is `sealed` for a new window or `revised` after a repair or metadata update. Recovered rows arrive through snapshots. |
 | `interrupted` | Mark coverage uncertain and check the stream's state and [recovery mode](#automatic-trade-recovery). |
-| `heartbeat` | The HTTP connection is open. During idle periods expect one about every 15 seconds. Check `/status` for exchange freshness. |
+| `heartbeat` | The HTTP connection is open. During idle periods expect one about every 15 seconds. Check `/readiness` for exchange freshness. |
 | `reset` | A reader fell behind (`lagged`) or the cache was cleared (`cleared`). Discard the cursor, reconnect at the live edge and reconcile retained snapshots. |
 
 Persist each cursor **after** processing its event. A cursor belongs to one stream generation. Treat it as opaque and keep it separate from exchange IDs. After a disconnect, set `CURSOR` to the last committed value and resume **after** it.
@@ -330,6 +338,7 @@ tickache_api --header "If-Match: \"$SHA256\"" --output "$FILE.part" \
 - Live rows use **local receipt time in UTC**. A trade received at 12:14:59.999 belongs to the 12:00–12:15 window. At 12:15:00.000 the next one begins. Publication follows compression finalization and a filesystem sync. A timer closes idle windows. Empty windows produce no file.
 - Retention is rolling. A window expires when its end is at or before the cutoff. At 48 hours and 15 minutes this gives up to 192 sealed windows plus the current one. Subscribing starts collection now and does not fetch 48 hours of history.
 - Rows are UTF-8 JSON Lines in gzip. Binance trade rows follow increasing trade IDs, including later repairs. Other live records retain capture order. Historical fills are inserted before the first observed trade after an interruption. Bulk downloads concatenate gzip members. Use a multi-member decoder such as `gzip -dc`, Python's `gzip.open`, or Rust's `MultiGzDecoder`. There is no HTTP content encoding.
+- The rotation timer defers closure during decoding and writer backpressure. If a receipt still reaches the writer after its window closed, `late_rows` increases. A retained archive is marked `partial` and a change to that flag emits a `revised` notification. Its gzip bytes and SHA-256 stay unchanged. Re-read coverage metadata even when a digest matches.
 - Treat `partial` as a coverage warning for a mid-window start, interruption, recovery or detected gap. Only Binance trade feeds track skipped numeric IDs in `gaps`. These may include exchange exclusions. For other exchanges the counter stays at zero and sequence coverage is unknown. Empty intervals can also mean no activity. Inspect the time grid independently. A clean flag alone cannot establish completeness.
 - For a Binance Vision merge, match exchange, market, symbol and feed. Normalize units, deduplicate by trade ID and filter by `trade_ms` after decoding. A trade may arrive after its exchange-time window has closed. Include later receive windows, especially after reconnects, and reconcile with the official archive when available. Keep raw and aggregate IDs separate.
 
@@ -388,10 +397,10 @@ Prices and quantities retain decimal strings. OKX, Gate.io, HTX, KuCoin and MEXC
 | `TICKACHE_BIND` | `127.0.0.1:8787` | HTTP listener |
 | `TICKACHE_DATA_DIR` | `./data` | Token, subscriptions, process lock, journals and snapshots |
 | `TICKACHE_ORIGINS` | Empty for the standalone binary | Additional exact browser origins separated by commas, without paths or trailing slashes. The supplied systemd unit includes `https://apex.tickache.defencore.com`. |
-| `TICKACHE_MAX_CACHE_BYTES` | `0` (disabled) | Suspend capture when the combined cache reaches this many bytes |
-| `TICKACHE_MIN_FREE_BYTES` | `0` (disabled) | Suspend capture when free bytes on the data volume reach or fall below this reserve, or cannot be measured |
+| `TICKACHE_MAX_CACHE_BYTES` | `4294967296` (4 GiB) | Suspend capture when the combined cache reaches this many bytes. Set to `0` to disable. |
+| `TICKACHE_MIN_FREE_BYTES` | `1073741824` (1 GiB) | Suspend capture when free bytes on the data volume reach or fall below this reserve, or cannot be measured. Set to `0` to disable. |
 
-Use an executable built for the VPS operating system and architecture. The included unit gives the process a private state directory, automatic recovery on failures and a 30-second systemd watchdog.
+Use an executable built for the VPS operating system and architecture. The included unit gives the process a private state directory, automatic recovery on failures and a 30-second systemd watchdog. It enables compact snapshots and Zstandard journals. Review [storage limits](#storage-limits) before upgrading an existing recorder. A cache already over either threshold can start suspended.
 
 ```sh
 sudo install -m 0755 target/release/apex-tickache /usr/local/bin/apex-tickache
@@ -447,11 +456,33 @@ curl -i -X OPTIONS http://127.0.0.1:8787/api/v1/status \
 
 ## Operations and performance
 
+Before sizing a VPS, follow the [soak test procedure](docs/soak.md) and compare the [compression measurements on real market data](docs/storage-comparison.md) with your workload.
+
 The async runtime uses two worker threads. Each saved subscription has an independent disk writer and a bounded queue. It holds 2,048 messages by default, 128 at depths 20–99 and 32 at depths of 100 or more. Status exposes `queue_capacity` and `queue_depth`. A full queue slows the producer. Process CPU counts 100% per occupied logical core. Host CPU is measured across cores.
 
 On Bitget, Gate.io, MEXC and Bybit, Mark Price and Open Interest on the same instrument share a ticker source. The first reader starts the connection or polling loop and the last reader releases it. Each subscriber receives the original timestamps and has an independent 32-update buffer. A reader that falls behind reconnects and reports the interruption. Pausing one stream leaves the other running.
 
 Each adapter checks socket or HTTP timeouts. The supervisor reconnects with exponential backoff and jitter up to about a minute. An exchange outage appears as `retrying` in status. Local health checks monitor the runtime, control plane and writer heartbeats. Under systemd, a local stall or failed writer withholds watchdog notifications so the manager can restart the process. Investigate repeated failures, especially disk exhaustion, before restarting again.
+
+### Stream readiness
+
+Use `GET /healthz` for local process and writer health. To decide whether to consume a live feed, query `GET /api/v1/readiness` with a reader or administrator token. The API tab offers **Stream readiness** with a copyable curl command. The [shell helper](#use-the-api) keeps the JSON body on HTTP 503.
+
+```sh
+tickache_api "$API/readiness"
+```
+
+HTTP 200 means every enabled stream is ready and storage permits capture. An empty set also passes this check. HTTP 503 means at least one stream is unready or storage has suspended capture. Read `streams` in both responses. Look up every required `id` and check its `ready` flag. Paused streams are absent.
+
+Each entry reports `reason`, `receive_age_ms`, `source_age_ms` and `watchdog_reconnects`. The same fields appear under `freshness` on each subscription in `/status` and `/subscriptions`. Open **Performance and data quality** to see readiness and the watchdog count. Missing timestamps produce null ages.
+
+- A stream needs a healthy writer, a live connection and its first record. L2 also requires a synchronized book. A stale L2 book has `book_sync.sync_state` set to `stale`. Wait for a fresh synchronized book before using it.
+- A receipt age of 30 seconds or more is `idle`. A recent receipt with an exchange timestamp at least 30 seconds old is `stale_source`. Mark price and open interest use 120 seconds for both checks. Either timestamp more than one second ahead of the server triggers `clock_skew`.
+- `receipt_only` means the receipt is recent and the exchange timestamp is unavailable. A healthy, connected liquidation feed remains ready with `waiting` during quiet periods, including before the first event.
+
+The book watchdog checks order books, L2 and best quotes every two seconds. After at least 15 continuous seconds of `idle`, `stale_source`, `waiting` or `syncing`, it can reconnect the stream. It allows one such reconnect per stream every five minutes. Quiet trade and liquidation feeds do not trigger this watchdog.
+
+Readiness describes the current feed. Check the snapshot manifest, partial flags and [integrity](#integrity-and-quarantine) separately when reconciling historical data.
 
 ### Writes and recovery
 
@@ -459,13 +490,13 @@ The writer batches records up to 8 KiB or roughly one second. Larger records for
 
 In a local release build, replaying 8,829 recorded Binance Futures SOLUSDT aggregate trades across five 15-minute windows reduced journal output from 1,723,937 to 459,330 bytes. The gzip files were byte-identical at 250,699 bytes total. Combined journal and archive output fell 64%. These are logical file sizes for one capture. Physical disk writes depend on the filesystem, and savings vary with feed type and activity.
 
-A graceful stop syncs the journal. A crash can lose queued or unsynced records. On restart the writer replays complete blocks and trims an incomplete final block. A checksum failure or malformed complete record in an **active** journal stops startup for inspection. Existing `current/trades.jsonl` journals keep their original format until the window closes.
+A graceful stop syncs the journal. A crash can lose queued or unsynced records. On restart the writer replays complete blocks and trims an incomplete final block. A corrupt complete block or record triggers [journal quarantine](#integrity-and-quarantine). Existing `current/trades.jsonl` journals keep their original format until the window closes.
 
-| Environment variable | Default | Effect |
+| Environment variable | Standalone default | Effect |
 | --- | --- | --- |
 | `TICKACHE_JOURNAL_SYNC_MS` | `5000` | Sync dirty journals on writer ticks after this interval. Accepts 1000–3600000 ms, or 0 to disable periodic sync. Publication, staging and shutdown still force sync. |
-| `TICKACHE_JOURNAL_CODEC` | `lz4` | Use `lz4` for low CPU overhead or `zstd` for Zstandard level 1. One open journal can contain both block types across a restart. |
-| `TICKACHE_COMPACT_SNAPSHOTS` | `0` | Set to `1` to pack eligible new windows into one file and save small-file allocation overhead. |
+| `TICKACHE_JOURNAL_CODEC` | `lz4` | Use `lz4` for low CPU overhead or `zstd` for Zstandard level 1. The systemd unit selects `zstd`. One open journal can contain both block types across a restart. |
+| `TICKACHE_COMPACT_SNAPSHOTS` | `0` | Set to `1` to pack eligible new windows into one file and save small-file allocation overhead. The systemd unit selects `1`. |
 
 Writer ticks run roughly once per second. The sync interval is a target. A stalled disk or a backlog can delay it. A live event remains provisional until its window is published and reconciled.
 
@@ -481,11 +512,13 @@ The writer validates the index and file size of each closed window at startup. A
 
 When the service finds a damaged closed window, it withdraws that window and isolates the folder under `streams/<id>/.quarantine/`. Check `integrity.quarantined_windows`, `last_quarantined_start_ms`, `last_reason`, `verified_windows`, `last_verified_start_ms` and `check_errors` for each stream. A failed check due to a temporary I/O error is retried on a later pass. A window can disappear from the manifest, so consumers should reconcile their saved copies and coverage. Numeric gap counts alone cannot establish complete history.
 
+During startup, a corrupt active journal is isolated in the same directory. The writer discards the entire untrusted window from replay, restores the last published cursor and marks the next window partial. A failure to preserve the journal still stops recovery. `integrity.quarantined_journals` is included in `quarantined_windows`. If `last_reason` is `journal`, `last_quarantined_start_ms` can be null when the start could not be decoded.
+
 **Quarantined files survive retention and cache clears.** Keep the evidence until you have inspected the damage and recovered any required copies. Monitor free disk space, especially on a small volume.
 
 ### Storage limits
 
-Both limits are optional. Set either or both as whole bytes in the [service environment](#deploy-on-linux). The service checks before starting capture and roughly every two seconds afterward. Allow room for rebuilding open archives at startup, queued writes, temporary files and repairs. Usage can exceed the thresholds between checks.
+The default limits are 4 GiB for the combined logical cache and a 1 GiB free-space reserve on the data volume. Set each limit as whole bytes in the [service environment](#deploy-on-linux). Zero disables that limit independently. The service checks before starting capture and roughly every two seconds afterward. Allow room for rebuilding open archives at startup, queued writes, temporary files and repairs. Usage can exceed the thresholds between checks.
 
 When a limit trips, enabled streams enter `suspended`. The service drains their queues and syncs their journals. Downloads and normal retention continue. New and resumed subscriptions return HTTP 409. Existing enabled streams resume automatically once cache usage is at most 95% of the configured maximum and free space is at least 105% of the configured reserve, considering only enabled limits. Manually paused streams stay paused. A suspension can leave gaps beyond the available [trade recovery](#automatic-trade-recovery).
 
@@ -556,6 +589,8 @@ cargo test --release --locked --bin apex-tickache -- --ignored --test-threads=1
 ```
 
 Offline tests use [recorded production data](tests/data/README.md). Network tests use temporary data directories and need access to the public endpoints. The service tests also bind private loopback listeners. The `live_public_` checks exercise standard feeds on both markets. The `live_depth_` checks cover selectable snapshots, L2 and best quotes, including a private recorder restart. Liquidation archives are checked only when events arrive. Replace `live_public_` with a single test name such as `live_public_gate` to isolate one exchange.
+
+A separate 78-second macOS arm64 check used a single release process with Zstd, compact snapshots and the default disk limits. The 12 subscriptions covered Binance, Bybit, Gate.io, HTX, KuCoin and MEXC, including L2 projections up to 500 levels. Across 43,315 records, local p99.9 was 0.330 ms overall and up to 1.257 ms per stream. Peak sampled process memory was 33.8 MiB and CPU was 4.03% of one logical core. All 39 readiness checks passed. Twelve closed downloads passed SHA-256 and row-count checks. This short run does not establish sustained VPS performance or exchange delivery latency.
 
 A 62-second release check on macOS used 12 BTCUSDT streams across Binance and Bybit, four live readers and 12 verified archive downloads. With compact snapshots and LZ4 journals, 3,811 records reached the queues at a local p99.9 of 0.068 ms. Peak sampled process memory was 29.3 MiB and the largest observed queue depth was 73 out of 2,048. This run measured local admission under that particular workload.
 

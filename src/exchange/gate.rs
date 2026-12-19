@@ -168,6 +168,13 @@ pub struct Gate {
 }
 
 impl Gate {
+    fn endpoint(market: Market) -> (&'static str, &'static str) {
+        match market {
+            Market::Spot => ("wss://api.gateio.ws/ws/v4/", "spot"),
+            Market::Futures => ("wss://fx-ws.gateio.ws/v4/ws/usdt", "futures"),
+        }
+    }
+
     pub fn new() -> Result<Self> {
         Ok(Self {
             client: Client::new()?,
@@ -356,13 +363,11 @@ impl SocketStream for Gate {
         next: &Mutex<Instant>,
         mut output: Output<'_>,
     ) -> Result<()> {
-        let (url, market) = match config.market {
-            Market::Spot => ("wss://api.gateio.ws/ws/v4/", "spot"),
-            Market::Futures => ("wss://fx-ws.gateio.ws/v4/ws/usdt", "futures"),
-        };
+        let (url, market) = Self::endpoint(config.market);
         let channel = match config.feed {
             Feed::Trades => "trades",
             Feed::OrderBook => "order_book",
+            Feed::OrderBookL2 => "obu",
             Feed::BookTicker => "book_ticker",
             Feed::MarkPrice | Feed::OpenInterest => "tickers",
             Feed::Liquidations => "public_liquidates",
@@ -370,7 +375,15 @@ impl SocketStream for Gate {
         };
         let channel = format!("{market}.{channel}");
         let pong = format!("{market}.pong");
-        let payload = if config.feed == Feed::OrderBook {
+        let mut depth = (config.feed == Feed::OrderBookL2)
+            .then(|| observations::Depth::new(&pair, config.market));
+        let payload = if let Some(book) = &depth {
+            ensure!(
+                config.update_ms.unwrap_or(100) == 100,
+                "Unsupported Gate L2 interval"
+            );
+            json!([book.stream])
+        } else if config.feed == Feed::OrderBook {
             let interval = match config.market {
                 Market::Spot => format!("{}ms", config.update_ms.unwrap_or(100)),
                 Market::Futures => "0".into(),
@@ -389,11 +402,12 @@ impl SocketStream for Gate {
         });
         socket.send(subscribe.to_string()).await?;
         let mut connected = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let (text, received, received_ms) = if !connected {
-                timeout(Duration::from_secs(10), socket.receive())
+                tokio::time::timeout_at(deadline, socket.receive())
                     .await
-                    .context("Gate subscription timed out")??
+                    .context("Gate subscription or initial snapshot timed out")??
             } else {
                 match timeout(Duration::from_secs(20), socket.receive()).await {
                     Ok(frame) => frame?,
@@ -426,8 +440,23 @@ impl SocketStream for Gate {
                     serde_json::from_str::<Ack<'_>>(result)?.status == "success",
                     "Gate subscription rejected"
                 );
-                output.connected();
-                connected = true;
+                if depth.is_none() {
+                    output.connected();
+                    connected = true;
+                }
+                continue;
+            }
+            if let Some(book) = &mut depth {
+                ensure!(packet.event == "update", "Unexpected Gate depth event");
+                let Output::Direct(sink) = &mut output else {
+                    bail!("Unexpected shared Gate depth stream");
+                };
+                let (snapshot, row) = book.apply(result, epoch_ms(packet.time_ms)?, received_ms)?;
+                sink.l2(snapshot, row, None, received).await?;
+                if !connected {
+                    sink.connected();
+                    connected = true;
+                }
                 continue;
             }
             ensure!(connected, "Gate update before subscription acknowledgement");
@@ -484,6 +513,57 @@ impl SocketStream for Gate {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "Withholds one real Gate Spot and Futures order book delta from a second cursor"]
+async fn live_gate_l2_continuity() -> Result<()> {
+    use crate::engine::BookFault;
+    for market in [Market::Spot, Market::Futures] {
+        let (url, name) = Gate::endpoint(market);
+        let mut socket = Socket::connect_with_header(url, DECIMAL, "1").await?;
+        let mut current = observations::Depth::new("BTC_USDT", market);
+        let mut behind = observations::Depth::new("BTC_USDT", market);
+        let channel = format!("{name}.obu");
+        let subscribe = json!({
+            "time": now_ms()/1000, "channel": channel,
+            "event": "subscribe", "payload": [current.stream]
+        });
+        socket.send(subscribe.to_string()).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut skipped = false;
+        loop {
+            let (text, _, received_ms) =
+                tokio::time::timeout_at(deadline, socket.receive()).await??;
+            let packet: Packet<'_> = serde_json::from_str(&text)?;
+            ensure!(
+                packet.error.is_none() && packet.channel == channel,
+                "Gate subscription failed"
+            );
+            if packet.event == "subscribe" {
+                continue;
+            }
+            ensure!(packet.event == "update", "Unexpected Gate depth event");
+            let result = packet.result.context("Missing Gate result")?.get();
+            let event_ms = epoch_ms(packet.time_ms)?;
+            let (snapshot, _) = current.apply(result, event_ms, received_ms)?;
+            if snapshot {
+                behind.apply(result, event_ms, received_ms)?;
+                skipped = false;
+            } else if skipped {
+                let error = behind
+                    .apply(result, event_ms, received_ms)
+                    .err()
+                    .context("Gate accepted a gap")?;
+                assert!(matches!(error.downcast_ref(), Some(BookFault::Sequence)));
+                break;
+            } else {
+                skipped = true;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

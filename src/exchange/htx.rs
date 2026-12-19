@@ -1,5 +1,7 @@
 //! HTX spot and USDT swaps use different wire symbols, trade identifiers,
 //! heartbeat envelopes and native ordering for the same market channels.
+mod depth;
+
 use super::common::{
     Catalog, Client, Instruments, Pairs, Socket, decimal, deserialize_ms, epoch_ms, pace,
 };
@@ -246,6 +248,7 @@ struct Frame<'a> {
     ts: Option<&'a RawValue>,
     status: Option<&'a str>,
     subbed: Option<&'a str>,
+    rep: Option<&'a str>,
     topic: Option<&'a str>,
     ch: Option<&'a str>,
     #[serde(rename = "err-code")]
@@ -427,6 +430,10 @@ impl Exchange for Htx {
 
     async fn stream(&self, cfg: &Subscription, sink: &mut Sink) -> Result<()> {
         let wire = self.native(cfg).await?;
+        if cfg.feed == Feed::OrderBookL2 {
+            pace(&self.next_connect, Duration::from_millis(350)).await;
+            return depth::stream(cfg, &wire, sink).await;
+        }
         let (url, topic) = match (cfg.market, cfg.feed) {
             (Market::Spot, Feed::Trades) => (SPOT_WS, format!("market.{wire}.trade.detail")),
             (Market::Futures, Feed::Trades) => (SWAP_WS, format!("market.{wire}.trade.detail")),

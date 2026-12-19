@@ -32,7 +32,7 @@ paths:
     get:
       operationId: health
       summary: Probe service and writer health
-      description: A reconnecting exchange can coexist with a healthy service. Inspect /api/v1/status for feed errors.
+      description: A reconnecting exchange can coexist with a healthy service. Use /api/v1/readiness to check live data.
       security: []
       responses:
         '200':
@@ -143,6 +143,26 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Status'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/readiness:
+    get:
+      operationId: getReadiness
+      summary: Check live data for enabled streams
+      description: |
+        Either token can read this report. Paused streams are excluded.
+        Inspect each required stream by ID, including when the overall result
+        is 503. Check the manifest and integrity separately for historical gaps.
+      responses:
+        '200':
+          description: All enabled streams are ready and storage permits capture. The stream list can be empty.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Readiness'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503':
+          description: At least one enabled stream is unready or storage has suspended capture
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Readiness'}
   /api/v1/subscriptions:
     get:
       operationId: listSubscriptions
@@ -706,6 +726,11 @@ components:
           uniqueItems: true
           items: {$ref: '#/components/schemas/BookUpdateMs'}
           description: Selectable cadences, default first. Empty when the source fixes the cadence.
+        snapshot_diff_update_ms:
+          type: array
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/BookUpdateMs'}
+          description: Cadences that override mode with snapshot_diff. Gate.io Spot L2 uses sampled differences at 1000 ms and incremental updates at 100 ms.
     BookCatalog:
       type: object
       required: [order_book, order_book_l2, book_ticker]
@@ -736,8 +761,8 @@ components:
       properties:
         sync_state:
           type: string
-          enum: [synced, syncing, paused, suspended, failed]
-          description: Synced means the recorder accepted a current book. A sampled feed can still omit intermediate changes.
+          enum: [synced, syncing, stale, paused, suspended, failed]
+          description: Synced means the recorder accepted a current book. Discard a stale view until synchronization resumes. A sampled feed can still omit intermediate changes.
         sequence_gaps:
           $ref: '#/components/schemas/UInt'
           description: Detected continuity failures requiring a fresh snapshot. Sequence checks depend on the source.
@@ -956,6 +981,45 @@ components:
                 source_age_p95_ms:
                   $ref: '#/components/schemas/NullableUInt'
                   description: Source age threshold in milliseconds for this feed.
+    Freshness:
+      type: object
+      description: Current stream readiness. A null age indicates an unavailable timestamp.
+      required: [ready, reason, receive_age_ms, source_age_ms, watchdog_reconnects]
+      properties:
+        ready: {type: boolean}
+        reason:
+          type: string
+          description: |
+            Live feeds require a healthy writer and a first receipt. L2 also
+            requires a synchronized book. A quiet liquidation feed may be
+            ready with waiting. The receipt_only state uses local time.
+            An age of at least 30000 ms causes idle or stale_source, with
+            120000 ms for open interest and mark price. A timestamp more
+            than 1000 ms ahead of server time causes clock_skew.
+        receive_age_ms:
+          $ref: '#/components/schemas/NullableUInt'
+          description: Age of the latest live receipt in milliseconds.
+        source_age_ms:
+          $ref: '#/components/schemas/NullableUInt'
+          description: Age of the latest exchange timestamp in milliseconds. Clock skew can affect this value.
+        watchdog_reconnects:
+          $ref: '#/components/schemas/UInt'
+          description: Reconnects triggered by the stream watchdog.
+    Readiness:
+      type: object
+      required: [ready, streams]
+      properties:
+        ready: {type: boolean}
+        streams:
+          type: array
+          description: Enabled streams only.
+          items:
+            allOf:
+              - {$ref: '#/components/schemas/Freshness'}
+              - type: object
+                required: [id]
+                properties:
+                  id: {type: string}
     StoragePressure:
       type: object
       description: |
@@ -969,9 +1033,11 @@ components:
       properties:
         max_cache_bytes:
           $ref: '#/components/schemas/UInt'
+          default: 4294967296
           description: Capture stops when the sum of cache_bytes across all streams reaches TICKACHE_MAX_CACHE_BYTES.
         min_free_bytes:
           $ref: '#/components/schemas/UInt'
+          default: 1073741824
           description: Capture stops when free bytes on the data volume fall to or below TICKACHE_MIN_FREE_BYTES or the disk reading is unavailable.
         suspended: {type: boolean}
         reason:
@@ -981,21 +1047,25 @@ components:
     StreamIntegrity:
       type: object
       description: |
-        Closed windows that fail integrity checks are withheld from publication.
+        Closed windows that fail integrity checks and corrupt open journals
+        detected during startup are withheld from publication.
         The service preserves damaged files in the stream's .quarantine directory
         for manual inspection. Automatic expiry and cache clearing leave them
         in place. Clients should check this status when assessing coverage.
-      required: [quarantined_windows, last_quarantined_start_ms, last_reason, last_verified_start_ms, verified_windows, check_errors]
+      required: [quarantined_windows, quarantined_journals, last_quarantined_start_ms, last_reason, last_verified_start_ms, verified_windows, check_errors]
       properties:
         quarantined_windows:
           $ref: '#/components/schemas/UInt'
-          description: Count of quarantined windows, including those found at startup.
+          description: Total quarantined windows, including damaged journals and previous quarantines found at startup.
+        quarantined_journals:
+          $ref: '#/components/schemas/UInt'
+          description: Subset of quarantined_windows isolated during journal recovery.
         last_quarantined_start_ms:
           $ref: '#/components/schemas/NullableUInt'
-          description: Latest start time among quarantined windows.
+          description: Start of the latest affected window, or null if the journal has no trustworthy start or nothing was quarantined.
         last_reason:
           type: [string, 'null']
-          description: Reason for the latest quarantined window, or null when none have been quarantined.
+          description: Reason for the latest quarantine. The value journal indicates an unreadable active journal. Null when none have been quarantined.
         last_verified_start_ms:
           $ref: '#/components/schemas/NullableUInt'
           description: Start time of the most recently verified window, if known.
@@ -1091,7 +1161,7 @@ components:
           then:
             required: [book_mode]
         - type: object
-          required: [id, state, last_error, last_received_ms, received, receive_p999_ms, queue_depth, queue_capacity, current_rows, next_close_ms, snapshot_count, cache_bytes, storage, integrity, gaps, recovered, recovery_mode, recovery, late_rows, reconnects]
+          required: [id, state, last_error, last_received_ms, received, receive_p999_ms, queue_depth, queue_capacity, current_rows, next_close_ms, snapshot_count, cache_bytes, storage, integrity, freshness, gaps, recovered, recovery_mode, recovery, late_rows, reconnects]
           properties:
             id: {type: string, examples: [binance-futures-SOLUSDT-trades, binance-futures-SOLUSDT-order_book_l2-d50-u250]}
             exchange: {$ref: '#/components/schemas/Exchange'}
@@ -1117,6 +1187,7 @@ components:
               description: Estimated bytes in published archives plus the active journal, pending uncompressed rows and current gzip output.
             storage: {$ref: '#/components/schemas/StreamStorage'}
             integrity: {$ref: '#/components/schemas/StreamIntegrity'}
+            freshness: {$ref: '#/components/schemas/Freshness'}
             gaps: {$ref: '#/components/schemas/GapCount'}
             recovered: {$ref: '#/components/schemas/RecoveredCount'}
             recovery_mode: {$ref: '#/components/schemas/RecoveryMode'}
@@ -1338,6 +1409,10 @@ components:
         feed: {const: order_book_l2}
         depth: {$ref: '#/components/schemas/BookDepth'}
         kind: {type: string, enum: [snapshot, delta]}
+        book_mode:
+          type: string
+          enum: [incremental, snapshot_diff]
+          description: Source of this L2 checkpoint and its following changes. Absent from deltas and older checkpoints.
         bids: {type: array, maxItems: 1000, items: {$ref: '#/components/schemas/BookLevel'}}
         asks: {type: array, maxItems: 1000, items: {$ref: '#/components/schemas/BookLevel'}}
         reason:

@@ -4,7 +4,7 @@ use super::{Feed, Market, Subscription};
 use anyhow::{Result, ensure};
 use serde::Serialize;
 
-#[derive(Copy, Clone, Eq, PartialEq, Serialize)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Mode {
     Snapshot,
@@ -19,6 +19,8 @@ pub(crate) struct Options {
     pub depths: &'static [u16],
     pub update_ms: &'static [u32],
     pub mode: Mode,
+    #[serde(skip_serializing_if = "<[u32]>::is_empty")]
+    pub snapshot_diff_update_ms: &'static [u32],
 }
 
 pub(crate) fn options(exchange: &str, market: Market, feed: Feed) -> Option<Options> {
@@ -47,6 +49,10 @@ pub(crate) fn options(exchange: &str, market: Market, feed: Feed) -> Option<Opti
         "binance" => &[5, 10, 20, 50, 100, 500],
         "bybit" | "bitget" => &[50, 200],
         "okx" => &[400],
+        "gate" | "htx" | "hyperliquid" => levels,
+        "bingx" if market == Spot => levels,
+        "mexc" => &[5, 10, 20, 50, 100, 200, 500],
+        "kucoin" => &[5, 50, 100, 200, 500],
         _ => &[],
     };
     let (depths, mode) = match feed {
@@ -55,7 +61,7 @@ pub(crate) fn options(exchange: &str, market: Market, feed: Feed) -> Option<Opti
         Feed::OrderBookL2 => (native, Mode::Incremental),
         Feed::BookTicker => (
             &[][..],
-            if native.is_empty() && !matches!(exchange, "gate" | "htx") {
+            if exchange == "mexc" && market == Futures {
                 Mode::Derived
             } else {
                 Mode::Native
@@ -66,13 +72,24 @@ pub(crate) fn options(exchange: &str, market: Market, feed: Feed) -> Option<Opti
     Some(Options {
         depths,
         update_ms: speeds,
+        snapshot_diff_update_ms: match (exchange, market, feed) {
+            ("gate", Spot, Feed::OrderBookL2) => &[1000],
+            _ => &[],
+        },
         mode,
     })
 }
 
 impl Subscription {
     pub(crate) fn book_options(&self) -> Option<Options> {
-        options(&self.exchange, self.market, self.feed)
+        let mut opts = options(&self.exchange, self.market, self.feed)?;
+        if self
+            .update_ms
+            .is_some_and(|ms| opts.snapshot_diff_update_ms.contains(&ms))
+        {
+            opts.mode = Mode::SnapshotDiff;
+        }
+        Some(opts)
     }
 
     pub(super) fn normalize_book(&mut self) -> Result<()> {
@@ -169,6 +186,13 @@ mod tests {
                                 ..cfg.clone()
                             }
                             .normalized()?;
+                            let wire = match (exchange.as_str(), market, feed, update_ms) {
+                                ("gate", Market::Spot, Feed::OrderBookL2, Some(1000))
+                                | ("bingx", Market::Futures, Feed::OrderBookL2, _)
+                                | ("mexc", Market::Futures, Feed::BookTicker, _) => Feed::OrderBook,
+                                _ => feed,
+                            };
+                            assert_eq!(chosen.wire_feed(), wire, "{}", chosen.id());
                             assert!(ids.insert(chosen.id()), "Duplicate {}", chosen.id());
                             let reloaded: Subscription =
                                 serde_json::from_slice(&serde_json::to_vec(&chosen)?)?;

@@ -1,7 +1,7 @@
 //! Share one venue ticker between mark price and open interest. Each
 //! subscription still has its own writer, measurements and retention policy.
 use crate::{
-    engine::Sink,
+    engine::{RotationFence, Sink},
     model::{Feed, Market, MarketData, Observation, Subscription, TradeId},
 };
 use anyhow::{Result, bail};
@@ -74,6 +74,7 @@ impl Output<'_> {
 struct Source {
     sender: broadcast::WeakSender<Event>,
     producer: AbortHandle,
+    fence: Arc<RotationFence>,
 }
 
 impl Drop for Source {
@@ -83,7 +84,7 @@ impl Drop for Source {
 }
 
 struct Reader {
-    _source: Arc<Source>,
+    source: Arc<Source>,
     incoming: broadcast::Receiver<Event>,
     joined: Instant,
 }
@@ -120,7 +121,7 @@ impl Tickers {
             && let Some(sender) = source.sender.upgrade()
         {
             return Reader {
-                _source: source,
+                source,
                 incoming: sender.subscribe(),
                 joined,
             };
@@ -130,18 +131,21 @@ impl Tickers {
         let run = start(Publisher(sender.clone()));
         // The task owns the only strong senders. Exiting for any reason
         // wakes all readers, whose supervisors handle retries and backoff.
+        let fence = Arc::new(RotationFence::default());
+        let decoding = fence.clone();
         let producer = tokio::spawn(async move {
-            if let Err(error) = run.await {
+            if let Err(error) = decoding.protect(run).await {
                 let _ = sender.send(Err(format!("{error:#}").into()));
             }
         });
         let source = Arc::new(Source {
             sender: weak,
             producer: producer.abort_handle(),
+            fence,
         });
         sources.insert(key, Arc::downgrade(&source));
         Reader {
-            _source: source,
+            source,
             incoming,
             joined,
         }
@@ -158,6 +162,14 @@ impl Tickers {
         F: Future<Output = Result<()>> + Send + 'static,
     {
         let mut reader = self.join(config.market, wire, start);
+        // A tick carries the publisher's receipt time. Keep that interval
+        // open while a shared frame is being decoded or awaits a reader.
+        let upstream = Arc::downgrade(&reader.source);
+        sink.track_upstream(move || {
+            upstream.upgrade().is_some_and(|source| {
+                source.fence.busy() || source.sender.upgrade().is_some_and(|tx| !tx.is_empty())
+            })
+        });
         let mut first = true;
         loop {
             let tick = reader.next().await?;
@@ -186,7 +198,7 @@ pub(super) trait SocketStream {
 }
 
 pub(super) struct Channels {
-    next: Arc<Schedule>,
+    pub(super) next: Arc<Schedule>,
     tickers: Tickers,
 }
 

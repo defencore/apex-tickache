@@ -1,6 +1,8 @@
 //! Hyperliquid mainnet. Keep wire names (including case and spot indices)
 //! separate from normalized pairs. The exchange uses token and market indices
 //! in different namespaces, so spotMeta.universe must be joined to tokens.
+mod depth;
+
 use super::common::{Catalog, Client, Socket, check_amount, deserialize_ms, pace};
 use crate::{
     engine::Sink,
@@ -119,7 +121,8 @@ impl Hyperliquid {
         // Rate limit: 30 new WS connections per minute per IP.
         pace(&self.next_connect, Duration::from_millis(2100)).await;
         let mut socket = Socket::connect(SOCKET).await?;
-        let subscribe = json!({"method":"subscribe","subscription":{"type":channel,"coin":coin}});
+        let key = if channel == "l2" { "c" } else { "coin" };
+        let subscribe = json!({"method":"subscribe","subscription":{"type":channel,(key):coin}});
         let subscribed_ms = now_ms();
         socket.send(subscribe.to_string()).await?;
         Ok((socket, subscribed_ms))
@@ -213,6 +216,7 @@ struct Ack {
 struct Channel {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(alias = "c")]
     coin: String,
 }
 
@@ -231,6 +235,32 @@ struct Fill<'a> {
 struct Level<'a> {
     px: &'a str,
     sz: &'a str,
+}
+
+#[derive(Deserialize)]
+struct Bbo<'a> {
+    coin: &'a str,
+    #[serde(deserialize_with = "deserialize_ms")]
+    time: u64,
+    #[serde(borrow)]
+    bbo: [Option<Level<'a>>; 2],
+}
+
+impl Bbo<'_> {
+    fn quote(self, coin: &str) -> Result<Option<MarketData>> {
+        ensure!(self.coin == coin, "Unexpected Hyperliquid BBO instrument");
+        let [Some(bid), Some(ask)] = self.bbo else {
+            // An empty side has no best price. Never reuse an older quote.
+            return Ok(None);
+        };
+        Ok(Some(MarketData::BookTicker {
+            best_bid: bid.px.into(),
+            best_bid_qty: bid.sz.into(),
+            best_ask: ask.px.into(),
+            best_ask_qty: ask.sz.into(),
+            quantity_unit: "base".into(),
+        }))
+    }
 }
 
 #[derive(Deserialize)]
@@ -299,6 +329,8 @@ impl PerpContext<'_> {
 enum Frame<'a> {
     SubscriptionResponse(Ack),
     Trades(#[serde(borrow)] Vec<Fill<'a>>),
+    Bbo(#[serde(borrow)] Bbo<'a>),
+    L2(#[serde(borrow)] depth::Update<'a>),
     ActiveAssetCtx(#[serde(borrow)] Asset<'a>),
     Pong,
     Error(serde::de::IgnoredAny),
@@ -408,6 +440,8 @@ impl Exchange for Hyperliquid {
         let coin = self.coin(config).await?;
         let channel = match (config.market, config.feed) {
             (_, Feed::Trades) => "trades",
+            (_, Feed::BookTicker) => "bbo",
+            (_, Feed::OrderBookL2) => "l2",
             (_, Feed::OrderBook) => {
                 return self
                     .sample_book(&coin, config.depth.unwrap_or(5), sink)
@@ -420,35 +454,68 @@ impl Exchange for Hyperliquid {
         let ack_deadline = Instant::now() + RESPONSE_TIMEOUT;
         let mut acknowledged = false;
         let mut initial_trades = true;
+        let mut book = depth::Depth::default();
         loop {
-            let (text, received, received_ms) = if !acknowledged {
-                timeout_at(ack_deadline, socket.receive())
-                    .await
-                    .context("Hyperliquid subscription acknowledgement timed out")??
-            } else {
-                match timeout(MAX_IDLE, socket.receive()).await {
-                    Ok(update) => update?,
-                    Err(_) => {
-                        // A quiet market can go minutes without a trade.
-                        // The venue closes sessions after 60 s of silence.
-                        socket.send(r#"{"method":"ping"}"#).await?;
-                        timeout(RESPONSE_TIMEOUT, socket.receive())
-                            .await
-                            .context("Hyperliquid heartbeat timed out")??
+            let (text, received, received_ms) =
+                if !acknowledged || (config.feed == Feed::OrderBookL2 && !book.seeded()) {
+                    timeout_at(ack_deadline, socket.receive())
+                        .await
+                        .context("Hyperliquid subscription or initial snapshot timed out")??
+                } else {
+                    match timeout(MAX_IDLE, socket.receive()).await {
+                        Ok(update) => update?,
+                        Err(_) => {
+                            // A quiet market can go minutes without a trade.
+                            // The venue closes sessions after 60 s of silence.
+                            socket.send(r#"{"method":"ping"}"#).await?;
+                            timeout(RESPONSE_TIMEOUT, socket.receive())
+                                .await
+                                .context("Hyperliquid heartbeat timed out")??
+                        }
                     }
-                }
-            };
+                };
             let frame: Frame<'_> =
                 serde_json::from_slice(text.as_bytes()).context("Invalid Hyperliquid frame")?;
-            let data = match frame {
+            let (source_ms, data) = match frame {
                 Frame::SubscriptionResponse(ack) => {
                     ack.validate(&coin, channel)?;
                     acknowledged = true;
-                    sink.connected();
+                    if config.feed != Feed::OrderBookL2 {
+                        sink.connected();
+                    }
                     continue;
                 }
                 Frame::Pong => continue,
                 Frame::Error(_) => bail!("Hyperliquid rejected the subscription"),
+                Frame::Bbo(bbo) => {
+                    ensure!(
+                        acknowledged && config.feed == Feed::BookTicker,
+                        "Unexpected Hyperliquid BBO update"
+                    );
+                    let time = bbo.time;
+                    let Some(quote) = bbo.quote(&coin)? else {
+                        continue;
+                    };
+                    (Some(time), quote)
+                }
+                Frame::L2(update) => {
+                    ensure!(
+                        acknowledged && config.feed == Feed::OrderBookL2,
+                        "Unexpected Hyperliquid L2 update"
+                    );
+                    let Some((snapshot, row)) =
+                        book.apply(update, &coin, received_ms, |bid, index| {
+                            sink.book_price(bid, index)
+                        })?
+                    else {
+                        continue;
+                    };
+                    sink.l2(snapshot, row, None, received).await?;
+                    if snapshot {
+                        sink.connected();
+                    }
+                    continue;
+                }
                 Frame::Trades(mut fills) => {
                     ensure!(
                         acknowledged && config.feed == Feed::Trades,
@@ -485,13 +552,13 @@ impl Exchange for Hyperliquid {
                         "Unexpected Hyperliquid asset"
                     );
                     // activeAssetCtx has no exchange timestamp or update ID.
-                    asset.ctx.data(config.feed)?
+                    (None, asset.ctx.data(config.feed)?)
                 }
             };
             sink.observe(
                 Observation {
                     id: TradeId::Absent,
-                    source_ms: None,
+                    source_ms,
                     event_ms: None,
                     received_ms,
                     data,
@@ -501,6 +568,72 @@ impl Exchange for Hyperliquid {
             .await?;
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "Checks live Hyperliquid quotes and rejects replayed L2 diffs on both markets"]
+async fn live_hyperliquid_books() -> Result<()> {
+    use crate::engine::BookFault;
+    let venue = Hyperliquid::new()?;
+    for coin in ["BTC", "@107"] {
+        let (mut socket, _) = venue.connect(coin, "l2").await?;
+        socket
+            .send(
+                json!({
+                    "method": "subscribe", "subscription": {"type":"bbo", "coin":coin}
+                })
+                .to_string(),
+            )
+            .await?;
+        let mut book = depth::Depth::default();
+        let mut seed = None;
+        let (mut quote, mut diff) = (false, false);
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while !quote || !diff {
+            let (text, _, received_ms) = timeout_at(deadline, socket.receive()).await??;
+            match serde_json::from_str::<Frame>(&text)? {
+                Frame::SubscriptionResponse(ack) => ack.validate(coin, &ack.subscription.kind)?,
+                Frame::Bbo(bbo) => {
+                    if let Some(data) = bbo.quote(coin)? {
+                        assert!(matches!(data, MarketData::BookTicker { .. }));
+                        quote = true;
+                    }
+                }
+                Frame::L2(update) if !diff => {
+                    let prior = |bid: bool, index: usize| {
+                        let MarketData::OrderBook { bids, asks, .. } = seed.as_ref()? else {
+                            return None;
+                        };
+                        (if bid { bids } else { asks })
+                            .get(index)
+                            .map(|row| row[0].as_str())
+                    };
+                    let Some((snapshot, row)) = book.apply(update, coin, received_ms, prior)?
+                    else {
+                        continue;
+                    };
+                    row.validate(Feed::OrderBook)?;
+                    if snapshot {
+                        seed = Some(row.data);
+                        continue;
+                    }
+                    let Frame::L2(replay) = serde_json::from_str(&text)? else {
+                        unreachable!()
+                    };
+                    let error = book
+                        .apply(replay, coin, received_ms, prior)
+                        .err()
+                        .context("Replayed diff accepted")?;
+                    assert!(matches!(error.downcast_ref(), Some(BookFault::Sequence)));
+                    diff = true;
+                }
+                Frame::L2(_) | Frame::Pong => {}
+                _ => bail!("Unexpected Hyperliquid book frame"),
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

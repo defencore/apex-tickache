@@ -49,9 +49,13 @@ impl SyncStats {
         self.synced.store(true, Relaxed);
     }
 
+    pub fn synced(&self) -> bool {
+        self.synced.load(Relaxed)
+    }
+
     pub fn report(&self, state: &str) -> Value {
         let sync_state = match state {
-            "failed" | "paused" | "suspended" => state,
+            "failed" | "paused" | "suspended" | "stale" => state,
             "live" if self.synced.load(Relaxed) => "synced",
             _ => "syncing",
         };
@@ -77,18 +81,33 @@ impl Book {
     pub fn new(config: &Subscription, prior: bool) -> Self {
         let depth = config.depth.expect("normalized L2 subscription");
         let capacity = match config.exchange.as_str() {
-            "binance" => 1000,
+            "binance" | "mexc" => 1000,
+            "hyperliquid" => 20,
             "bitget" if depth == 200 => 1000,
+            "gate" => 400,
+            "bingx" if config.market == crate::model::Market::Spot => 1024,
+            "htx" if config.market == crate::model::Market::Futures && depth < 150 => 20,
+            "htx" => 150,
+            "kucoin" => 500,
             _ => usize::from(depth),
         };
         Self {
-            levels: Depth::new(depth, capacity),
+            levels: Depth::with_reserve(
+                depth,
+                capacity,
+                matches!(config.exchange.as_str(), "binance" | "mexc"),
+            ),
             depth,
             interval: config.interval_ms(),
             sampled: config.book_options().unwrap().mode == Mode::SnapshotDiff,
             prior,
             last_full: None,
         }
+    }
+
+    pub(crate) fn book_price(&self, bid: bool, index: usize) -> Option<&str> {
+        self.last_full?;
+        self.levels.book_price(bid, index)
     }
 
     pub fn disconnected(&mut self) {
@@ -154,6 +173,13 @@ impl Book {
             },
             reason,
             gap,
+            book_mode: reason.map(|_| {
+                if self.sampled {
+                    Mode::SnapshotDiff
+                } else {
+                    Mode::Incremental
+                }
+            }),
             depth: self.depth,
             bids: change.bids,
             asks: change.asks,

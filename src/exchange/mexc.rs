@@ -1,5 +1,6 @@
 //! MEXC Spot V3 uses binary protobuf messages. USDT perpetuals use JSON.
 //! Both markets send JSON subscription acknowledgements and heartbeats.
+mod depth;
 mod futures;
 mod spot;
 
@@ -162,6 +163,17 @@ impl Exchange for Mexc {
 
     async fn stream(&self, config: &Subscription, sink: &mut Sink) -> Result<()> {
         let wire = self.instrument(config).await?;
+        if config.feed == Feed::OrderBookL2 {
+            let bridge = depth::Bridge::new(self, config.market, &wire);
+            return Self::run(
+                config,
+                &wire,
+                &self.channels.next,
+                Output::Direct(sink),
+                Some(bridge),
+            )
+            .await;
+        }
         self.channels.stream::<Self>(config, wire, sink).await
     }
 }
@@ -171,8 +183,18 @@ impl SocketStream for Mexc {
         config: &Subscription,
         wire: String,
         next: &Mutex<Instant>,
-        mut output: Output<'_>,
+        output: Output<'_>,
     ) -> Result<()> {
+        Self::run(config, &wire, next, output, None).await
+    }
+}
+
+impl Mexc {
+    async fn connect(
+        config: &Subscription,
+        wire: &str,
+        next: &Mutex<Instant>,
+    ) -> Result<(Socket, String, &'static str)> {
         let feed = config.feed;
         let depth = config.depth.unwrap_or(5);
         let (url, channel, request, ping) = match config.market {
@@ -180,6 +202,10 @@ impl SocketStream for Mexc {
                 let topic = match feed {
                     Feed::Trades => format!("spot@public.aggre.deals.v3.api.pb@50ms@{wire}"),
                     Feed::OrderBook => format!("spot@public.limit.depth.v3.api.pb@{wire}@{depth}"),
+                    Feed::OrderBookL2 => format!("spot@public.aggre.depth.v3.api.pb@100ms@{wire}"),
+                    Feed::BookTicker => {
+                        format!("spot@public.aggre.bookTicker.v3.api.pb@100ms@{wire}")
+                    }
                     _ => bail!("Unsupported MEXC Spot feed"),
                 };
                 let request = json!({"method":"SUBSCRIPTION","params":[topic]});
@@ -193,6 +219,7 @@ impl SocketStream for Mexc {
             Market::Futures => {
                 let (topic, param) = match feed {
                     Feed::Trades => ("deal", json!({"symbol":wire})),
+                    Feed::OrderBookL2 => ("depth", json!({"symbol":wire})),
                     Feed::OrderBook => ("depth.full", json!({"symbol":wire,"limit":depth})),
                     Feed::MarkPrice | Feed::OpenInterest => ("ticker", json!({"symbol":wire})),
                     _ => bail!("Unsupported MEXC perpetual feed"),
@@ -209,6 +236,17 @@ impl SocketStream for Mexc {
         pace(next, Duration::from_millis(500)).await;
         let mut socket = Socket::connect(url).await?;
         socket.send(request.to_string()).await?;
+        Ok((socket, channel, ping))
+    }
+
+    async fn run(
+        config: &Subscription,
+        wire: &str,
+        next: &Mutex<Instant>,
+        mut output: Output<'_>,
+        mut bridge: Option<depth::Bridge<'_>>,
+    ) -> Result<()> {
+        let (mut socket, channel, ping) = Self::connect(config, wire, next).await?;
         const PING: Duration = Duration::from_secs(15);
         const DEADLINE: Duration = Duration::from_secs(10);
         let mut heartbeat = interval_at((Instant::now() + PING).into(), PING);
@@ -252,8 +290,26 @@ impl SocketStream for Mexc {
                     let Output::Direct(sink) = &mut output else {
                         bail!("Unexpected MEXC Spot ticker")
                     };
-                    spot::publish(&bytes, &wire, &channel, feed, received, received_ms, sink)
+                    if let Some(join) = &mut bridge {
+                        join.publish(
+                            spot::diff(&bytes, wire, &channel)?,
+                            received,
+                            received_ms,
+                            sink,
+                        )
                         .await?;
+                    } else {
+                        spot::publish(
+                            &bytes,
+                            wire,
+                            &channel,
+                            config.feed,
+                            received,
+                            received_ms,
+                            sink,
+                        )
+                        .await?;
+                    }
                     continue;
                 }
                 (Market::Futures, Message::Text(text)) => {
@@ -263,9 +319,14 @@ impl SocketStream for Mexc {
                         continue;
                     }
                     if frame.channel.strip_prefix("push.") == Some(&channel) && connected {
-                        frame
-                            .publish(&wire, config, received, received_ms, &mut output)
-                            .await?;
+                        if let (Some(join), Output::Direct(sink)) = (&mut bridge, &mut output) {
+                            join.publish(frame.diff(wire)?, received, received_ms, sink)
+                                .await?;
+                        } else {
+                            frame
+                                .publish(wire, config, received, received_ms, &mut output)
+                                .await?;
+                        }
                         continue;
                     }
                     ensure!(
@@ -277,6 +338,8 @@ impl SocketStream for Mexc {
                 _ => bail!("Unexpected MEXC WebSocket frame"),
             }
             connected = true;
+            // The socket is subscribed. L2 readiness still requires the
+            // REST bridge and the first accepted projection.
             output.connected();
         }
     }

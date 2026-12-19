@@ -106,6 +106,8 @@ struct Book<'a> {
     asks: Vec<Level<'a>>,
     version: u64,
     cts: Option<u64>,
+    begin: Option<u64>,
+    end: Option<u64>,
 }
 
 fn levels(rows: Vec<Level<'_>>, depth: usize) -> Result<Vec<[String; 2]>> {
@@ -127,7 +129,38 @@ struct Ticker<'a> {
     funding_rate: Option<&'a RawValue>,
 }
 
+pub(super) fn seed(body: &[u8]) -> Result<super::depth::Seed> {
+    let book: Book<'_> = response(body)?;
+    Ok(super::depth::Seed {
+        version: book.version,
+        bids: levels(book.bids, 1000)?,
+        asks: levels(book.asks, 1000)?,
+    })
+}
+
 impl Frame<'_> {
+    pub(super) fn diff(&self, wire: &str) -> Result<super::depth::Diff> {
+        ensure!(
+            self.channel == "push.depth" && self.symbol == Some(wire),
+            "Unexpected MEXC perpetual depth channel"
+        );
+        let book: Book<'_> =
+            serde_json::from_str(self.data.context("Missing MEXC perpetual depth")?.get())?;
+        let first = book.begin.context("Missing MEXC start version")?;
+        ensure!(
+            book.end == Some(book.version),
+            crate::engine::BookFault::Sequence
+        );
+        Ok(super::depth::Diff {
+            first,
+            last: book.version,
+            source: book.cts.filter(|t| *t != 0).map(epoch_ms).transpose()?,
+            sent: epoch_ms(self.ts)?,
+            bids: levels(book.bids, 10_000)?,
+            asks: levels(book.asks, 10_000)?,
+        })
+    }
+
     pub fn confirmed(&self) -> bool {
         self.data.is_some_and(|data| data.get() == r#""success""#)
     }

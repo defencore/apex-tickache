@@ -105,6 +105,14 @@ impl Quality {
         rows.push_back(row);
     }
 
+    pub fn latest(&self) -> Option<(u64, Option<u64>)> {
+        self.rows
+            .lock()
+            .unwrap()
+            .back()
+            .map(|r| (r.received_ms, r.source_ms.or(r.event_ms)))
+    }
+
     pub fn reset(&self) {
         self.rows.lock().unwrap().clear();
     }
