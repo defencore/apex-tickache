@@ -15,4 +15,7 @@ for asset in index.html styles.css mark.svg app.js api.js schemas.js schemas.jso
   fi
   install -m 0644 "web/$asset" "$out/$asset"
 done
-install -m 0644 docs/exchange-coverage.drawio.png "$out/exchange-coverage.drawio.png"
+for diagram in exchange-coverage.drawio.png service-flow.drawio.png; do
+  [[ -s "docs/$diagram" && -f "docs/$diagram" && ! -L "docs/$diagram" ]]
+  install -m 0644 "docs/$diagram" "$out/$diagram"
+done

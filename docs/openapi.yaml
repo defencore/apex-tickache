@@ -1101,7 +1101,11 @@ components:
           description: Configured interval between periodic journal syncs. Zero disables periodic syncs.
         journal_synced_bytes:
           $ref: '#/components/schemas/UInt'
-          description: Newly written bytes synced in the current open journal since startup. Excludes restored bytes and returns zero without an active window.
+          description: |
+            Bytes newly synced in the active journal. Excludes restored bytes,
+            resets on rotation and returns zero without an open window.
+            For indexed gzip (ATJ3) the counter measures index bytes only.
+            Compressed archive output appears in archive_bytes.
         journal_codec:
           type: string
           enum: [lz4, zstd, gzip]

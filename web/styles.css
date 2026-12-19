@@ -221,6 +221,7 @@ pre { font: 13px/1.6 var(--mono); padding: 14px; background: var(--bg); overflow
 .api-connect .link, #api-inputs .link { font-size: 13px; }
 .api-connect code, #api-status { overflow-wrap: anywhere; }
 .api-connect details { margin-top: 6px; }
+.api-connect [data-diagram] { margin-left: auto; }
 .api-connect ol { padding-left: 20px; margin: 12px 0; }
 .api-connect li + li { margin-top: 6px; }
 .api-layout { display: grid; grid-template-columns: 242px minmax(0, 1fr); gap: 18px; align-items: start; }
@@ -243,6 +244,11 @@ pre { font: 13px/1.6 var(--mono); padding: 14px; background: var(--bg); overflow
 .api-compact { display: none; }
 #api-route { display: block; margin-top: 6px; overflow-wrap: anywhere; color: var(--accent); font-size: 13px; }
 #api-description { margin-top: 8px; }
+#api-storage-guide { margin-top: 12px; }
+#api-storage-guide dl { display: block; margin-top: 12px; }
+#api-storage-guide dt { flex: 0 0 220px; color: var(--ink); font-size: 13px; }
+#api-storage-guide dd { text-align: left; }
+#api-storage-guide dd code { color: var(--ink); font-size: 13px; }
 #api-warning { margin-top: 13px; }
 #api-inputs > div, #api-inputs .two { margin-top: 14px; }
 #api-inputs .link { margin-top: 6px; }
@@ -263,6 +269,8 @@ pre { font: 13px/1.6 var(--mono); padding: 14px; background: var(--bg); overflow
   #api-heading { margin-top: 18px; }
 }
 @media (max-width: 540px) {
+  #api-storage-guide dl div { flex-direction: column; }
+  #api-storage-guide dt { flex: auto; }
   .api-example .between, .api-example .row { flex-wrap: wrap; }
   .api-example .row { flex: 1 1 auto; justify-content: flex-end; }
   #api-auth { flex: 1 1 140px; }
@@ -284,30 +292,48 @@ pre { font: 13px/1.6 var(--mono); padding: 14px; background: var(--bg); overflow
   padding: 16px 20px 18px; align-items: end;
 }
 .schema-pickers > div { min-width: 0; }
-.schema-pickers .schema-link { line-height: 40px; white-space: nowrap; }
+.schema-diagrams { display: grid; gap: 6px; align-self: center; padding: 4px 0 4px 18px; border-left: 1px solid var(--line); }
+.schema-diagrams .schema-link { white-space: nowrap; }
+.schema-diagrams .schema-link::after, .api-connect [data-diagram]::after { content: " ↗"; }
 .schema-caption, #schema-status { margin: 16px 0 12px; flex-wrap: wrap; gap: 4px 16px; }
 .schema-caption .link, .schema-caption p { font-size: 13px; }
+#schema-capture { text-wrap: balance; }
 .schema-samples { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 #schemas h2 { font-size: 16px; }
-.schema-code .between, .schema-fields h2 { padding: 15px 18px 0; }
+.schema-code .between, .schema-fields .between { padding: 15px 18px 0; flex-wrap: wrap; }
+.schema-code { display: flex; flex-direction: column; }
 .schema-code button { min-height: 30px; padding: 0 10px; font-size: 13px; }
 .schema-code p, .schema-fields p { padding: 6px 18px 13px; font-size: 13px; }
 .schema-code pre {
   max-height: 370px; margin: 0; border-top: 1px solid var(--line);
   padding: 14px 18px; white-space: pre-wrap; overflow-wrap: anywhere;
-  color: #203652; background: #fafbfd;
+  color: #203652; background: #fafbfd; flex: 1 1 auto;
 }
+.json-key { color: #1c5597; font-weight: 550; }
+.json-string { color: #12654f; }
+.json-literal { color: #80429a; }
 #schema-definition-panel { margin-bottom: 16px; }
 #schema-definition-panel pre { margin-top: 14px; }
 .schema-fields { margin-top: 20px; }
+#schema-filter { width: min(100%, 230px); height: 34px; }
+#schema-item code { color: var(--ink); background: var(--bg); padding: 2px 4px; }
+#schema-empty { padding-block: 20px; text-align: center; }
 .schema-fields table { table-layout: fixed; }
-.schema-fields th:first-child { width: 19%; }
-.schema-fields th:nth-child(2) { width: 17%; }
-.schema-fields th:nth-child(3) { width: 30%; }
+.schema-fields th { white-space: normal; }
+.schema-fields th:first-child { width: 25%; }
+.schema-fields th:nth-child(2) { width: 22%; }
+.schema-fields th:nth-child(3) { width: 20%; }
 .schema-fields .responsive th:last-child, .schema-fields .responsive td:last-child { text-align: left; }
 .schema-fields td { white-space: normal; overflow-wrap: anywhere; padding-block: 11px; }
 .schema-fields code { font-size: 13px; }
-.schema-fields td:first-child code { font-weight: 600; }
+.schema-fields td:nth-child(2) code { color: var(--accent); font-weight: 600; }
+.schema-fields td:nth-child(3) code { color: #12654f; }
+#diagram { width: min(1280px, 96%); padding: 0; }
+#diagram .between { padding: 10px 18px; flex-wrap: wrap; }
+#diagram-canvas { overflow: auto; max-height: 70dvh; border-block: 1px solid var(--line); }
+#diagram-canvas:focus-visible { outline-offset: -2px; }
+#diagram-image { display: block; width: 100%; max-height: 69dvh; object-fit: contain; }
+#diagram-canvas.enlarged img { width: auto; max-height: none; }
 @media (max-width: 960px) {
   .bar { gap: 16px; }
   nav { gap: 16px; }
@@ -323,16 +349,16 @@ pre { font: 13px/1.6 var(--mono); padding: 14px; background: var(--bg); overflow
 @media (max-width: 740px) {
   .schema-samples { grid-template-columns: minmax(0, 1fr); }
   .schema-fields .responsive td:last-child { margin: 0; padding: 4px 0; border: none; text-align: left; justify-content: flex-start; color: var(--muted); }
-  .schema-fields .responsive td:first-child { color: var(--accent); }
+  .schema-fields .responsive td::before { flex: none; }
   .schema-fields td > div { min-width: 0; }
-  .schema-fields td .sub { display: inline; margin-left: 6px; }
   .schema-code pre { max-height: 320px; font-size: 12px; padding: 12px 16px; }
 }
 @media (max-width: 500px) {
   nav button { font-size: 13px; }
   .schema-pickers { padding: 14px; }
-  .schema-pickers > div:nth-child(3), .schema-pickers .schema-link { grid-column: 1 / -1; }
-  .schema-pickers .schema-link { line-height: 24px; }
+  #schema-filter { width: 100%; }
+  .schema-pickers > div:nth-child(3), .schema-diagrams { grid-column: 1 / -1; }
+  .schema-diagrams { display: flex; flex-wrap: wrap; gap: 6px 18px; border: none; padding: 0; }
   .schema-pickers select { padding-inline: 6px; }
   .schema-code .between { padding-inline: 14px; }
   #schema-back { font-size: 13px; }

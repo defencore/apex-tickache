@@ -26,6 +26,7 @@
     },
     "spot.agg_trades": {
       "transport": "WebSocket",
+      "envelope": "combined",
       "channel": "{symbol}@aggTrade",
       "item": "$",
       "fields": {
@@ -48,6 +49,7 @@
     },
     "spot.order_book": {
       "transport": "WebSocket",
+      "envelope": "combined",
       "channel": "{symbol}@depth5",
       "item": "$",
       "fields": {
@@ -58,7 +60,7 @@
         "asks": "asks[]",
         "quantity_unit": "\"base\""
       },
-      "note": "This capture uses the default five-level setting. The stream identifies the symbol and supplies up to five levels per side. Binance omits exchange timestamps from this snapshot.",
+      "note": "The stream name identifies the symbol and depth. This snapshot contains up to five levels per side and carries no exchange timestamp.",
       "example": {
         "symbol": "BTCUSDT",
         "received_ms": 1797690152415,
@@ -93,6 +95,7 @@
     },
     "futures.agg_trades": {
       "transport": "WebSocket",
+      "envelope": "combined",
       "channel": "{symbol}@aggTrade",
       "item": "$",
       "fields": {
@@ -115,6 +118,7 @@
     },
     "futures.order_book": {
       "transport": "WebSocket",
+      "envelope": "combined",
       "channel": "{symbol}@depth5@500ms",
       "item": "$",
       "fields": {
@@ -135,6 +139,7 @@
     },
     "futures.liquidations": {
       "transport": "WebSocket",
+      "envelope": "combined",
       "channel": "{symbol}@forceOrder",
       "item": "o",
       "fields": {
@@ -179,6 +184,7 @@
     },
     "futures.mark_price": {
       "transport": "WebSocket",
+      "envelope": "combined",
       "channel": "{symbol}@markPrice@1s",
       "item": "$",
       "fields": {

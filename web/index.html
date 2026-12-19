@@ -117,7 +117,10 @@
           <div><label for="schema-feed">Stream type</label><select id="schema-feed"></select></div>
           <div><label for="schema-exchange">Exchange</label><select id="schema-exchange"></select></div>
           <div><label for="schema-market">Market</label><select id="schema-market"></select></div>
-          <a class="schema-link" href="./exchange-coverage.drawio.png" target="_blank" rel="noopener">Exchange coverage ↗</a>
+          <div class="schema-diagrams">
+            <a class="schema-link" data-diagram href="./service-flow.drawio.png">Data flow</a>
+            <a class="schema-link" data-diagram href="./exchange-coverage.drawio.png">Exchange coverage</a>
+          </div>
         </div>
         <p id="schema-status" role="status" hidden></p>
         <div id="schema-content" hidden>
@@ -131,23 +134,27 @@
           </div>
           <div class="schema-samples">
             <section class="panel schema-code">
+              <div class="between"><h2 id="schema-source">Original message</h2><button data-copy="schema-raw">Copy JSON</button></div>
+              <p id="schema-channel"></p>
+              <pre id="schema-raw" tabindex="0" aria-labelledby="schema-source"></pre>
+            </section>
+            <section class="panel schema-code">
               <div class="between"><h2>Unified record</h2><button data-copy="schema-row">Copy JSON</button></div>
               <p id="schema-storage"></p>
               <pre id="schema-row" tabindex="0" aria-label="Stored JSON record"></pre>
             </section>
-            <section class="panel schema-code">
-              <div class="between"><h2>Original message</h2><button data-copy="schema-raw">Copy JSON</button></div>
-              <p id="schema-channel"></p>
-              <pre id="schema-raw" tabindex="0" aria-label="Exchange message"></pre>
-            </section>
           </div>
           <p class="hint" id="schema-note"></p>
           <section class="panel schema-fields">
-            <h2>Field mapping</h2>
+            <div class="between">
+              <h2>Field mapping</h2>
+              <input id="schema-filter" type="search" placeholder="Find a field or rule" aria-label="Filter field mappings" aria-controls="schema-table" autocomplete="off">
+            </div>
             <p id="schema-item"></p>
             <div id="schema-table"></div>
+            <p id="schema-empty" role="status" hidden>No matching fields. Clear the filter to see all mappings.</p>
           </section>
-          <p class="hint">Timestamps are UTC Unix milliseconds. Decimal values are strings to preserve precision. A null field has no available value. Optional fields may be omitted.</p>
+          <p class="hint">The unified record uses Unix milliseconds in UTC and decimal strings to preserve precision. A null field has no available value. Optional fields may be omitted.</p>
         </div>
       </section>
       <section id="api" aria-label="API" hidden>
@@ -156,6 +163,7 @@
             <strong>Base URL</strong>
             <code id="api-base"></code>
             <button id="api-copy-url" class="link">Copy URL</button>
+            <a class="schema-link" data-diagram href="./service-flow.drawio.png">Data flow</a>
           </div>
           <details>
             <summary>How to connect</summary>
@@ -178,6 +186,17 @@
               <h2 id="api-heading"></h2>
               <code id="api-route"></code>
               <p id="api-description"></p>
+              <details id="api-storage-guide" hidden>
+                <summary>How to read storage and timing fields</summary>
+                <p>Inspect <code>subscriptions[].storage</code> for each stream. The server sets the writer options for all streams. Each subscription has its own UTC window and retention period.</p>
+                <dl>
+                  <div><dt><code>journal_codec</code><br><code>journal_format</code></dt><dd><code>journal_codec</code> applies to new windows. After a restart, <code>journal_format</code> can differ until the current window closes. A value of <code>null</code> means no window is open. Indexed gzip (ATJ3) reuses archive bytes. LZ4 and Zstd use separate journals.</dd></div>
+                  <div><dt><code>batch_bytes</code><br><code>adaptive_batching</code></dt><dd>The current write target is 8, 16, 32 or 64 KiB. Set <code>TICKACHE_BATCH_BYTES=0</code> to adapt the target to traffic. A larger row stays intact.</dd></div>
+                  <div><dt><code>journal_sync_ms</code><br><code>journal_synced_bytes</code></dt><dd><code>journal_sync_ms</code> sets the interval between checkpoints. Zero disables periodic sync. The byte count resets on rotation and excludes replayed bytes. In ATJ3 it measures synced index bytes. A crash can lose rows since the last checkpoint.</dd></div>
+                  <div><dt><code>compact_snapshots</code></dt><dd>With <code>TICKACHE_COMPACT_SNAPSHOTS=1</code>, eligible windows store gzip and metadata together (ATC1). Downloads still contain only gzip-compressed NDJSON.</dd></div>
+                  <div><dt><code>last_publication_lag_ms</code><br><code>peak_publication_lag_ms</code></dt><dd>Time from the UTC boundary until the archive is available. For local intake delay, check <code>receive_p999_ms</code> on the subscription. For source age, inspect <code>freshness</code>.</dd></div>
+                </dl>
+              </details>
               <div id="api-inputs"></div>
               <p id="api-hint" class="hint" role="status" hidden></p>
               <p id="api-warning" class="caution" hidden></p>
@@ -207,6 +226,20 @@
     </div>
   </main>
   <div id="notice" role="status" hidden></div>
+
+  <dialog id="diagram" aria-labelledby="diagram-title">
+    <div class="between">
+      <h2 id="diagram-title"></h2>
+      <button class="icon" type="button" data-close aria-label="Close diagram">×</button>
+    </div>
+    <div id="diagram-canvas" tabindex="0" role="region" aria-labelledby="diagram-title">
+      <img id="diagram-image" alt="">
+    </div>
+    <div class="between">
+      <button id="diagram-zoom" type="button" aria-controls="diagram-canvas">Zoom in</button>
+      <a class="schema-link" id="diagram-download" download>Download .drawio.png</a>
+    </div>
+  </dialog>
 
   <dialog id="subscribe" aria-labelledby="subscription-title">
     <form id="settings">

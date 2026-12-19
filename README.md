@@ -8,9 +8,15 @@ The dashboard and downstream services use the same authenticated HTTP API. Each 
 
 Tickache keeps a rolling cache. A downstream tool can [follow live records](#follow-live-records) as they arrive and [build longer histories](#build-longer-histories) from published windows. The tool owns its durable copies and checkpoints. Tickache expires old windows on schedule, regardless of whether a reader has downloaded them.
 
-![An API subscription starts an exchange adapter. Normalized records pass through a per-stream queue to a disk writer, which publishes compressed UTC snapshots for download until they expire.](docs/service-flow.drawio.png)
+![Shared or dedicated feeds enter an ordered queue per stream. The writer sends provisional events to live readers, syncs the archive and journal, then publishes closed windows and any later revisions.](docs/service-flow.drawio.png)
 
-To edit the diagram, open [service-flow.drawio.png](docs/service-flow.drawio.png) in draw.io. The PNG contains the editable diagram. When exporting changes, keep **Include a copy of my diagram** enabled.
+Open **Data flow** in [Data schemas](https://apex.tickache.defencore.com/#schemas) to zoom or download the diagram. To edit [service-flow.drawio.png](docs/service-flow.drawio.png), open it in draw.io and keep **Include a copy of my diagram** enabled on export.
+
+| Consumer task | Where to read | What to keep |
+| --- | --- | --- |
+| Process live updates | [Live API](#follow-live-records) | Save the cursor after processing a record. Live rows can arrive before disk sync. |
+| Build history | [Snapshot list and downloads](#snapshot-contract-for-consumers) | Copy each closed window before expiry. Store the stream ID, window start, digest and coverage metadata. |
+| Reconcile a gap | [Trade recovery](#automatic-trade-recovery) and [L2 replay](#replay-l2-in-a-consumer) | Recheck revised windows even when the digest is unchanged. After an L2 interruption, wait for a fresh book snapshot. |
 
 For a **15-minute SOLUSDT stream**, a record received at 12:14:59.999 UTC belongs to the 12:00–12:15 window. At 12:15:00 the next window starts. The writer finishes and syncs the previous archive before publishing it. With 48-hour retention, clients can retrieve up to 192 closed windows.
 
@@ -142,9 +148,11 @@ Use `book_sync.sync_state`, `sequence_gaps`, `resync_count` and `checksum_errors
 
 ### Browse data schemas
 
-Open [Data schemas](https://apex.tickache.defencore.com/#schemas) or the [local reference](http://127.0.0.1:8787/#schemas) without signing in. The same tab is available after connecting. Choose a stream type, exchange and market to compare a normalized archive row with the public message that produced it. The field table explains source paths, conversions, optional fields and units. **View JSON Schema** shows a copyable schema for one stored row of the selected type across all exchanges.
+Open [Data schemas](https://apex.tickache.defencore.com/#schemas) or the [local reference](http://127.0.0.1:8787/#schemas) without signing in. The same tab is available after connecting. Choose a stream type, exchange and market. The exchange message and unified record appear side by side on a wide screen and stack on a phone. In **Field mapping**, search for a source key, stored field or conversion rule. **Captured value** shows the value in this example. An absent field is distinct from an explicit `null`. **View JSON Schema** shows a copyable schema for one stored row of the selected type across all exchanges.
 
 The [reference captures](web/schemas.json) cover all 110 supported combinations. They were recorded from public production feeds on 2026-12-19 UTC. Each example shows its actual receipt time. Sampled L2 and derived quote examples use recorded snapshots. Native L2 delta examples show the resulting quotes after applying the message to a synchronized book. The recorder writes one JSON object per line, using schema v1 for trades and aggregates and v2 for other observations. The viewer adds indentation for readability. It keeps original timestamp precision on the exchange side and shows normalized UTC milliseconds on the stored side.
+
+For **Binance combined WebSockets**, `stream` names the channel and `data` contains the exchange payload. **Original payload** shows that inner object. The mapping uses `$` for the payload root. For example, a liquidation’s `$.E` reads `data.E`, while `p` under `o` reads `data.o.p`. This applies to Spot and Futures aggregate trades and partial books, plus Futures liquidations and mark prices. Tickache’s [live event envelope](#follow-live-records) carries a unified record in its own `data` field.
 
 The reference uses decoded messages. MEXC Spot Protobuf frames appear as JSON. Notes identify shortened batches, five-level book excerpts and omitted participant identifiers. Copies preserve numeric text, including nanosecond timestamps larger than a JavaScript safe integer. Browsing the reference never starts a subscription or requests cached user data.
 
@@ -152,6 +160,7 @@ The reference uses decoded messages. MEXC Spot Protobuf frames appear as JSON. N
 
 After connecting to the dashboard, open **API** in the top navigation. Expand **How to connect** for the base URL, authentication and the snapshot workflow. Select a request to build its curl command with the current server address. On smaller screens, use the **Request** dropdown.
 
+- **Service status** and **List streams** include a collapsible guide to [storage fields](#interpreting-write-metrics). Compare the configured journal with the active window and distinguish queue admission time from snapshot publication lag.
 - **Send request** runs a read-only request against the connected server and shows the HTTP status, elapsed time and response. The live preview reads a limited sample of events. Elapsed time includes the browser round trip. The local queue latency is available separately as `receive_p999_ms` in **Service status**.
 - **Copy curl** includes your current bearer token by default. The preview masks it. Paste the command into Bash or zsh on a trusted machine. Anyone with access to the clipboard or saved shell history may be able to use this token. To keep it out of the command, uncheck **Include token when copying** and set `TICKACHE_TOKEN` in your shell.
 - **Create or resume** builds a subscription from the selected exchange’s active pairs and supported feeds. Commands that change the service are copy-only. They take effect when executed in a terminal.
@@ -424,7 +433,7 @@ GitHub Pages hosts the static dashboard at [apex.tickache.defencore.com](https:/
 
 1. In [repository Pages settings](https://github.com/defencore/apex-tickache/settings/pages), select **GitHub Actions** under **Build and deployment**. Set **Custom domain** to `apex.tickache.defencore.com` and save. The workflow checks this setting against [web/CNAME](web/CNAME). GitHub Actions deployments require the domain to be configured in Pages settings.
 2. Verify the [custom domain](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site) and its DNS record. In the `defencore.com` zone the CNAME named `apex.tickache` should point directly to `defencore.github.io`. Enable **Enforce HTTPS** when the certificate is ready.
-3. Push to `main` or use **Actions → Deploy dashboard → Run workflow**. The [workflow](.github/workflows/pages.yml) runs on changes to `web/`, the coverage diagram, its [packaging script](deploy/prepare-pages.sh) or the workflow itself. It publishes the dashboard, public schema reference, editable coverage PNG and domain file. It requires no application token or exchange credentials.
+3. Push to `main` or use **Actions → Deploy dashboard → Run workflow**. The [workflow](.github/workflows/pages.yml) runs on changes to `web/`, either diagram, the [packaging script](deploy/prepare-pages.sh) or the workflow itself. It publishes the dashboard, public schema reference, both editable diagrams and the domain file. Publishing requires no application token or exchange credentials. The local dashboard is embedded in the Rust binary. Rebuild and restart the recorder to update that copy.
 4. Check the deployment in **Actions**, then open the HTTPS dashboard. To inspect the same package locally, run the following commands from the repository root.
 
 ```sh
@@ -561,7 +570,7 @@ Open **Streams → Manage → Performance and data quality** or inspect each str
 | `journal_format` | Active write format, one of `lz4`, `zstd`, `gzip`, `legacy` or null without an open window |
 | `journal_sync_ms`, `journal_codec`, `compact_snapshots` | Current writer settings |
 | `batch_bytes`, `adaptive_batching` | Current batch size target and whether it changes with the input rate |
-| `journal_synced_bytes` | Bytes written and synced in the active journal since opening it. Excludes replayed bytes and resets on rotation |
+| `journal_synced_bytes` | Bytes written and synced in the active journal since opening it. Excludes replayed bytes and resets on rotation. With indexed gzip it counts checkpoint bytes in the index. |
 | `allocated_bytes`, `quarantine_bytes` | Filesystem allocation of stream files on Unix, including metadata and staging. The quarantine amount is part of the total. Directory blocks are excluded. |
 | `allocation_sample_ms` | UTC completion time of the last background size scan. Values can be null while unavailable. Scans run about once a minute. |
 

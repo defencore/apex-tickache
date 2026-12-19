@@ -10,6 +10,7 @@ const schemaGuide = (() => {
   const content = $("#schema-content");
   const definition = $("#schema-definition");
   const panel = $("#schema-definition-panel");
+  const filter = $("#schema-filter");
   const types = ["trades", "agg_trades", "order_book", "order_book_l2", "book_ticker", "liquidations", "open_interest", "mark_price"];
   let catalog;
   let pending;
@@ -107,6 +108,39 @@ const schemaGuide = (() => {
     return {...observation, ...data[type]};
   }
 
+  // Style the original text in place so copying keeps the exact integer and decimal tokens.
+  function renderJSON(target, text) {
+    const tokens = document.createDocumentFragment();
+    let start = 0;
+    for (const match of text.matchAll(/"(?:\\.|[^"\\])*"|\b(?:true|false|null)\b/g)) {
+      const end = match.index + match[0].length;
+      const kind = text[end] === ":" ? "json-key" : match[0][0] === '"' ? "json-string" : "json-literal";
+      tokens.append(text.slice(start, match.index), element("span", kind, match[0]));
+      start = end;
+    }
+    tokens.append(text.slice(start));
+    target.replaceChildren(tokens);
+    target.scrollTop = 0;
+  }
+
+  function capturedValue(value) {
+    if (value === undefined) return element("span", "sub", "Absent");
+    if (Array.isArray(value)) return value.length === 1 ? "1 entry" : number(value.length) + " entries";
+    if (typeof value === "number" && !Number.isSafeInteger(value)) return "See unified record";
+    return element("code", "", JSON.stringify(value));
+  }
+
+  function filterFields() {
+    const query = filter.value.trim().toLowerCase();
+    let visible = 0;
+    for (const row of all("#schema-table tbody tr")) {
+      row.hidden = !Array.from(row.cells).some(cell => cell.textContent.toLowerCase().includes(query));
+      if (!row.hidden) visible++;
+    }
+    $("#schema-empty").hidden = visible > 0;
+  }
+  filter.oninput = filterFields;
+
   function renderFields(source) {
     const schema = {
       $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -133,17 +167,19 @@ const schemaGuide = (() => {
       ];
     }
     const rows = [];
+    const captured = source.example ? JSON.parse(source.example.row) : {};
     for (const [key, [rule, description]] of Object.entries(fields(feed.value))) {
       const required = !optional.has(key) && !(key === "quantity_unit" && isTradeFeed(feed.value));
       if (required) schema.required.push(key);
       schema.properties[key] = {...rule, description};
       const type = Array.isArray(rule.type) ? rule.type.join(" | ") : rule.type;
       const field = element("div", "", element("code", "", key));
-      if (!required) field.append(element("span", "sub", "Optional"));
-      rows.push([field, type, element("code", "", mappings[key] ?? "Omitted"), description]);
+      field.append(element("span", "sub", type + (required ? "" : " · Optional")));
+      rows.push([element("code", "", mappings[key] ?? "Omitted"), field, capturedValue(captured[key]), description]);
     }
-    $("#schema-spec").textContent = JSON.stringify(schema, null, 2);
-    $("#schema-table").replaceChildren(table(["Stored field", "JSON type", "Exchange field or rule", "Meaning"], rows));
+    renderJSON($("#schema-spec"), JSON.stringify(schema, null, 2));
+    $("#schema-table").replaceChildren(table(["Exchange field or rule", "Stored field", "Captured value", "Meaning"], rows));
+    filterFields();
   }
 
   function render() {
@@ -151,17 +187,29 @@ const schemaGuide = (() => {
     const example = source.example;
     const type = isTradeFeed(feed.value) ? "Trade" : "Observation";
     $("#schema-storage").textContent = type + " · Schema v" + (isTradeFeed(feed.value) ? 1 : 2) + " · One line per record in NDJSON.gz";
-    $("#schema-channel").textContent = source.transport + " · " + source.channel;
-    $("#schema-item").textContent = source.item === "$"
-      ? "Field names refer to the top level of the original message."
-      : "Fields are relative to " + source.item + ". The $ symbol refers to the message root and [] marks an array element.";
+    const combined = source.envelope === "combined";
+    $("#schema-source").textContent = combined ? "Original payload" : "Original message";
+    $("#schema-channel").textContent = (combined ? "Combined WebSocket" : source.transport) + " · " + source.channel;
+    const item = $("#schema-item");
+    const code = text => element("code", "", text);
+    item.replaceChildren();
+    if (combined) {
+      item.append("In a combined Binance message, ", code("stream"), " identifies the channel and ",
+        code("data"), " holds the payload shown above. The mapping starts at ", code("$"), " = ", code("data"), ".");
+      if (source.item !== "$") item.append(" Unprefixed fields are relative to ", code("data." + source.item), ".");
+    } else if (source.item === "$") {
+      item.append("Fields refer to the root of the original message.");
+    } else {
+      item.append("Fields are relative to ", code(source.item), ". ", code("$"), " is the message root and ",
+        code("[]"), " marks an array element.");
+    }
     $("#schema-note").textContent = [source.note, example?.note].filter(Boolean).join(" ");
     $("#schema-capture").textContent = example
       ? exchangeName(exchange.value) + " · " + example.symbol + " · Captured " + preciseStamp(example.received_ms) + " UTC"
       : "No matching event was captured. The field mapping below describes this feed.";
     $(".schema-samples").hidden = !example;
-    $("#schema-row").textContent = example?.row ?? "";
-    $("#schema-raw").textContent = example?.original ?? "";
+    renderJSON($("#schema-row"), example?.row ?? "");
+    renderJSON($("#schema-raw"), example?.original ?? "");
     renderFields(source);
     saved = {exchange: exchange.value, feed: feed.value, market: market.value};
   }
@@ -235,11 +283,37 @@ const schemaGuide = (() => {
 
   function reset() {
     initialized = false;
+    filter.value = "";
     content.hidden = true;
     toggle(false);
   }
   return {open, reset};
 })();
+
+// Load the selected diagram only on demand. Keep the links usable in a separate tab.
+const diagram = $("#diagram");
+const canvas = $("#diagram-canvas");
+const zoom = $("#diagram-zoom");
+function zoomDiagram(enlarge) {
+  canvas.classList.toggle("enlarged", enlarge);
+  zoom.textContent = enlarge ? "Fit diagram" : "Zoom in";
+  canvas.scrollTo(0, 0);
+}
+zoom.onclick = () => zoomDiagram(!canvas.classList.contains("enlarged"));
+for (const link of all("[data-diagram]")) {
+  link.setAttribute("aria-haspopup", "dialog");
+  link.onclick = event => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    $("#diagram-title").textContent = link.textContent;
+    $("#diagram-download").href = link.href;
+    const image = $("#diagram-image");
+    image.alt = link.textContent + " diagram for APEX Tickache";
+    image.src = link.href;
+    diagram.showModal();
+    zoomDiagram(false);
+  };
+}
 
 // The same reference works on Pages and on the local service before sign-in.
 function schemaRoute() {

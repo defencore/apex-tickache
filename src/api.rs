@@ -169,7 +169,7 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
                         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
                         (header::X_FRAME_OPTIONS, "DENY"),
                     ],
-                    include_str!(concat!("../web/", $name)),
+                    include_bytes!(concat!("../", $name)).as_slice(),
                 )
             })
         };
@@ -178,37 +178,36 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
         .nest("/api/v1", protected)
         .route("/healthz", get(health))
         .layer(cors)
-        .route("/", asset!("index.html", "text/html; charset=utf-8"))
+        .route("/", asset!("web/index.html", "text/html; charset=utf-8"))
         .route(
             "/app.js",
-            asset!("app.js", "text/javascript; charset=utf-8"),
+            asset!("web/app.js", "text/javascript; charset=utf-8"),
         )
         .route(
             "/api.js",
-            asset!("api.js", "text/javascript; charset=utf-8"),
+            asset!("web/api.js", "text/javascript; charset=utf-8"),
         )
         .route(
             "/schemas.js",
-            asset!("schemas.js", "text/javascript; charset=utf-8"),
+            asset!("web/schemas.js", "text/javascript; charset=utf-8"),
         )
-        .route("/schemas.json", asset!("schemas.json", "application/json"))
+        .route(
+            "/schemas.json",
+            asset!("web/schemas.json", "application/json"),
+        )
         .route(
             "/exchange-coverage.drawio.png",
-            get(|| async {
-                (
-                    [
-                        (header::CONTENT_TYPE, "image/png"),
-                        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-                    ],
-                    include_bytes!("../docs/exchange-coverage.drawio.png").as_slice(),
-                )
-            }),
+            asset!("docs/exchange-coverage.drawio.png", "image/png"),
+        )
+        .route(
+            "/service-flow.drawio.png",
+            asset!("docs/service-flow.drawio.png", "image/png"),
         )
         .route(
             "/styles.css",
-            asset!("styles.css", "text/css; charset=utf-8"),
+            asset!("web/styles.css", "text/css; charset=utf-8"),
         )
-        .route("/mark.svg", asset!("mark.svg", "image/svg+xml"))
+        .route("/mark.svg", asset!("web/mark.svg", "image/svg+xml"))
         .with_state(app)
 }
 

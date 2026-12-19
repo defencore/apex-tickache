@@ -30,7 +30,7 @@ const apiGuide = (() => {
       ["venues", "GET", "Exchanges", "/exchanges", "Use market_feeds to find valid feeds for each exchange and market. Look up books[exchange][market][feed] for delivery mode, depths per side and update_ms choices. Cadences listed in snapshot_diff_update_ms use sampled differences. The first entry in depths or update_ms is the default. Omit options with an empty list."],
       ["pairs", "GET", "Trading pairs", "/pairs", "List active symbols in a market. Use a symbol from the response when subscribing."],
       ["streams", "GET", "List streams", "/subscriptions", "Find saved streams, including paused ones. Use id to access snapshots. Check recovery_mode and recovery.state for automatic trade recovery. For L2, inspect book_sync for the current state, sequence gaps, resynchronizations and checksum errors."],
-      ["live", "GET", "Live records", "/subscriptions/{id}/live", "Read one JSON event per line. Save each cursor after processing its event. On reset or an expired cursor, reconnect without a cursor and then check retained snapshots for missed data."],
+      ["live", "GET", "Live records", "/subscriptions/{id}/live", "Read one JSON event per line. Live rows are provisional and can arrive before disk sync. Save the cursor after processing each event. Reconcile sealed and revised windows against the snapshot list. On reset or an expired cursor, reconnect without a cursor and check retained snapshots for missed data."],
       ["health", "GET", "Health check", "/healthz", "Probe the service and its writers without a token. HTTP 503 signals a problem. Use Stream readiness to check exchange data."],
     ]],
     ["Snapshots", [
@@ -152,6 +152,9 @@ const apiGuide = (() => {
     $("#api-heading").textContent = title;
     $("#api-route").textContent = method + " " + (key === "health" ? "" : api) + path;
     $("#api-description").textContent = description;
+    const guide = $("#api-storage-guide");
+    guide.hidden = key !== "status" && key !== "streams";
+    if (guide.hidden) guide.open = false;
     inputs.replaceChildren();
     selectionKey = "";
 
@@ -504,6 +507,7 @@ const apiGuide = (() => {
   function reset() {
     ++generation;
     chosen = selectionKey = "";
+    $("#api-storage-guide").open = false;
     operation = "status";
     include.checked = true;
     $("#api-base").textContent = "";

@@ -1,6 +1,44 @@
 # Recorder performance on real market data
 
-These checks used macOS on Apple silicon on 2026-12-19 UTC. Fixed-input runs isolate a processing step. Live runs include changes in market activity. Use a [24–72 hour soak](soak.md) on the deployment host to set capacity limits.
+These checks used real public feeds on Apple silicon running macOS on 2026-12-19 UTC. Use a [24–72 hour soak](soak.md) on the deployment host to set capacity limits.
+
+## 32 streams across ten exchanges
+
+**Local p99.9 was 0.555 ms overall and at most 0.940 ms per stream** during the two-writer run. Both were below the 2 ms target for this workload. The timer starts when the recorder has a complete message or REST body and ends when a decoded row enters the writer queue. This measurement excludes exchange delivery, disk sync and publication.
+
+The recorder ran for 130 seconds after readiness with two shared writer threads, adaptive batches, indexed gzip (ATJ3) and one-minute UTC windows. Four live readers stayed connected while four download workers verified the closed windows at the end.
+
+| Check | Observed result |
+| --- | --- |
+| Intake | 85,913 records including startup, 84,058 after readiness |
+| Highest stream p99.9 | 0.940 ms on OKX Futures BTCUSDT `order_book` across 1,143 samples |
+| Busiest queue by occupancy | 1,116 of 2,048 slots on Binance Futures BTCUSDT `book_ticker` |
+| Recorder resources | 43.56 MiB peak sampled RSS. CPU averaged 3.48% and peaked at 5.89% of one logical core |
+| Readiness and live readers | 65 of 65 polls ready. Four readers received 57,979 records with zero interruptions |
+| Publication | Up to 525 ms from the UTC boundary to durable publication |
+| Download and verification | 64 archives containing 71,891 rows in 47.02 ms over loopback |
+| Continuity | Zero reported gaps, late rows, reconnects, Binance trade ID breaks, L2 sequence gaps or checksum errors |
+
+The first window of each stream was marked partial because recording began mid-minute. The next 32 windows covered a full minute each. The download total excludes rows in open windows. The live total covers only the four subscriptions with readers.
+
+### Observed 32-stream runs
+
+All runs used compact snapshots and a five-second sync target. Build `7440dab` used adaptive batches. The market workload, number of UTC boundaries and other activity on the Mac varied between runs. These results cannot isolate the effect of the writer pool or codec.
+
+| Metric | Baseline Zstd | Zstd | Indexed gzip | Indexed gzip with pool |
+| --- | ---: | ---: | ---: | ---: |
+| Build | `00e46a4` | `7440dab` | `7440dab` | `7440dab` |
+| Writers | Dedicated | Dedicated | Dedicated | Pool of 2 |
+| Time after readiness | 78 s | 78 s | 78 s | 130 s |
+| Received records | 28,594 | 49,611 | 55,567 | 85,913 |
+| Overall p99.9 | 0.554 ms | 0.386 ms | 0.476 ms | 0.555 ms |
+| Highest stream p99.9 | 1.893 ms | **8.703 ms** | 1.026 ms | 0.940 ms |
+| Peak sampled RSS | 51.97 MiB | 46.98 MiB | 47.44 MiB | 43.56 MiB |
+| Max publication lag | 226 ms | 631 ms | 559 ms | 525 ms |
+| Readiness polls passed | 39/39 | 39/39 | 39/39 | 65/65 |
+| Verified archives | 64 | 64 | 32 | 64 |
+
+**Check each stream even when readiness passes.** All four runs reported zero reconnects, late records, detected ID discontinuities and L2 sequence gaps. Four streams in the `7440dab` Zstd run exceeded 2 ms. Each had fewer than 1,000 samples, where nearest-rank p99.9 equals the largest sample. In the two-writer run, 15 of 32 streams also had fewer than 1,000 samples.
 
 ## Test a release build
 
@@ -10,23 +48,13 @@ The process uses public exchange connections and shares any IP rate limits with 
 
 ```sh
 cargo build --locked --release
+python3 deploy/capacity.py target/release/apex-tickache target/gzip-pool-32.json \
+  --streams 32 --writers 2 --codec gzip --seconds 130
 python3 deploy/capacity.py target/release/apex-tickache target/zstd-32.json --streams 32 --codec zstd
 python3 deploy/capacity.py target/release/apex-tickache target/gzip-32.json --streams 32 --codec gzip
 ```
 
 Use `--streams 12` for six exchanges or `--streams 32` for all ten. Use `--writers 2` to try a shared pool. The default is dedicated writers. Set `--batch-bytes 8192` for the previous fixed target or `--batch-bytes 0` for adaptive batching. The script uses compact snapshots and a five-second sync target. Percentiles include startup. CPU and memory samples cover the recorder process only.
-
-### Observed 32-stream runs
-
-Each 78-second run used dedicated writers. The updated build used adaptive batches. Some updated tests overlapped other integration checks on the same Mac. Market activity and the number of UTC boundaries also differed, so these measurements describe each workload independently.
-
-| Build and journal | Records | Local p99.9, ms | Highest stream p99.9, ms | Peak sampled RSS, MiB | Largest publication lag, ms | Verified archives |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 00e46a4, Zstd | 28,594 | 0.554 | 1.893 | 51.97 | 226 | 64 |
-| Updated, Zstd | 49,611 | 0.386 | 8.703 | 46.98 | 631 | 64 |
-| Updated, indexed gzip | 55,567 | 0.476 | 1.026 | 47.44 | 559 | 32 |
-
-All three runs passed 39 of 39 readiness polls with zero reconnects, late records, detected ID discontinuities or L2 sequence gaps. The updated Zstd run had four individual streams above 2 ms. Each had fewer than 1,000 samples, so its nearest-rank p99.9 equals the largest sample. Readiness alone cannot establish tail latency. Publication lag is measured separately from receipt to writer queue admission.
 
 ## Processing and download comparisons against 00e46a4
 

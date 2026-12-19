@@ -384,6 +384,16 @@ async fn schema_reference_covers_every_market_feed_and_round_trips_real_rows() {
                 expected += 1;
                 let key = format!("{market}.{}", feed.as_str().unwrap());
                 let source = &entries[&key];
+                let combined = venue == "binance"
+                    && matches!(
+                        feed.as_str().unwrap(),
+                        "agg_trades" | "order_book" | "liquidations" | "mark_price"
+                    );
+                assert_eq!(
+                    source["envelope"].as_str(),
+                    combined.then_some("combined"),
+                    "{venue} {key}"
+                );
                 let example = &source["example"];
                 let raw: &serde_json::value::RawValue =
                     serde_json::from_str(example["original"].as_str().unwrap()).unwrap();
@@ -412,11 +422,13 @@ async fn schema_reference_covers_every_market_feed_and_round_trips_real_rows() {
         }
         assert_eq!(entries.len(), expected, "{venue}");
     }
-    let png = client
-        .send(asset("/exchange-coverage.drawio.png"), 200)
-        .await;
-    assert_eq!(png.headers()[header::CONTENT_TYPE], "image/png");
-    assert!(bytes(png).await.windows(6).any(|w| w == b"mxfile"));
+    for path in ["/exchange-coverage.drawio.png", "/service-flow.drawio.png"] {
+        let png = client.send(asset(path), 200).await;
+        assert_eq!(png.headers()[header::CONTENT_TYPE], "image/png");
+        let body = bytes(png).await;
+        assert!(body.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(body.windows(7).any(|w| w == b"mxfile\0"));
+    }
     client.close().await;
 }
 
