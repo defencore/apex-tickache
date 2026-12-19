@@ -1,0 +1,418 @@
+[
+  {
+    "config": {
+      "exchange": "binance",
+      "symbol": "BTCUSDT",
+      "market": "futures",
+      "feed": "order_book",
+      "interval_minutes": 1,
+      "retention_hours": 1
+    },
+    "records": [
+      {
+        "id": 12490416227725,
+        "source_ms": 1797683585949,
+        "event_ms": 1797683585953,
+        "received_ms": 1797683586092,
+        "feed": "order_book",
+        "bids": [
+          [
+            "47115.50",
+            "2.670"
+          ],
+          [
+            "47115.40",
+            "0.002"
+          ],
+          [
+            "47115.30",
+            "0.008"
+          ],
+          [
+            "47115.20",
+            "0.090"
+          ],
+          [
+            "47115.10",
+            "0.006"
+          ]
+        ],
+        "asks": [
+          [
+            "47115.60",
+            "15.176"
+          ],
+          [
+            "47115.70",
+            "0.034"
+          ],
+          [
+            "47115.80",
+            "1.148"
+          ],
+          [
+            "47115.90",
+            "0.104"
+          ],
+          [
+            "47116.00",
+            "0.400"
+          ]
+        ],
+        "quantity_unit": "base"
+      },
+      {
+        "id": 12490416269685,
+        "source_ms": 1797683586455,
+        "event_ms": 1797683586457,
+        "received_ms": 1797683586598,
+        "feed": "order_book",
+        "bids": [
+          [
+            "47115.50",
+            "1.002"
+          ],
+          [
+            "47115.40",
+            "0.002"
+          ],
+          [
+            "47115.30",
+            "0.008"
+          ],
+          [
+            "47115.20",
+            "0.090"
+          ],
+          [
+            "47115.10",
+            "0.006"
+          ]
+        ],
+        "asks": [
+          [
+            "47115.60",
+            "14.974"
+          ],
+          [
+            "47115.70",
+            "0.034"
+          ],
+          [
+            "47115.80",
+            "1.148"
+          ],
+          [
+            "47115.90",
+            "0.104"
+          ],
+          [
+            "47116.00",
+            "0.479"
+          ]
+        ],
+        "quantity_unit": "base"
+      }
+    ]
+  },
+  {
+    "config": {
+      "exchange": "binance",
+      "symbol": "BTCUSDT",
+      "market": "spot",
+      "feed": "order_book",
+      "interval_minutes": 1,
+      "retention_hours": 1
+    },
+    "records": [
+      {
+        "id": 105694071871,
+        "source_ms": null,
+        "event_ms": null,
+        "received_ms": 1797683589162,
+        "feed": "order_book",
+        "bids": [
+          [
+            "47138.85000000",
+            "1.53756000"
+          ],
+          [
+            "47138.84000000",
+            "0.00077000"
+          ],
+          [
+            "47138.80000000",
+            "0.00011000"
+          ],
+          [
+            "47138.65000000",
+            "0.00011000"
+          ],
+          [
+            "47138.43000000",
+            "0.00030000"
+          ]
+        ],
+        "asks": [
+          [
+            "47138.86000000",
+            "1.95238000"
+          ],
+          [
+            "47138.87000000",
+            "0.00078000"
+          ],
+          [
+            "47138.88000000",
+            "0.36225000"
+          ],
+          [
+            "47138.89000000",
+            "0.48636000"
+          ],
+          [
+            "47138.90000000",
+            "0.00683000"
+          ]
+        ],
+        "quantity_unit": "base"
+      },
+      {
+        "id": 105694072416,
+        "source_ms": null,
+        "event_ms": null,
+        "received_ms": 1797683590211,
+        "feed": "order_book",
+        "bids": [
+          [
+            "47138.85000000",
+            "0.80482000"
+          ],
+          [
+            "47138.84000000",
+            "0.00066000"
+          ],
+          [
+            "47138.80000000",
+            "0.00011000"
+          ],
+          [
+            "47138.43000000",
+            "0.00030000"
+          ],
+          [
+            "47138.35000000",
+            "0.00011000"
+          ]
+        ],
+        "asks": [
+          [
+            "47138.86000000",
+            "2.18474000"
+          ],
+          [
+            "47138.87000000",
+            "0.00056000"
+          ],
+          [
+            "47138.88000000",
+            "0.36225000"
+          ],
+          [
+            "47138.89000000",
+            "0.48636000"
+          ],
+          [
+            "47138.90000000",
+            "0.00683000"
+          ]
+        ],
+        "quantity_unit": "base"
+      }
+    ]
+  },
+  {
+    "config": {
+      "exchange": "binance",
+      "symbol": "ETHUSDT",
+      "market": "futures",
+      "feed": "liquidations",
+      "interval_minutes": 1,
+      "retention_hours": 1
+    },
+    "records": [
+      {
+        "id": null,
+        "source_ms": 1797683657062,
+        "event_ms": 1797683658065,
+        "received_ms": 1797683658294,
+        "feed": "liquidations",
+        "side": "sell",
+        "price": "1553.78",
+        "price_type": "order",
+        "quantity": "0.150",
+        "quantity_unit": "base",
+        "average_price": "1559.62",
+        "filled_quantity": "0.150"
+      },
+      {
+        "id": null,
+        "source_ms": 1797683658114,
+        "event_ms": 1797683659121,
+        "received_ms": 1797683659355,
+        "feed": "liquidations",
+        "side": "sell",
+        "price": "1553.61",
+        "price_type": "order",
+        "quantity": "0.138",
+        "quantity_unit": "base",
+        "average_price": "1559.31",
+        "filled_quantity": "0.138"
+      }
+    ]
+  },
+  {
+    "config": {
+      "exchange": "bybit",
+      "symbol": "BTCUSDT",
+      "market": "futures",
+      "feed": "mark_price",
+      "interval_minutes": 1,
+      "retention_hours": 1
+    },
+    "records": [
+      {
+        "id": null,
+        "source_ms": 1797683585206,
+        "event_ms": null,
+        "received_ms": 1797683585341,
+        "feed": "mark_price",
+        "mark_price": "47118.59",
+        "index_price": "47140.05",
+        "funding_rate": "0.0001",
+        "next_funding_ms": 1797696000000
+      },
+      {
+        "id": null,
+        "source_ms": 1797683586203,
+        "event_ms": null,
+        "received_ms": 1797683586349,
+        "feed": "mark_price",
+        "mark_price": "47118.41",
+        "index_price": "47139.71",
+        "funding_rate": "0.0001",
+        "next_funding_ms": 1797696000000
+      }
+    ]
+  },
+  {
+    "config": {
+      "exchange": "bybit",
+      "symbol": "SOLUSDT",
+      "market": "futures",
+      "feed": "liquidations",
+      "interval_minutes": 1,
+      "retention_hours": 1
+    },
+    "records": [
+      {
+        "id": null,
+        "source_ms": 1797683657037,
+        "event_ms": 1797683657205,
+        "received_ms": 1797683657330,
+        "feed": "liquidations",
+        "side": "sell",
+        "price": "59.910",
+        "price_type": "bankruptcy",
+        "quantity": "16.5",
+        "quantity_unit": "base"
+      }
+    ]
+  },
+  {
+    "config": {
+      "exchange": "okx",
+      "symbol": "BTCUSDT",
+      "market": "futures",
+      "feed": "open_interest",
+      "interval_minutes": 1,
+      "retention_hours": 1
+    },
+    "records": [
+      {
+        "id": null,
+        "source_ms": 1797683566600,
+        "event_ms": null,
+        "received_ms": 1797683586108,
+        "feed": "open_interest",
+        "open_interest": "3259327.06000001178",
+        "quantity_unit": "contracts"
+      },
+      {
+        "id": null,
+        "source_ms": 1797683586638,
+        "event_ms": null,
+        "received_ms": 1797683586813,
+        "feed": "open_interest",
+        "open_interest": "3258760.59000001201",
+        "quantity_unit": "contracts"
+      }
+    ]
+  },
+  {
+    "config": {
+      "exchange": "okx",
+      "symbol": "ETHUSDT",
+      "market": "futures",
+      "feed": "liquidations",
+      "interval_minutes": 1,
+      "retention_hours": 1
+    },
+    "records": [
+      {
+        "id": null,
+        "source_ms": 1797683662370,
+        "event_ms": null,
+        "received_ms": 1797683663924,
+        "feed": "liquidations",
+        "side": "sell",
+        "price": "1558.06",
+        "price_type": "liquidation_mark",
+        "quantity": "1.8",
+        "quantity_unit": "contracts"
+      }
+    ]
+  },
+  {
+    "config": {
+      "exchange": "hyperliquid",
+      "symbol": "BTCUSD",
+      "market": "futures",
+      "feed": "mark_price",
+      "interval_minutes": 1,
+      "retention_hours": 1
+    },
+    "records": [
+      {
+        "id": null,
+        "source_ms": null,
+        "event_ms": null,
+        "received_ms": 1797683587558,
+        "feed": "mark_price",
+        "mark_price": "47121.0",
+        "index_price": "47145.8",
+        "funding_rate": "-0.0000016562"
+      },
+      {
+        "id": null,
+        "source_ms": null,
+        "event_ms": null,
+        "received_ms": 1797683587720,
+        "feed": "mark_price",
+        "mark_price": "47121.0",
+        "index_price": "47145.8",
+        "funding_rate": "-0.0000016562"
+      }
+    ]
+  }
+]

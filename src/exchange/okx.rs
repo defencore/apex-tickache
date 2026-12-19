@@ -1,0 +1,525 @@
+//! OKX V5 uses the business endpoint for individual fills and the public
+//! endpoint for aggregates, five-level books and swap market data.
+mod observations;
+
+use super::common::{Catalog, Client, Socket, check_amount, epoch_ms, pace};
+use crate::{
+    engine::Sink,
+    model::{
+        Exchange, Feed, HistoryMode, Market, Subscription, Trade, TradeId, normalize_symbol, now_ms,
+    },
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::Mutex,
+    time::{timeout, timeout_at},
+};
+
+const SPOT: &str = "https://openapi.okx.com/api/v5/public/instruments?instType=SPOT";
+const SWAPS: &str = "https://openapi.okx.com/api/v5/public/instruments?instType=SWAP";
+const HISTORY: &str = "https://openapi.okx.com/api/v5/market/history-trades";
+const PAGE_SIZE: usize = 100;
+const PUBLIC: &str = "wss://ws.okx.com/ws/v5/public";
+
+fn endpoint(feed: Feed) -> (&'static str, &'static str) {
+    match feed {
+        Feed::Trades => ("wss://ws.okx.com/ws/v5/business", "trades-all"),
+        Feed::AggTrades => (PUBLIC, "trades"),
+        Feed::OrderBook => (PUBLIC, "books5"),
+        Feed::Liquidations => (PUBLIC, "liquidation-orders"),
+        Feed::OpenInterest => (PUBLIC, "open-interest"),
+        Feed::MarkPrice => (PUBLIC, "mark-price"),
+    }
+}
+
+fn subscription(feed: Feed, instrument: &str) -> String {
+    let (_, channel) = endpoint(feed);
+    let arg = if feed == Feed::Liquidations {
+        // OKX supports only instrument-type subscriptions on this channel.
+        json!({"channel":channel, "instType":"SWAP"})
+    } else {
+        json!({"channel":channel, "instId":instrument})
+    };
+    json!({"op":"subscribe","args":[arg]}).to_string()
+}
+
+#[derive(Deserialize)]
+struct Response<T> {
+    code: String,
+    msg: String,
+    data: Vec<T>,
+}
+
+fn response<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<Vec<T>> {
+    let response: Response<T> =
+        serde_json::from_slice(bytes).context("Invalid OKX REST response")?;
+    ensure!(
+        response.code == "0",
+        "OKX REST request failed ({}): {}",
+        response.code,
+        response.msg
+    );
+    Ok(response.data)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Instrument {
+    inst_type: String,
+    inst_id: String,
+    state: String,
+}
+
+impl Instrument {
+    fn canonical(&self, market: Market) -> Option<String> {
+        if self.state != "live" {
+            return None;
+        }
+        let pair = match (market, self.inst_type.as_str()) {
+            (Market::Spot, "SPOT") => self.inst_id.as_str(),
+            (Market::Futures, "SWAP") => self.inst_id.strip_suffix("-SWAP")?,
+            _ => return None,
+        };
+        let (base, quote) = pair.split_once('-')?;
+        let valid =
+            |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !valid(base) || !valid(quote) {
+            return None;
+        }
+        normalize_symbol(pair).ok()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Argument<'a> {
+    channel: &'a str,
+    inst_id: Option<&'a str>,
+    inst_type: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Side {
+    Buy,
+    Sell,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Fill<'a> {
+    inst_id: &'a str,
+    trade_id: String,
+    px: String,
+    sz: String,
+    side: Side,
+    ts: &'a str,
+    count: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+struct Packet<'a, T> {
+    event: Option<&'a str>,
+    action: Option<&'a str>,
+    code: Option<&'a str>,
+    msg: Option<String>,
+    #[serde(borrow)]
+    arg: Option<Argument<'a>>,
+    #[serde(default)]
+    data: Vec<T>,
+}
+
+fn packet<'a, T: Deserialize<'a>>(bytes: &'a [u8], feed: Feed, instrument: &str) -> Result<Vec<T>> {
+    let packet: Packet<'_, T> =
+        serde_json::from_slice(bytes).context("Invalid OKX WebSocket message")?;
+    match packet.event {
+        None | Some("subscribe") => (),
+        Some(event) => bail!(
+            "OKX {event} ({}): {}",
+            packet.code.unwrap_or_default(),
+            packet.msg.as_deref().unwrap_or_default()
+        ),
+    }
+    ensure!(
+        packet.code.is_none_or(|code| code == "0"),
+        "Rejected OKX subscription"
+    );
+    let arg = packet.arg.as_ref().context("Missing OKX channel")?;
+    ensure!(arg.channel == endpoint(feed).1, "Mismatched OKX channel");
+    if feed == Feed::Liquidations {
+        ensure!(
+            arg.inst_type == Some("SWAP"),
+            "Mismatched OKX instrument type"
+        );
+    } else {
+        ensure!(arg.inst_id == Some(instrument), "Mismatched OKX instrument");
+    }
+    if feed == Feed::OrderBook {
+        // books5 is snapshot-only. Some frames omit the action field.
+        ensure!(
+            matches!(packet.action, None | Some("snapshot")),
+            "Unexpected OKX order book delta"
+        );
+    }
+    ensure!(
+        packet.event.is_some() == packet.data.is_empty(),
+        "Malformed OKX data packet"
+    );
+    Ok(packet.data)
+}
+
+fn check_trade_id(id: &str) -> Result<()> {
+    ensure!(
+        (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()),
+        "Invalid OKX trade ID"
+    );
+    Ok(())
+}
+
+// Compare decimal cursors without narrowing or rewriting native trade IDs.
+fn cursor_key(id: &str) -> (usize, &str) {
+    let digits = id.trim_start_matches('0');
+    (digits.len(), digits)
+}
+
+impl Fill<'_> {
+    fn trade(self, instrument: &str, config: &Subscription, received_ms: u64) -> Result<Trade> {
+        ensure!(self.inst_id == instrument, "Unexpected OKX instrument");
+        check_amount(&self.px)?;
+        check_amount(&self.sz)?;
+        check_trade_id(&self.trade_id)?;
+        let trade_ms = epoch_ms(self.ts.parse().context("Invalid OKX trade timestamp")?)?;
+        let (first_id, last_id, trade_count) = match config.feed {
+            Feed::Trades => {
+                ensure!(
+                    self.count.is_none(),
+                    "Unexpected OKX aggregate in individual trades"
+                );
+                (None, None, None)
+            }
+            Feed::AggTrades => {
+                // OKX reports the last underlying fill ID and the number of
+                // consecutive matches in this aggregate, not a new sequence.
+                let id = self
+                    .trade_id
+                    .parse::<u64>()
+                    .context("Invalid OKX aggregate trade ID")?;
+                let count = self
+                    .count
+                    .context("Missing OKX trade count")?
+                    .parse::<u64>()?;
+                let first = count
+                    .checked_sub(1)
+                    .and_then(|n| id.checked_sub(n))
+                    .context("Invalid OKX aggregate trade range")?;
+                (Some(first), Some(id), Some(count))
+            }
+            _ => bail!("Expected an OKX trade subscription"),
+        };
+        Ok(Trade {
+            recovered: false,
+            id: TradeId::Text(self.trade_id),
+            price: self.px,
+            // Spot sizes are base units. SWAP sizes are contract counts and
+            // must not be reinterpreted as units of the underlying asset.
+            quantity: self.sz,
+            quantity_unit: (config.market == Market::Futures).then(|| "contracts".into()),
+            trade_count,
+            quote_quantity: None,
+            is_rpi_trade: None,
+            buyer_maker: matches!(self.side, Side::Sell),
+            trade_ms,
+            event_ms: None,
+            received_ms,
+            first_id,
+            last_id,
+        })
+    }
+}
+
+fn instruments(bytes: &[u8], market: Market) -> Result<BTreeMap<String, String>> {
+    let mut candidates = BTreeMap::new();
+    for item in response::<Instrument>(bytes)? {
+        let Some(symbol) = item.canonical(market) else {
+            continue;
+        };
+        // Discard ambiguous symbols instead of choosing a market by API order.
+        candidates
+            .entry(symbol)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(item.inst_id));
+    }
+    let pairs: BTreeMap<_, _> = candidates
+        .into_iter()
+        .filter_map(|(symbol, wire)| Some((symbol, wire?)))
+        .collect();
+    ensure!(!pairs.is_empty(), "No supported OKX instruments found");
+    Ok(pairs)
+}
+
+pub struct Okx {
+    http: Client,
+    spot: Catalog,
+    swaps: Catalog,
+    next_connection: Mutex<Instant>,
+    next_history: Mutex<Instant>,
+}
+
+impl Okx {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            http: Client::new()?,
+            spot: Catalog::default(),
+            swaps: Catalog::default(),
+            next_connection: Mutex::new(Instant::now()),
+            next_history: Mutex::new(Instant::now()),
+        })
+    }
+
+    async fn fetch(&self, market: Market) -> Result<BTreeMap<String, String>> {
+        let url = match market {
+            Market::Spot => SPOT,
+            Market::Futures => SWAPS,
+        };
+        let body = self.http.get(url).await?;
+        tokio::task::spawn_blocking(move || instruments(&body, market)).await?
+    }
+
+    async fn catalog(&self, market: Market) -> Result<Arc<BTreeMap<String, String>>> {
+        let cache = match market {
+            Market::Spot => &self.spot,
+            Market::Futures => &self.swaps,
+        };
+        cache.load(self.fetch(market)).await
+    }
+
+    async fn instrument(&self, config: &Subscription) -> Result<String> {
+        self.catalog(config.market)
+            .await?
+            .get(&config.symbol)
+            .cloned()
+            .context("Unknown OKX instrument")
+    }
+
+    async fn history_page(&self, instrument: &str, cursor: Option<&str>) -> Result<Vec<u8>> {
+        let mut url = format!("{HISTORY}?instId={instrument}&type=1&limit={PAGE_SIZE}");
+        if let Some(id) = cursor {
+            // OKX calls the exclusive upper bound for older trades "after".
+            url.push_str("&after=");
+            url.push_str(id);
+        }
+        // Share the 20 requests per 2 seconds IP budget across spot and swaps.
+        pace(&self.next_history, Duration::from_millis(125)).await;
+        self.http.get(&url).await
+    }
+}
+
+#[async_trait::async_trait]
+impl Exchange for Okx {
+    fn feeds(&self) -> &'static [Feed] {
+        &[
+            Feed::Trades,
+            Feed::AggTrades,
+            Feed::OrderBook,
+            Feed::Liquidations,
+            Feed::OpenInterest,
+            Feed::MarkPrice,
+        ]
+    }
+
+    async fn pairs(&self, market: Market) -> Result<Vec<String>> {
+        Ok(self.catalog(market).await?.keys().cloned().collect())
+    }
+
+    fn history_mode(&self, feed: Feed) -> HistoryMode {
+        // History omits the taker order that determines aggregate boundaries.
+        match feed {
+            Feed::Trades => HistoryMode::Paged,
+            _ => HistoryMode::None,
+        }
+    }
+
+    async fn history(&self, config: &Subscription, before: Option<&TradeId>) -> Result<Vec<Trade>> {
+        ensure!(
+            config.feed == Feed::Trades,
+            "OKX history only supports individual trades"
+        );
+        let cursor = match before {
+            Some(TradeId::Text(id)) => {
+                check_trade_id(id)?;
+                Some(id.as_str())
+            }
+            Some(_) => bail!("Expected an OKX trade ID string"),
+            None => None,
+        };
+        let instrument = self.instrument(config).await?;
+        let body = self.history_page(&instrument, cursor).await?;
+        let received_ms = now_ms();
+        let fills = response::<Fill<'_>>(&body)?;
+        ensure!(fills.len() <= PAGE_SIZE, "Oversized OKX history page");
+        let mut upper = cursor.map(cursor_key);
+        for fill in &fills {
+            let key = cursor_key(&fill.trade_id);
+            ensure!(
+                upper.is_none_or(|bound| key < bound),
+                "OKX history did not advance"
+            );
+            upper = Some(key);
+        }
+        fills
+            .into_iter()
+            .map(|fill| {
+                let mut trade = fill.trade(&instrument, config, received_ms)?;
+                trade.recovered = true;
+                Ok(trade)
+            })
+            .collect()
+    }
+
+    async fn stream(&self, config: &Subscription, sink: &mut Sink) -> Result<()> {
+        let instrument = self.instrument(config).await?;
+        let (url, _) = endpoint(config.feed);
+        // Both endpoints share OKX's three handshakes per IP per second.
+        pace(&self.next_connection, Duration::from_millis(350)).await;
+        let mut socket = Socket::connect(url).await?;
+        socket.send(subscription(config.feed, &instrument)).await?;
+
+        // OKX's 30-second idle deadline uses text ping/pong, separate from
+        // WebSocket control frames. Quiet instruments can stay idle indefinitely.
+        let mut first = true;
+        let mut pong_due = None;
+        loop {
+            let (text, received, received_ms) = if first {
+                timeout(Duration::from_secs(10), socket.receive())
+                    .await
+                    .context("OKX subscription timed out")??
+            } else if let Some(deadline) = pong_due {
+                timeout_at(deadline, socket.receive())
+                    .await
+                    .context("OKX heartbeat timed out")??
+            } else {
+                match timeout(Duration::from_secs(15), socket.receive()).await {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        socket.send("ping").await?;
+                        pong_due = Some(tokio::time::Instant::now() + Duration::from_secs(10));
+                        continue;
+                    }
+                }
+            };
+            if !first && text == "pong" {
+                pong_due = None;
+                continue;
+            }
+            // A valid first data frame can precede the subscription acknowledgement.
+            if config.feed.is_trade() {
+                let fills = packet::<Fill<'_>>(text.as_bytes(), config.feed, &instrument)?;
+                if first {
+                    sink.connected();
+                }
+                for fill in fills {
+                    sink.push(fill.trade(&instrument, config, received_ms)?, received)
+                        .await?;
+                }
+            } else {
+                let rows = observations::decode(text.as_bytes(), config, &instrument, received_ms)?;
+                if first {
+                    sink.connected();
+                }
+                for row in rows {
+                    sink.observe(row, received).await?;
+                }
+            }
+            first = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "Queries live OKX spot and swap trade history"]
+    async fn live_history_cursor_and_fill_identity() -> Result<()> {
+        let client = Okx::new()?;
+        for market in [Market::Spot, Market::Futures] {
+            let config = Subscription {
+                exchange: "okx".into(),
+                market,
+                symbol: "BTCUSDT".into(),
+                feed: Feed::Trades,
+                interval_minutes: 15,
+                retention_hours: 48,
+            };
+            let instrument = client.instrument(&config).await?;
+            let body = client.history_page(&instrument, None).await?;
+            let latest = response::<Fill<'_>>(&body)?;
+            ensure!(latest.len() >= 4, "Too few recent OKX fills");
+
+            // An interior cursor gives a stable overlap even as new trades arrive.
+            let index = latest.len() / 2;
+            let cursor = TradeId::Text(latest[index].trade_id.clone());
+            let expected = &latest[index + 1..];
+            let start = now_ms();
+            let older = client.history(&config, Some(&cursor)).await?;
+            let end = now_ms();
+            assert!((expected.len()..=PAGE_SIZE).contains(&older.len()));
+            for (raw, row) in expected.iter().zip(&older) {
+                assert_eq!(row.id, TradeId::Text(raw.trade_id.clone()));
+                assert_eq!(row.trade_ms, raw.ts.parse::<u64>()?);
+                assert_eq!(row.price, raw.px);
+                assert_eq!(row.quantity, raw.sz);
+                assert_eq!(
+                    row.quantity_unit.as_deref(),
+                    (market == Market::Futures).then_some("contracts")
+                );
+                assert_eq!(row.buyer_maker, matches!(raw.side, Side::Sell));
+                assert!(row.recovered && row.trade_count.is_none() && row.event_ms.is_none());
+                assert!((start..=end).contains(&row.received_ms));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn individual_and_aggregated_fills_use_distinct_okx_channels() {
+        assert_eq!(
+            endpoint(Feed::Trades),
+            ("wss://ws.okx.com/ws/v5/business", "trades-all")
+        );
+        assert_eq!(
+            endpoint(Feed::AggTrades),
+            ("wss://ws.okx.com/ws/v5/public", "trades")
+        );
+    }
+
+    #[test]
+    fn only_liquidations_subscribe_to_the_entire_swap_market() -> Result<()> {
+        for (feed, channel) in [
+            (Feed::OrderBook, "books5"),
+            (Feed::OpenInterest, "open-interest"),
+            (Feed::MarkPrice, "mark-price"),
+            (Feed::Liquidations, "liquidation-orders"),
+        ] {
+            assert_eq!(endpoint(feed), (PUBLIC, channel));
+            let request: serde_json::Value =
+                serde_json::from_str(&subscription(feed, "BTC-USDT-SWAP"))?;
+            let expected = if feed == Feed::Liquidations {
+                json!({"channel": channel, "instType":"SWAP"})
+            } else {
+                json!({"channel": channel, "instId":"BTC-USDT-SWAP"})
+            };
+            assert_eq!(request, json!({"op":"subscribe", "args":[expected]}));
+        }
+        Ok(())
+    }
+}

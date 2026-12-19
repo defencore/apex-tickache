@@ -1,0 +1,236 @@
+[
+  {
+    "stream": "bybit-futures-BTCUSDT-trades",
+    "start_ms": 1797679740000,
+    "trades": [
+      {
+        "id": "78b2fb84-2afc-521f-9e02-bcaff38541bd",
+        "price": "47232.60",
+        "quantity": "0.001",
+        "is_rpi_trade": false,
+        "buyer_maker": false,
+        "trade_ms": 1797679767385,
+        "event_ms": 1797679767387,
+        "received_ms": 1797679767540,
+        "first_id": null,
+        "last_id": null
+      },
+      {
+        "id": "9ded00fb-21be-51e6-98c3-7e8361f1d31e",
+        "price": "47232.60",
+        "quantity": "0.001",
+        "is_rpi_trade": false,
+        "buyer_maker": false,
+        "trade_ms": 1797679767386,
+        "event_ms": 1797679767388,
+        "received_ms": 1797679767540,
+        "first_id": null,
+        "last_id": null
+      },
+      {
+        "id": "4dba31cb-ac81-5c0b-9b3a-53a4edae2a55",
+        "price": "47232.60",
+        "quantity": "0.001",
+        "is_rpi_trade": false,
+        "buyer_maker": false,
+        "trade_ms": 1797679767388,
+        "event_ms": 1797679767389,
+        "received_ms": 1797679767540,
+        "first_id": null,
+        "last_id": null
+      },
+      {
+        "id": "0b105096-7dbe-5c27-a3b5-2ba319fdba2e",
+        "price": "47232.60",
+        "quantity": "0.001",
+        "is_rpi_trade": false,
+        "buyer_maker": false,
+        "trade_ms": 1797679767388,
+        "event_ms": 1797679767390,
+        "received_ms": 1797679767540,
+        "first_id": null,
+        "last_id": null
+      },
+      {
+        "id": "b4dff927-df97-52d1-917f-c99dbb4ae7bd",
+        "price": "47232.60",
+        "quantity": "0.002",
+        "is_rpi_trade": false,
+        "buyer_maker": false,
+        "trade_ms": 1797679767397,
+        "event_ms": 1797679767399,
+        "received_ms": 1797679767540,
+        "first_id": null,
+        "last_id": null
+      },
+      {
+        "id": "8a8a4bb4-dc94-5a34-8c45-bfa930271c7c",
+        "price": "47232.60",
+        "quantity": "0.001",
+        "is_rpi_trade": false,
+        "buyer_maker": false,
+        "trade_ms": 1797679767397,
+        "event_ms": 1797679767399,
+        "received_ms": 1797679767540,
+        "first_id": null,
+        "last_id": null
+      }
+    ]
+  },
+  {
+    "stream": "hyperliquid-futures-BTCUSD-trades",
+    "start_ms": 1797679740000,
+    "trades": [
+      {
+        "id": 1094136179024927,
+        "price": "47232.0",
+        "quantity": "0.00069",
+        "buyer_maker": true,
+        "trade_ms": 1797679772023,
+        "event_ms": null,
+        "received_ms": 1797679772512,
+        "first_id": null,
+        "last_id": null
+      },
+      {
+        "id": 215043442904048,
+        "price": "47233.0",
+        "quantity": "0.00042",
+        "buyer_maker": false,
+        "trade_ms": 1797679772655,
+        "event_ms": null,
+        "received_ms": 1797679773399,
+        "first_id": null,
+        "last_id": null
+      },
+      {
+        "id": 617048572794463,
+        "price": "47233.0",
+        "quantity": "0.00025",
+        "buyer_maker": false,
+        "trade_ms": 1797679774066,
+        "event_ms": null,
+        "received_ms": 1797679774447,
+        "first_id": null,
+        "last_id": null
+      },
+      {
+        "id": 222609824094899,
+        "price": "47232.0",
+        "quantity": "0.00291",
+        "buyer_maker": true,
+        "trade_ms": 1797679774199,
+        "event_ms": null,
+        "received_ms": 1797679774648,
+        "first_id": null,
+        "last_id": null
+      },
+      {
+        "id": 545946174804002,
+        "price": "47232.0",
+        "quantity": "0.03215",
+        "buyer_maker": true,
+        "trade_ms": 1797679774199,
+        "event_ms": null,
+        "received_ms": 1797679774648,
+        "first_id": null,
+        "last_id": null
+      },
+      {
+        "id": 1050365319381718,
+        "price": "47233.0",
+        "quantity": "0.34547",
+        "buyer_maker": false,
+        "trade_ms": 1797679774473,
+        "event_ms": null,
+        "received_ms": 1797679774856,
+        "first_id": null,
+        "last_id": null
+      }
+    ]
+  },
+  {
+    "stream": "okx-futures-BTCUSDT-agg_trades",
+    "start_ms": 1797679740000,
+    "trades": [
+      {
+        "id": "3322441121",
+        "quantity_unit": "contracts",
+        "trade_count": 1,
+        "price": "47231.5",
+        "quantity": "0.51",
+        "buyer_maker": false,
+        "trade_ms": 1797679773630,
+        "event_ms": null,
+        "received_ms": 1797679773763,
+        "first_id": 3322441121,
+        "last_id": 3322441121
+      },
+      {
+        "id": "3322441122",
+        "quantity_unit": "contracts",
+        "trade_count": 1,
+        "price": "47231.5",
+        "quantity": "0.44",
+        "buyer_maker": false,
+        "trade_ms": 1797679774168,
+        "event_ms": null,
+        "received_ms": 1797679774320,
+        "first_id": 3322441122,
+        "last_id": 3322441122
+      },
+      {
+        "id": "3322441123",
+        "quantity_unit": "contracts",
+        "trade_count": 1,
+        "price": "47231.4",
+        "quantity": "0.06",
+        "buyer_maker": true,
+        "trade_ms": 1797679774265,
+        "event_ms": null,
+        "received_ms": 1797679774399,
+        "first_id": 3322441123,
+        "last_id": 3322441123
+      },
+      {
+        "id": "3322441125",
+        "quantity_unit": "contracts",
+        "trade_count": 2,
+        "price": "47231.5",
+        "quantity": "43.04",
+        "buyer_maker": false,
+        "trade_ms": 1797679774436,
+        "event_ms": null,
+        "received_ms": 1797679774568,
+        "first_id": 3322441124,
+        "last_id": 3322441125
+      },
+      {
+        "id": "3322441126",
+        "quantity_unit": "contracts",
+        "trade_count": 1,
+        "price": "47231.4",
+        "quantity": "1.05",
+        "buyer_maker": true,
+        "trade_ms": 1797679774701,
+        "event_ms": null,
+        "received_ms": 1797679774833,
+        "first_id": 3322441126,
+        "last_id": 3322441126
+      },
+      {
+        "id": "3322441127",
+        "quantity_unit": "contracts",
+        "trade_count": 1,
+        "price": "47231.4",
+        "quantity": "0.42",
+        "buyer_maker": true,
+        "trade_ms": 1797679775207,
+        "event_ms": null,
+        "received_ms": 1797679775448,
+        "first_id": 3322441127,
+        "last_id": 3322441127
+      }
+    ]
+  }
+]

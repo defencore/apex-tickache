@@ -1,0 +1,11 @@
+# Use a separate API hostname pointing at the VPS.
+# apex.tickache.defencore.com serves the static dashboard on GitHub Pages.
+# Keep the Rust listener bound to loopback. Caddy terminates TLS.
+ticks.example.com {
+    header {
+        X-Content-Type-Options nosniff
+        X-Frame-Options DENY
+        Referrer-Policy no-referrer
+    }
+    reverse_proxy 127.0.0.1:8787
+}

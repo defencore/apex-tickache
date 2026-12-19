@@ -1,0 +1,893 @@
+openapi: 3.1.0
+info:
+  title: APEX Tickache
+  version: 1.1.0
+  description: |
+    The service generates a bearer token in the data directory on first start.
+    Send it in the Authorization header for all /api/v1 operations. Use HTTPS
+    outside loopback. Authenticated responses carry Cache-Control no-store.
+    All timestamps are Unix milliseconds in UTC. Latencies are measured in
+    milliseconds, with up to three decimal places for local delays.
+    Snapshot windows include the start and exclude the end.
+    Live records are grouped by local receipt time
+    (received_ms). Trade recovery can add fills to a closed window while
+    preserving their actual history receipt time. Only closed,
+    non-empty windows are published. Retention preserves whole windows
+    overlapping the cutoff. For an exact time range, filter downloaded rows
+    by the timestamp you need.
+servers:
+  - url: http://127.0.0.1:8787
+    description: Default local listener
+security:
+  - bearer: []
+paths:
+  /healthz:
+    get:
+      operationId: health
+      summary: Probe service and writer health
+      description: A reconnecting exchange can coexist with a healthy service. Inspect /api/v1/status for feed errors.
+      security: []
+      responses:
+        '200':
+          description: Healthy
+          content:
+            application/json:
+              schema: {type: object, required: [status], properties: {status: {type: string, const: ok}}}
+        '503':
+          description: A worker has stalled or the service is busy for too long
+          content:
+            application/json:
+              schema: {type: object, required: [status], properties: {status: {type: string, const: busy_or_unhealthy}}}
+  /api/v1/exchanges:
+    get:
+      operationId: listExchanges
+      summary: List registered exchanges and the feeds each supports
+      responses:
+        '200':
+          description: |
+            Select an exchange, then a market in market_feeds to find valid
+            subscriptions. The feeds map combines both markets for each exchange.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [exchanges, feeds, market_feeds]
+                properties:
+                  exchanges:
+                    type: array
+                    uniqueItems: true
+                    items: {$ref: '#/components/schemas/Exchange'}
+                  feeds:
+                    type: object
+                    propertyNames: {$ref: '#/components/schemas/Exchange'}
+                    additionalProperties: {$ref: '#/components/schemas/FeedList'}
+                  market_feeds:
+                    type: object
+                    propertyNames: {$ref: '#/components/schemas/Exchange'}
+                    additionalProperties:
+                      type: object
+                      required: [spot, futures]
+                      properties:
+                        spot: {$ref: '#/components/schemas/FeedList'}
+                        futures: {$ref: '#/components/schemas/FeedList'}
+              example:
+                exchanges: [binance, bybit, hyperliquid, okx]
+                feeds:
+                  binance: [trades, agg_trades, order_book, liquidations, open_interest, mark_price]
+                  bybit: [trades, order_book, liquidations, open_interest, mark_price]
+                  hyperliquid: [trades, order_book, open_interest, mark_price]
+                  okx: [trades, agg_trades, order_book, liquidations, open_interest, mark_price]
+                market_feeds:
+                  binance:
+                    spot: [trades, agg_trades, order_book]
+                    futures: [trades, agg_trades, order_book, liquidations, open_interest, mark_price]
+                  bybit:
+                    spot: [trades, order_book]
+                    futures: [trades, order_book, liquidations, open_interest, mark_price]
+                  hyperliquid:
+                    spot: [trades, order_book]
+                    futures: [trades, order_book, open_interest, mark_price]
+                  okx:
+                    spot: [trades, agg_trades, order_book]
+                    futures: [trades, agg_trades, order_book, liquidations, open_interest, mark_price]
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/pairs:
+    get:
+      operationId: listPairs
+      summary: Discover tradable symbols on an exchange market
+      parameters:
+        - {in: query, name: exchange, required: true, schema: {$ref: '#/components/schemas/Exchange'}, example: binance}
+        - {in: query, name: market, required: true, schema: {$ref: '#/components/schemas/Market'}}
+      responses:
+        '200':
+          description: Sorted canonical symbols
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [symbols]
+                properties:
+                  symbols: {type: array, items: {$ref: '#/components/schemas/Symbol'}}
+              example: {symbols: [BTCUSDT, SOLUSDT]}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '502': {$ref: '#/components/responses/DiscoveryFailed'}
+  /api/v1/status:
+    get:
+      operationId: getStatus
+      summary: Inspect process, host, latency and stream metrics
+      responses:
+        '200':
+          description: Host samples refresh every two seconds. Measurements unavailable or still warming up are null. Latency counters reset on service restart.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Status'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/subscriptions:
+    get:
+      operationId: listSubscriptions
+      summary: List all saved streams, including paused ones
+      responses:
+        '200':
+          description: Stream configurations, cache totals, runtime state, recent feed quality and gap recovery progress
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Subscriptions'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+    post:
+      operationId: subscribe
+      summary: Create, resume or reconfigure a stream
+      description: |
+        The exchange, market, canonical symbol and feed identify a stream.
+        Reposting an active configuration is idempotent. Pause before changing
+        settings and clear cached data before changing the interval.
+        Select a feed from market_feeds[exchange][market] in GET /api/v1/exchanges.
+        The service accepts up to 32 saved streams. Binance Futures allows four
+        enabled trades subscriptions and twelve enabled open_interest subscriptions.
+        Hyperliquid allows ten enabled subscriptions across both markets combined.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - {$ref: '#/components/schemas/Configuration'}
+              unevaluatedProperties: false
+            example:
+              exchange: binance
+              market: futures
+              symbol: SOLUSDT
+              feed: trades
+              interval_minutes: 15
+              retention_hours: 48
+      responses:
+        '204': {description: Configuration saved and ingestion enabled}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413':
+          description: Request body exceeds 4096 bytes
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '415':
+          description: Expected a JSON content type
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '422':
+          description: Invalid JSON fields, types or enum values
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '500': {$ref: '#/components/responses/Failure'}
+        '502': {$ref: '#/components/responses/DiscoveryFailed'}
+  /api/v1/subscriptions/{id}:
+    delete:
+      operationId: pauseSubscription
+      summary: Pause a stream or forget a paused, empty stream
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+        - in: query
+          name: forget
+          description: Permanently remove the saved configuration after pausing and clearing it.
+          schema: {type: boolean, default: false}
+      responses:
+        '204': {description: Stream paused with retention still active or configuration removed}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/Failure'}
+  /api/v1/subscriptions/{id}/snapshots:
+    get:
+      operationId: listSnapshots
+      summary: List published windows overlapping the requested period
+      description: |
+        The period defaults to all retained snapshots. Results are chronological
+        and may be empty. Automatic trade recovery can revise a published
+        window's metadata and archive bytes. List snapshots again after recovery.
+        Download a window again when its recovered count increases. A completed
+        reconnect check can also change metadata without changing the archive.
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+        - {$ref: '#/components/parameters/From'}
+        - {$ref: '#/components/parameters/To'}
+      responses:
+        '200':
+          description: Published snapshot manifest
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Manifest'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/subscriptions/{id}/snapshots/{start}:
+    get:
+      operationId: downloadSnapshot
+      summary: Download a single published window
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+        - {$ref: '#/components/parameters/Start'}
+      responses:
+        '200': {$ref: '#/components/responses/Archive'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '410': {$ref: '#/components/responses/Gone'}
+        '429': {$ref: '#/components/responses/Busy'}
+        '500': {$ref: '#/components/responses/Failure'}
+  /api/v1/subscriptions/{id}/snapshots/{start}/preview:
+    get:
+      operationId: previewSnapshot
+      summary: Read up to ten rows from the beginning of a published window
+      description: |
+        Individual and aggregate trade feeds return a trades array. Order books,
+        liquidations, open interest and mark prices return a records array.
+        The decoder reads at most 2 MiB of compressed input and 64 KiB per row.
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+        - {$ref: '#/components/parameters/Start'}
+      responses:
+        '200':
+          description: Same row schema as the decompressed archive
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required: [trades]
+                    properties:
+                      trades: {type: array, minItems: 1, maxItems: 10, items: {$ref: '#/components/schemas/Trade'}}
+                  - type: object
+                    required: [records]
+                    properties:
+                      records: {type: array, minItems: 1, maxItems: 10, items: {$ref: '#/components/schemas/MarketRecord'}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '410': {$ref: '#/components/responses/Gone'}
+        '429': {$ref: '#/components/responses/Busy'}
+        '500': {$ref: '#/components/responses/Failure'}
+  /api/v1/subscriptions/{id}/download:
+    get:
+      operationId: downloadPeriod
+      summary: Stream whole published windows overlapping the requested period
+      description: |
+        Omit both bounds for the full retained history. Read every concatenated
+        gzip member in order. Verify Content-Length because a concurrent purge,
+        expiry or repair of a later member can interrupt the stream after headers.
+        Refresh the snapshot list before retrying.
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+        - {$ref: '#/components/parameters/From'}
+        - {$ref: '#/components/parameters/To'}
+      responses:
+        '200': {$ref: '#/components/responses/Archive'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '410': {$ref: '#/components/responses/Gone'}
+        '429': {$ref: '#/components/responses/Busy'}
+        '500': {$ref: '#/components/responses/Failure'}
+  /api/v1/cache/{id}:
+    delete:
+      operationId: clearCache
+      summary: Delete open and published data for one stream
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+      responses:
+        '204': {$ref: '#/components/responses/Cleared'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/Failure'}
+  /api/v1/cache:
+    delete:
+      operationId: clearAllCaches
+      summary: Delete open and published data for every stream
+      responses:
+        '204': {$ref: '#/components/responses/Cleared'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '500': {$ref: '#/components/responses/Failure'}
+  /api/v1/token:
+    post:
+      operationId: rotateToken
+      summary: Replace the token file and revoke the previous credential
+      responses:
+        '200':
+          description: Use this token for all subsequent requests
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token]
+                properties:
+                  token: {type: string, pattern: '^[0-9a-f]{64}$'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '500': {$ref: '#/components/responses/Failure'}
+  /api/v1/service/stop:
+    post:
+      operationId: stopService
+      summary: Drain requests and writers, then exit
+      responses:
+        '202': {description: Stop requested. Starting again requires an external process manager or local command.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /api/v1/service/restart:
+    post:
+      operationId: restartService
+      summary: Drain requests and writers, then restart in the same process
+      responses:
+        '202': {description: Restart requested. Reconnect after the listener returns.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409': {$ref: '#/components/responses/Conflict'}
+components:
+  securitySchemes:
+    bearer: {type: http, scheme: bearer, bearerFormat: 64 hexadecimal characters}
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      description: Exact stream ID returned by listSubscriptions.
+      schema: {type: string}
+      example: binance-futures-SOLUSDT-trades
+    Start:
+      name: start
+      in: path
+      required: true
+      description: Exact start_ms from listSnapshots.
+      schema: {$ref: '#/components/schemas/UInt'}
+    From:
+      name: from_ms
+      in: query
+      description: Inclusive receipt-time lower bound. Select windows whose end_ms is greater than this value.
+      schema: {type: integer, minimum: 0, default: 0}
+    To:
+      name: to_ms
+      in: query
+      description: Exclusive receipt-time upper bound, greater than from_ms. Select windows starting before it. Omit for no upper bound.
+      schema: {type: integer, minimum: 1}
+  responses:
+    Archive:
+      description: |
+        Gzip attachment with one member per window and one JSON object per line.
+        The manifest schema_version selects the row schema. Version 1 contains
+        Trade rows and version 2 contains MarketRecord rows.
+      headers:
+        Content-Length: {schema: {$ref: '#/components/schemas/UInt'}}
+        Content-Disposition: {schema: {type: string}}
+      content:
+        application/gzip: {schema: {type: string, format: binary}}
+    Cleared:
+      description: Data removed. Enabled streams resume collection and paused streams remain paused.
+    Unauthorized:
+      description: Missing or invalid bearer token
+      headers:
+        WWW-Authenticate: {schema: {type: string, const: Bearer}}
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    BadRequest:
+      description: Invalid path, query, JSON syntax, symbol, exchange, market or feed combination, or other invalid configuration
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        text/plain: {schema: {type: string}}
+    NotFound:
+      description: Unknown stream, unpublished window or empty download period
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    Conflict:
+      description: Stream limit, incompatible stream state or pending shutdown
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    Gone:
+      description: Snapshot expired, changed or was cleared before it could be opened. Refresh the list and retry.
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    Busy:
+      description: All eight shared preview and download slots are in use
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    Failure:
+      description: Internal or storage failure
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    DiscoveryFailed:
+      description: Exchange market discovery failed
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+    UInt: {type: integer, minimum: 0, maximum: 18446744073709551615}
+    NullableUInt: {type: [integer, 'null'], minimum: 0, maximum: 18446744073709551615}
+    TradeId:
+      description: |
+        Preserve the native ID as an unsigned 64-bit integer or an opaque
+        string. Bybit and OKX use string IDs. Hyperliquid IDs are nonsequential and
+        must be combined with the instrument and trade_ms to identify a fill.
+      oneOf:
+        - {$ref: '#/components/schemas/UInt'}
+        - {type: string, minLength: 1}
+    NullableId:
+      description: Native identifier, or null when the exchange omits it.
+      oneOf:
+        - {$ref: '#/components/schemas/UInt'}
+        - {type: string, minLength: 1}
+        - {type: 'null'}
+    GapCount:
+      $ref: '#/components/schemas/UInt'
+      description: |
+        Number of detected Binance trade or aggregate IDs still missing after
+        any recovery. All other feeds return zero.
+        A zero value does not guarantee complete coverage.
+    RecoveredCount:
+      $ref: '#/components/schemas/UInt'
+      description: Number of historical trades added to published snapshots. Recovery rows are excluded from live latency measurements.
+    RecoveryMode:
+      type: string
+      enum: [sequential, paged, recent, none]
+      description: |
+        Binance trades and aggregate trades use sequential IDs to detect gaps.
+        OKX individual trades use paged history after an interruption.
+        Bybit and Hyperliquid individual trades use recent history only.
+        These checks match native fills by ID and trade time within a stream.
+        OKX aggregate trades and all non-trade feeds use none.
+    PendingChecks:
+      $ref: '#/components/schemas/UInt'
+      default: 0
+      description: Number of reconnect checks awaiting a published result. Omitted when zero.
+    Reconciliation:
+      type: string
+      enum: [verified, recovered, partial, unrecoverable]
+      description: |
+        Worst completed reconnect check in the snapshot or across the stream's
+        retained snapshots. An absent result means coverage is unknown.
+        Verified means history covered the interruption and no fills were missing.
+        Recovered means history covered the interruption and fills were restored.
+        Partial means some fills were restored with incomplete history.
+        Unrecoverable means history was incomplete and no fills could be restored.
+        These results apply only to detected interruptions. They cannot guarantee
+        the completeness of a whole window or stream.
+    Decimal: {type: string, pattern: '^[0-9]+(\.[0-9]+)?$', maxLength: 64}
+    Symbol: {type: string, pattern: '^[A-Z0-9]{2,40}$'}
+    Exchange:
+      type: string
+      enum: [binance, bybit, hyperliquid, okx]
+    Market:
+      type: string
+      enum: [spot, futures]
+      description: |
+        All four exchanges support Spot and Futures. Futures covers Binance
+        USDⓈ-M perpetuals, Bybit linear perpetuals, OKX perpetual swaps, and
+        Hyperliquid default perpetuals. Hyperliquid perpetual symbols include
+        the USD suffix, for example BTCUSD.
+    Feed:
+      type: string
+      enum: [trades, agg_trades, order_book, liquidations, open_interest, mark_price]
+      description: |
+        trades delivers individual fills on all exchanges. Binance USDⓈ-M
+        polls recent trades about once a second with a maximum page of 1,000
+        fills and may miss IDs during outages or bursts. Other individual
+        trade feeds use WebSockets. Binance and OKX also support agg_trades.
+        All exchanges offer order_book on Spot and Futures. Futures markets
+        also offer open_interest and mark_price. Binance, Bybit and OKX
+        provide liquidations on Futures.
+    FeedList:
+      type: array
+      minItems: 1
+      uniqueItems: true
+      items: {$ref: '#/components/schemas/Feed'}
+    Configuration:
+      type: object
+      required: [exchange, market, symbol, feed, interval_minutes, retention_hours]
+      properties:
+        exchange: {$ref: '#/components/schemas/Exchange'}
+        market: {$ref: '#/components/schemas/Market'}
+        symbol:
+          type: string
+          description: Normalized to 2–40 uppercase ASCII letters and digits. Spaces, slashes, underscores and hyphens are stripped.
+          examples: [SOLUSDT, sol/usdt]
+        feed: {$ref: '#/components/schemas/Feed'}
+        interval_minutes:
+          type: integer
+          minimum: 1
+          maximum: 1440
+          description: A positive divisor of 1440. Windows align to midnight UTC.
+        retention_hours:
+          type: integer
+          minimum: 1
+          maximum: 720
+          description: Must cover at least one interval and at most 10000 intervals.
+      allOf:
+        - if:
+            properties:
+              market: {const: spot}
+          then:
+            properties:
+              feed: {enum: [trades, agg_trades, order_book]}
+        - if:
+            properties:
+              feed: {const: agg_trades}
+          then:
+            properties:
+              exchange: {enum: [binance, okx]}
+        - if:
+            properties:
+              feed: {const: liquidations}
+          then:
+            properties:
+              exchange: {enum: [binance, bybit, okx]}
+    ReceiveLatency:
+      type: [number, 'null']
+      minimum: 0
+      description: Local p99.9 in milliseconds from a complete frame or REST body to queue admission, including parsing and backpressure. Null before the first sample.
+    Recovery:
+      type: object
+      description: Progress of automatic trade recovery. See recovery_mode for available history.
+      required: [state, last_error]
+      properties:
+        state: {type: string, enum: [idle, pending, fetching, retrying, unavailable]}
+        last_error: {type: [string, 'null']}
+    Summary:
+      type: object
+      description: |
+        Sample count, latest value and nearest-rank percentiles in the quality
+        window. Values are null when there are no samples. Signed time differences
+        retain negative values. With fewer than 1000 samples, p999 (the 99.9th
+        percentile) is the largest value.
+      required: [samples, latest, p50, p95, p99, p999]
+      properties:
+        samples: {type: integer, minimum: 0, maximum: 2048}
+        latest: {type: [number, 'null']}
+        p50: {type: [number, 'null']}
+        p95: {type: [number, 'null']}
+        p99: {type: [number, 'null']}
+        p999: {type: [number, 'null']}
+    QualityThresholds:
+      type: object
+      required: [local_queue_p999_ms, idle_ms, min_samples]
+      properties:
+        local_queue_p999_ms: {type: number, const: 2}
+        idle_ms: {type: integer, const: 30000}
+        min_samples:
+          type: integer
+          enum: [5, 20]
+          description: Minimum sample count for a latency assessment, 20 for trade feeds and 5 for other feeds.
+    Quality:
+      type: object
+      description: |
+        Measurements for the latest 2048 rows received in the last 60 seconds.
+        The last row's timestamps remain available after it leaves this window.
+        A missing exchange timestamp leaves the corresponding measurements
+        unavailable. Local queue latency is measured independently.
+      required: [assessment, reason, window_ms, capacity, samples, server_ms, last_received_ms, last_event_ms, since_update_ms, negative_deltas, clock_skew, exchange_processing_ms, delivery_ms, local_queue_ms, thresholds]
+      properties:
+        assessment:
+          type: string
+          enum: [healthy, slow, idle, insufficient, clock_skew, no_timestamp, waiting, paused, retrying, connecting, failed]
+          description: |
+            A live liquidation stream can report waiting after 30 seconds
+            without a new liquidation. This is normal for sparse events.
+            The no_timestamp assessment indicates that the exchange omitted
+            source time, so source age cannot be measured.
+        reason: {type: string}
+        window_ms: {type: integer, const: 60000}
+        capacity: {type: integer, const: 2048}
+        samples: {type: integer, minimum: 0, maximum: 2048}
+        server_ms: {$ref: '#/components/schemas/UInt', description: Server time at measurement.}
+        last_received_ms: {$ref: '#/components/schemas/NullableUInt'}
+        last_event_ms: {$ref: '#/components/schemas/NullableUInt'}
+        since_update_ms:
+          type: [integer, 'null']
+          description: Milliseconds since the last receipt. Can be negative if the local clock moves backwards.
+        negative_deltas:
+          $ref: '#/components/schemas/UInt'
+          description: Number of negative age, exchange processing and delivery measurements. A row can contribute more than one.
+        clock_skew:
+          type: boolean
+          description: True when any measured time difference is negative or a receipt timestamp is in the future.
+        exchange_processing_ms:
+          $ref: '#/components/schemas/Summary'
+          description: Exchange event time minus trade or source time in milliseconds when the exchange supplies both timestamps.
+        delivery_ms:
+          $ref: '#/components/schemas/Summary'
+          description: Local receipt time minus exchange event time in milliseconds when the exchange supplies event time.
+        local_queue_ms:
+          $ref: '#/components/schemas/Summary'
+          description: Milliseconds from receiving a complete frame or REST body to queue admission, with up to three decimal places.
+        thresholds: {$ref: '#/components/schemas/QualityThresholds'}
+    TradeQuality:
+      allOf:
+        - {$ref: '#/components/schemas/Quality'}
+        - type: object
+          required: [last_trade_ms, since_trade_ms, trade_age_ms]
+          properties:
+            last_trade_ms: {$ref: '#/components/schemas/NullableUInt'}
+            since_trade_ms:
+              type: [integer, 'null']
+              description: Server time minus the last trade's exchange timestamp. Includes quiet time after receipt.
+            trade_age_ms:
+              $ref: '#/components/schemas/Summary'
+              description: Local receipt time minus exchange trade time in milliseconds.
+            thresholds:
+              type: object
+              required: [trade_age_p95_ms]
+              properties:
+                min_samples: {const: 20}
+                trade_age_p95_ms:
+                  type: integer
+                  enum: [500, 2000]
+                  description: Trade age threshold in milliseconds, 500 for WebSocket feeds and 2000 for REST polling.
+    MarketQuality:
+      allOf:
+        - {$ref: '#/components/schemas/Quality'}
+        - type: object
+          required: [last_source_ms, since_source_ms, source_age_ms]
+          properties:
+            last_source_ms: {$ref: '#/components/schemas/NullableUInt'}
+            since_source_ms:
+              type: [integer, 'null']
+              description: Server time minus the last record's source timestamp, or null when unavailable.
+            source_age_ms:
+              $ref: '#/components/schemas/Summary'
+              description: Local receipt time minus exchange source time in milliseconds, measured only for timestamped records.
+            thresholds:
+              type: object
+              required: [source_age_p95_ms]
+              properties:
+                min_samples: {const: 5}
+                source_age_p95_ms:
+                  $ref: '#/components/schemas/NullableUInt'
+                  description: Source age threshold in milliseconds for this feed.
+    Stream:
+      allOf:
+        - {$ref: '#/components/schemas/Configuration'}
+        - type: object
+          required: [id, state, last_error, last_received_ms, received, receive_p999_ms, queue_depth, current_rows, next_close_ms, snapshot_count, cache_bytes, gaps, recovered, recovery_mode, recovery, late_rows, reconnects]
+          properties:
+            id: {type: string, examples: [binance-futures-SOLUSDT-trades]}
+            symbol: {$ref: '#/components/schemas/Symbol'}
+            state: {type: string, enum: [connecting, live, retrying, paused, failed]}
+            last_error: {type: [string, 'null']}
+            last_received_ms: {$ref: '#/components/schemas/NullableUInt'}
+            received: {$ref: '#/components/schemas/UInt'}
+            receive_p999_ms: {$ref: '#/components/schemas/ReceiveLatency'}
+            queue_depth: {type: integer, minimum: 0, maximum: 2048}
+            current_rows: {$ref: '#/components/schemas/UInt'}
+            next_close_ms: {$ref: '#/components/schemas/UInt'}
+            snapshot_count: {$ref: '#/components/schemas/UInt'}
+            cache_bytes: {$ref: '#/components/schemas/UInt', description: Compressed published bytes plus open journal bytes.}
+            gaps: {$ref: '#/components/schemas/GapCount'}
+            recovered: {$ref: '#/components/schemas/RecoveredCount'}
+            recovery_mode: {$ref: '#/components/schemas/RecoveryMode'}
+            pending_checks: {$ref: '#/components/schemas/PendingChecks'}
+            reconciliation: {$ref: '#/components/schemas/Reconciliation'}
+            recovery: {$ref: '#/components/schemas/Recovery'}
+            late_rows: {$ref: '#/components/schemas/UInt'}
+            reconnects: {$ref: '#/components/schemas/UInt'}
+      if:
+        properties:
+          feed: {enum: [trades, agg_trades]}
+      then:
+        required: [trade_age_p999_ms, quality]
+        properties:
+          trade_age_p999_ms:
+            $ref: '#/components/schemas/NullableUInt'
+            description: Approximate p99.9 elapsed milliseconds from exchange trade time to local receipt, including polling and clock skew.
+          quality: {$ref: '#/components/schemas/TradeQuality'}
+      else:
+        required: [source_age_p999_ms, quality]
+        properties:
+          source_age_p999_ms:
+            $ref: '#/components/schemas/NullableUInt'
+            description: Approximate p99.9 elapsed milliseconds from source time to local receipt, or null when unavailable.
+          quality: {$ref: '#/components/schemas/MarketQuality'}
+          gaps: {const: 0}
+          recovered: {const: 0}
+          recovery_mode: {const: none}
+    Subscriptions:
+      type: object
+      required: [subscriptions]
+      properties:
+        subscriptions: {type: array, maxItems: 32, items: {$ref: '#/components/schemas/Stream'}}
+    Status:
+      allOf:
+        - {$ref: '#/components/schemas/Subscriptions'}
+        - type: object
+          required: [uptime_ms, samples, receive_p999_ms, cpu_percent, memory_bytes, host_cpu_percent, host_memory_bytes, host_memory_total_bytes, disk_free_bytes]
+          properties:
+            uptime_ms: {$ref: '#/components/schemas/UInt'}
+            samples: {$ref: '#/components/schemas/UInt'}
+            receive_p999_ms: {$ref: '#/components/schemas/ReceiveLatency'}
+            cpu_percent: {type: [number, 'null'], description: Process CPU with 100% per fully used logical core.}
+            memory_bytes: {$ref: '#/components/schemas/NullableUInt'}
+            host_cpu_percent: {type: [number, 'null']}
+            host_memory_bytes: {$ref: '#/components/schemas/NullableUInt'}
+            host_memory_total_bytes: {$ref: '#/components/schemas/NullableUInt'}
+            disk_free_bytes: {$ref: '#/components/schemas/NullableUInt'}
+    Manifest:
+      type: object
+      required: [schema_version, format, time_basis, snapshots]
+      properties:
+        schema_version:
+          type: integer
+          enum: [1, 2]
+          description: Version 1 covers trades and agg_trades. Version 2 covers order_book, liquidations, open_interest and mark_price.
+        format: {type: string, const: ndjson.gz}
+        time_basis:
+          type: string
+          const: received_ms
+          description: Live rows use receipt time. Recovered rows keep their later receipt time in the repaired window.
+        snapshots: {type: array, items: {$ref: '#/components/schemas/Snapshot'}}
+      if:
+        properties:
+          schema_version: {const: 1}
+      then:
+        properties:
+          snapshots:
+            items:
+              properties:
+                first_id: {$ref: '#/components/schemas/TradeId'}
+                last_id: {$ref: '#/components/schemas/TradeId'}
+      else:
+        properties:
+          snapshots:
+            items:
+              properties:
+                gaps: {const: 0}
+                recovered: {const: 0}
+    Snapshot:
+      type: object
+      required: [start_ms, end_ms, rows, bytes, first_id, last_id, partial, gaps, recovered]
+      properties:
+        start_ms: {$ref: '#/components/schemas/UInt'}
+        end_ms: {$ref: '#/components/schemas/UInt'}
+        rows: {$ref: '#/components/schemas/UInt'}
+        bytes: {$ref: '#/components/schemas/UInt', description: Compressed file length.}
+        first_id: {$ref: '#/components/schemas/NullableId', description: Native ID of the first row when available.}
+        last_id: {$ref: '#/components/schemas/NullableId', description: Native ID of the last row when available.}
+        last_trade_ms: {$ref: '#/components/schemas/UInt', description: Exchange timestamp of the last trade when available.}
+        partial:
+          type: boolean
+          description: |
+            Collection covered only part of the window or a known interruption
+            or ID gap occurred. This stays true even when recovery fills every
+            detected gap.
+        gaps: {$ref: '#/components/schemas/GapCount'}
+        recovered: {$ref: '#/components/schemas/RecoveredCount', default: 0}
+        pending_checks: {$ref: '#/components/schemas/PendingChecks'}
+        reconciliation: {$ref: '#/components/schemas/Reconciliation'}
+    QuantityUnit:
+      type: string
+      enum: [base, contracts]
+      description: Quantities are in units of the base asset or in contracts as specified by the exchange.
+    BookLevel:
+      type: array
+      description: A price followed by the quantity available at that price, both encoded as decimal strings.
+      minItems: 2
+      maxItems: 2
+      items: {$ref: '#/components/schemas/Decimal'}
+    MarketRecord:
+      type: object
+      description: |
+        A version 2 archive row. Each record includes the fields for its feed
+        at the top level. Exchanges can repeat identifiers or omit them entirely.
+        Repeated prices, timestamps or IDs can represent distinct observations.
+      required: [feed, id, source_ms, event_ms, received_ms]
+      properties:
+        feed: {type: string, enum: [order_book, liquidations, open_interest, mark_price]}
+        id: {$ref: '#/components/schemas/NullableId'}
+        source_ms:
+          $ref: '#/components/schemas/NullableUInt'
+          description: Exchange timestamp for the underlying observation, or null when unavailable.
+        event_ms:
+          $ref: '#/components/schemas/NullableUInt'
+          description: Separate exchange event timestamp, or null when unavailable.
+        received_ms:
+          $ref: '#/components/schemas/UInt'
+          description: Local receipt time used to assign the record to a window.
+      oneOf:
+        - type: object
+          description: An independent book snapshot with up to five levels on each side.
+          required: [bids, asks, quantity_unit]
+          properties:
+            feed: {const: order_book}
+            bids: {type: array, maxItems: 5, items: {$ref: '#/components/schemas/BookLevel'}}
+            asks: {type: array, maxItems: 5, items: {$ref: '#/components/schemas/BookLevel'}}
+            quantity_unit: {$ref: '#/components/schemas/QuantityUnit'}
+        - type: object
+          description: A liquidation reported by the exchange. Public feeds may omit orders during bursts.
+          required: [side, price, price_type, quantity, quantity_unit]
+          properties:
+            feed: {const: liquidations}
+            side:
+              type: string
+              enum: [buy, sell]
+              description: Direction of the liquidation order. A sell closes a long and a buy closes a short.
+            price: {$ref: '#/components/schemas/Decimal'}
+            price_type:
+              type: string
+              enum: [order, bankruptcy, liquidation_mark]
+              description: Binance reports the order price, Bybit the bankruptcy price and OKX the mark price at liquidation.
+            quantity:
+              $ref: '#/components/schemas/Decimal'
+              description: Liquidation size reported by the venue. Binance supplies the original order quantity and Bybit supplies the executed quantity.
+            quantity_unit: {$ref: '#/components/schemas/QuantityUnit'}
+            average_price: {$ref: '#/components/schemas/Decimal', description: Average execution price when supplied.}
+            filled_quantity: {$ref: '#/components/schemas/Decimal', description: Cumulative filled quantity when supplied.}
+        - type: object
+          required: [open_interest, quantity_unit]
+          properties:
+            feed: {const: open_interest}
+            open_interest: {$ref: '#/components/schemas/Decimal'}
+            quantity_unit: {$ref: '#/components/schemas/QuantityUnit'}
+        - type: object
+          required: [mark_price]
+          properties:
+            feed: {const: mark_price}
+            mark_price: {$ref: '#/components/schemas/Decimal'}
+            index_price:
+              $ref: '#/components/schemas/Decimal'
+              description: Exchange index price or Hyperliquid oracle price when available.
+            funding_rate:
+              type: string
+              pattern: '^-?[0-9]+(\.[0-9]+)?$'
+              description: Signed decimal funding rate when supplied by the exchange.
+            next_funding_ms: {$ref: '#/components/schemas/UInt', description: Scheduled time of the next funding payment.}
+    Trade:
+      type: object
+      required: [id, price, quantity, buyer_maker, trade_ms, event_ms, received_ms]
+      properties:
+        id:
+          $ref: '#/components/schemas/TradeId'
+          description: Native fill ID for individual trades. Binance aggregates carry an aggregate ID. OKX aggregates carry the last underlying trade ID.
+        price: {$ref: '#/components/schemas/Decimal'}
+        quantity: {$ref: '#/components/schemas/Decimal'}
+        quantity_unit:
+          type: string
+          const: contracts
+          description: OKX Futures quantities count contracts. This field is omitted for other instruments.
+        trade_count:
+          type: integer
+          minimum: 1
+          maximum: 18446744073709551615
+          description: Number of underlying fills reported for an OKX aggregate.
+        quote_quantity: {$ref: '#/components/schemas/Decimal'}
+        is_rpi_trade: {type: boolean}
+        buyer_maker: {type: boolean}
+        trade_ms: {$ref: '#/components/schemas/UInt', description: Exchange trade timestamp.}
+        event_ms: {$ref: '#/components/schemas/NullableUInt', description: Exchange event timestamp when available.}
+        received_ms:
+          $ref: '#/components/schemas/UInt'
+          description: |
+            Local receipt timestamp shared by fills in the same WebSocket
+            message or REST response. For recovered rows this records the
+            history or replay receipt and can fall outside the snapshot interval.
+        recovered:
+          type: boolean
+          const: true
+          description: Present only for trades restored by automatic trade recovery.
+        first_id: {$ref: '#/components/schemas/NullableUInt', description: First underlying fill ID when an aggregate provides a range.}
+        last_id: {$ref: '#/components/schemas/NullableUInt', description: Last underlying fill ID when an aggregate provides a range.}

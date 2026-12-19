@@ -1,0 +1,574 @@
+mod reconcile;
+mod recovery;
+
+use crate::{
+    metrics::{Latency, quality::Quality},
+    model::{
+        Exchange, Feed, HistoryMode, IdPolicy, Interruption, Observation, Reconciliation, Record,
+        Snapshot, Subscription, Trade, now_ms,
+    },
+    storage::Store,
+};
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{Notify, mpsc, oneshot},
+    task::JoinHandle,
+    time::sleep,
+};
+
+const CAPACITY: usize = 2048;
+
+#[derive(Default)]
+struct Cache {
+    current_rows: u64,
+    current_bytes: u64,
+    current_gaps: u64,
+    bytes: u64,
+    gaps: u64,
+    snapshots: Vec<Snapshot>,
+    recovered: u64,
+    active_gaps: Option<(u64, Vec<(u64, u64)>)>,
+    active_checks: Option<(u64, Vec<Interruption>)>,
+    pending_checks: usize,
+    reconciliation: Option<Reconciliation>,
+}
+
+impl Cache {
+    fn update(&mut self, store: &Store) {
+        self.current_rows = store.current_rows();
+        self.current_bytes = store.current_bytes();
+        self.current_gaps = store.current_gaps();
+        self.active_gaps = store
+            .active_gaps()
+            .map(|(start, ranges)| (start, ranges.to_vec()));
+        let checks = store.active_checks();
+        if self.active_checks.as_ref().map(|(t, v)| (*t, v.len()))
+            != checks.map(|(t, v)| (t, v.len()))
+        {
+            self.active_checks = checks.map(|(start, gaps)| (start, gaps.to_vec()));
+        }
+        let list = store.snapshots();
+        if self.snapshots.len() != list.len()
+            || self.snapshots.last().map(|s| s.start_ms) != list.last().map(|s| s.start_ms)
+        {
+            // The writer only expires a prefix and appends at the end.
+            // Avoid cloning every retained native ID on every rotation.
+            if let Some(first) = list.first() {
+                let expired = self
+                    .snapshots
+                    .partition_point(|s| s.start_ms < first.start_ms);
+                self.snapshots.drain(..expired);
+                self.snapshots
+                    .extend_from_slice(&list[self.snapshots.len()..]);
+            } else {
+                self.snapshots.clear();
+            }
+            self.totals();
+        }
+    }
+    fn totals(&mut self) {
+        self.bytes = self.snapshots.iter().map(|s| s.bytes).sum();
+        self.gaps = self.snapshots.iter().map(|s| s.gaps).sum();
+        self.recovered = self.snapshots.iter().map(|s| s.recovered).sum();
+        self.pending_checks = self.snapshots.iter().map(|s| s.interruptions.len()).sum();
+        self.reconciliation = self.snapshots.iter().filter_map(|s| s.reconciliation).max();
+    }
+}
+
+struct Health {
+    state: &'static str,
+    error: Option<String>,
+    heartbeat: Instant,
+}
+
+struct Stats {
+    latency: Latency,
+    age: Latency,
+    quality: Quality,
+    recovery: Mutex<recovery::Status>,
+    wake: Notify,
+    replay: Mutex<Option<(Interruption, Vec<Trade>)>>,
+    last_received: AtomicU64,
+    retries: AtomicU64,
+    late: AtomicU64,
+    health: Mutex<Health>,
+    cache: Mutex<Cache>,
+}
+impl Stats {
+    fn new(store: &Store) -> Self {
+        let mut cache = Cache::default();
+        cache.update(store);
+        Self {
+            latency: Latency::default(),
+            age: Latency::default(),
+            quality: Quality::default(),
+            recovery: Mutex::default(),
+            wake: Notify::new(),
+            replay: Mutex::default(),
+            last_received: AtomicU64::new(0),
+            retries: AtomicU64::new(0),
+            late: AtomicU64::new(0),
+            health: Mutex::new(Health {
+                state: "paused",
+                error: None,
+                heartbeat: Instant::now(),
+            }),
+            cache: Mutex::new(cache),
+        }
+    }
+    fn state(&self, state: &'static str, error: Option<String>) {
+        let mut h = self.health.lock().unwrap();
+        if h.state != "failed" {
+            h.state = state;
+            h.error = error;
+        }
+    }
+}
+
+enum Command {
+    Row(Record),
+    Tick(u64),
+    Interrupted,
+    Replay(Vec<Trade>),
+    Stage {
+        start: u64,
+        gap: Interruption,
+        bytes: Vec<u8>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    Repair(
+        Box<crate::storage::repair::Prepared>,
+        oneshot::Sender<Result<bool>>,
+    ),
+    Control(Control, oneshot::Sender<()>),
+}
+
+pub(super) enum Control {
+    Pause,
+    Clear,
+    Configure(Subscription),
+}
+
+/// The socket path touches only the bounded queue and a few atomic counters.
+/// Full queues apply backpressure, including that wait in receive latency.
+pub struct Sink {
+    tx: mpsc::Sender<Command>,
+    stats: Arc<Stats>,
+    total: Arc<Latency>,
+    cursor: Option<u64>,
+    policy: IdPolicy,
+    feed: Feed,
+    started: u64,
+}
+
+impl Sink {
+    pub fn started_ms(&self) -> u64 {
+        self.started
+    }
+    pub fn last_id(&self) -> Option<u64> {
+        self.cursor
+    }
+    /// The initial replay from a venue is history. It must never enter
+    /// live timing samples or populate a newly created subscription.
+    pub async fn replay(&self, rows: Vec<Trade>) -> Result<()> {
+        self.tx
+            .send(Command::Replay(rows))
+            .await
+            .context("Writer unavailable")
+    }
+
+    pub fn connected(&self) {
+        self.stats.state("live", None);
+    }
+
+    pub async fn push(&mut self, trade: Trade, received: Instant) -> Result<()> {
+        let id = if self.policy == IdPolicy::Sequential {
+            let n = trade.id.number().context("Expected numeric trade ID")?;
+            if self.cursor.is_some_and(|cursor| n <= cursor) {
+                return Ok(());
+            }
+            Some(n)
+        } else {
+            None
+        };
+        anyhow::ensure!(self.feed.is_trade(), "Unexpected trade for this feed");
+        self.enqueue(Record::Trade(trade), received, id).await
+    }
+
+    pub async fn observe(&mut self, row: Observation, received: Instant) -> Result<()> {
+        row.validate(self.feed)?;
+        self.enqueue(Record::Observation(row), received, None).await
+    }
+
+    async fn enqueue(&mut self, row: Record, received: Instant, id: Option<u64>) -> Result<()> {
+        let arrival = row.received_ms();
+        let (source_ms, event_ms) = match &row {
+            Record::Trade(trade) => (Some(trade.trade_ms), trade.event_ms),
+            Record::Observation(o) => (o.source_ms, o.event_ms),
+        };
+        let age = source_ms.and_then(|ms| arrival.checked_sub(ms));
+        self.tx
+            .send(Command::Row(row))
+            .await
+            .context("Writer unavailable")?;
+        let elapsed = received.elapsed();
+        self.cursor = id;
+        self.stats.latency.record(elapsed);
+        self.total.record(elapsed);
+        self.stats
+            .quality
+            .record(arrival, source_ms, event_ms, elapsed);
+        if let Some(age) = age {
+            self.stats.age.record(Duration::from_millis(age));
+        }
+        self.stats.last_received.store(arrival, Relaxed);
+        Ok(())
+    }
+
+    async fn supervise(mut self, adapter: Arc<dyn Exchange>, config: Subscription) {
+        let mut backoff = 1;
+        loop {
+            let since = Instant::now();
+            let result = adapter.stream(&config, &mut self).await;
+            let error = result
+                .err()
+                .map_or_else(|| "Stream ended".into(), |e| format!("{e:#}"));
+            if self.tx.send(Command::Interrupted).await.is_err() {
+                return;
+            }
+            tracing::warn!(stream=%config.id(),%error,"Reconnecting");
+            self.stats.state("retrying", Some(error));
+            self.stats.retries.fetch_add(1, Relaxed);
+            if since.elapsed() > Duration::from_secs(60) {
+                backoff = 1;
+            }
+            sleep(Duration::from_secs(backoff) + Duration::from_millis(rand::random_range(0..500)))
+                .await;
+            backoff = (backoff * 2).min(60);
+        }
+    }
+}
+
+fn write_loop(mut store: Store, mut rx: mpsc::Receiver<Command>, stats: &Stats) -> Result<()> {
+    let mut replay = Vec::new();
+    while let Some(message) = rx.blocking_recv() {
+        let mut ack = None;
+        let old_len = store.snapshots().len();
+        let old_count = store.active_checks().map_or(0, |(_, gaps)| gaps.len());
+        match message {
+            Command::Row(row) => {
+                if !store.append_record(&row)? && store.is_late(&row) {
+                    stats.late.fetch_add(1, Relaxed);
+                }
+                if !replay.is_empty()
+                    && let Some((_, checks)) = store.active_checks()
+                    && (old_len != store.snapshots().len() || old_count != checks.len())
+                {
+                    *stats.replay.lock().unwrap() =
+                        Some((checks.last().unwrap().clone(), std::mem::take(&mut replay)));
+                }
+                if old_len == store.snapshots().len()
+                    && old_count == store.active_checks().map_or(0, |(_, gaps)| gaps.len())
+                {
+                    continue;
+                }
+            }
+            Command::Tick(now) => store.tick(now)?,
+            Command::Repair(prepared, reply) => {
+                let start = prepared.snapshot.start_ms;
+                let result = store.commit_repair(*prepared);
+                if matches!(result, Ok(true)) {
+                    let mut cache = stats.cache.lock().unwrap();
+                    let i = store
+                        .snapshots()
+                        .binary_search_by_key(&start, |s| s.start_ms)
+                        .expect("published revision");
+                    cache.snapshots[i].clone_from(&store.snapshots()[i]);
+                    cache.totals();
+                }
+                let _ = reply.send(result);
+                continue;
+            }
+            Command::Stage {
+                start,
+                gap,
+                bytes,
+                reply,
+            } => {
+                let _ = reply.send(store.stage_history(start, &gap, &bytes));
+                continue;
+            }
+            Command::Replay(rows) => {
+                if store.awaiting_resume() {
+                    replay = rows;
+                }
+                continue;
+            }
+            Command::Interrupted => {
+                replay = Vec::new();
+                store.interrupt();
+                continue;
+            }
+            Command::Control(action, done) => {
+                replay = Vec::new();
+                *stats.replay.lock().unwrap() = None;
+                match action {
+                    Control::Clear => store.clear(now_ms())?,
+                    Control::Pause => {
+                        store.mark_partial();
+                        store.shutdown()?;
+                    }
+                    Control::Configure(config) => store.configure(&config, now_ms())?,
+                }
+                ack = Some(done);
+            }
+        }
+        stats.cache.lock().unwrap().update(&store);
+        if old_len != store.snapshots().len()
+            || old_count != store.active_checks().map_or(0, |(_, gaps)| gaps.len())
+        {
+            stats.wake.notify_one();
+        }
+        stats.health.lock().unwrap().heartbeat = Instant::now();
+        if let Some(done) = ack {
+            let _ = done.send(());
+        }
+    }
+    store.shutdown()
+}
+
+pub(super) struct Worker {
+    pub config: Subscription,
+    pub enabled: bool,
+    polling: bool,
+    recovery_mode: &'static str,
+    tx: mpsc::Sender<Command>,
+    clock: JoinHandle<()>,
+    source: Option<JoinHandle<()>>,
+    recovery: Option<JoinHandle<()>>,
+    dir: PathBuf,
+    result: oneshot::Receiver<Result<()>>,
+    stats: Arc<Stats>,
+    restored_id: Option<u64>,
+}
+
+impl Worker {
+    pub async fn open(dir: PathBuf, config: Subscription, adapter: &dyn Exchange) -> Result<Self> {
+        let policy = config.feed.policy(adapter);
+        let polling = adapter.polls(config.market, config.feed);
+        let history_mode = adapter.history_mode(config.feed);
+        let recovery_mode = match history_mode {
+            HistoryMode::None if policy == IdPolicy::Sequential => "sequential",
+            HistoryMode::None => "none",
+            HistoryMode::Paged => "paged",
+            HistoryMode::Recent => "recent",
+        };
+        let cfg = config.clone();
+        let store_dir = dir.clone();
+        let store = tokio::task::spawn_blocking(move || {
+            Store::open_with_history(
+                &store_dir,
+                &cfg,
+                now_ms(),
+                policy,
+                history_mode != HistoryMode::None,
+            )
+        })
+        .await??;
+        let restored_id = store.last_id();
+        let stats = Arc::new(Stats::new(&store));
+        let (tx, rx) = mpsc::channel(CAPACITY);
+        let (done, result) = oneshot::channel();
+        let info = stats.clone();
+        let id = config.id();
+        std::thread::Builder::new()
+            .name(format!("writer-{id}"))
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let result = write_loop(store, rx, &info);
+                if let Err(error) = &result {
+                    tracing::error!(stream=%id,%error,"Writer failed");
+                    info.state("failed", Some(format!("Storage error: {error:#}")));
+                }
+                let _ = done.send(result);
+            })?;
+        let timer = tx.clone();
+        let clock = tokio::spawn(async move {
+            loop {
+                // Allow in-flight decoding to finish. Insert ticks into the
+                // same FIFO as trades so backlogs drain before rotation.
+                sleep(Duration::from_millis(1050 - now_ms() % 1000)).await;
+                if timer
+                    .send(Command::Tick(now_ms().saturating_sub(50)))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            config,
+            enabled: false,
+            polling,
+            recovery_mode,
+            tx,
+            clock,
+            source: None,
+            recovery: None,
+            dir,
+            result,
+            stats,
+            restored_id,
+        })
+    }
+    pub fn start(&mut self, adapter: Arc<dyn Exchange>, total: Arc<Latency>) {
+        self.enabled = true;
+        self.stats.state("connecting", None);
+        self.stats.quality.reset();
+        let policy = self.config.feed.policy(&*adapter);
+        if policy == IdPolicy::Sequential {
+            self.recovery = Some(tokio::spawn(recovery::run(
+                self.dir.clone(),
+                self.config.clone(),
+                adapter.clone(),
+                self.tx.clone(),
+                self.stats.clone(),
+            )));
+        } else if adapter.history_mode(self.config.feed) != HistoryMode::None {
+            self.recovery = Some(tokio::spawn(reconcile::run(
+                self.dir.clone(),
+                self.config.clone(),
+                adapter.clone(),
+                self.tx.clone(),
+                self.stats.clone(),
+            )));
+        }
+        let sink = Sink {
+            tx: self.tx.clone(),
+            stats: self.stats.clone(),
+            total,
+            cursor: self.restored_id.take(),
+            policy,
+            feed: self.config.feed,
+            started: now_ms(),
+        };
+        let closed = self.tx.clone();
+        let config = self.config.clone();
+        self.source = Some(tokio::spawn(async move {
+            tokio::select! {
+                _=sink.supervise(adapter,config)=>(),
+                _=closed.closed()=>(),
+            }
+        }));
+    }
+    pub async fn stop_source(&mut self) {
+        if let Some(handle) = self.source.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+        if let Some(handle) = self.recovery.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+        *self.stats.recovery.lock().unwrap() = recovery::Status::default();
+        self.restored_id = None;
+        *self.stats.replay.lock().unwrap() = None;
+        self.stats.state("paused", None);
+    }
+    pub async fn control(&self, command: Control) -> Result<()> {
+        let (done, ack) = oneshot::channel();
+        self.tx
+            .send(Command::Control(command, done))
+            .await
+            .context("Storage unavailable")?;
+        ack.await.context("Storage command failed")?;
+        Ok(())
+    }
+    pub fn healthy(&self) -> bool {
+        !self.tx.is_closed()
+            && !self.clock.is_finished()
+            && self.recovery.as_ref().is_none_or(|h| !h.is_finished())
+            && self.source.as_ref().is_none_or(|h| !h.is_finished())
+            && self.stats.health.lock().unwrap().heartbeat.elapsed() < Duration::from_secs(15)
+    }
+    pub fn empty(&self) -> bool {
+        let cache = self.stats.cache.lock().unwrap();
+        cache.current_rows == 0 && cache.snapshots.is_empty()
+    }
+    pub fn snapshots(&self, from: u64, to: u64) -> Vec<Snapshot> {
+        let cache = self.stats.cache.lock().unwrap();
+        let list = &cache.snapshots;
+        let start = list.partition_point(|s| s.end_ms <= from);
+        let end = list.partition_point(|s| s.start_ms < to);
+        list[start..end].to_vec()
+    }
+
+    pub fn snapshot(&self, start: u64) -> Option<Snapshot> {
+        let cache = self.stats.cache.lock().unwrap();
+        let list = &cache.snapshots;
+        list.binary_search_by_key(&start, |s| s.start_ms)
+            .ok()
+            .map(|i| list[i].clone())
+    }
+
+    pub fn status(&self) -> Value {
+        let (state, last_error) = {
+            let h = self.stats.health.lock().unwrap();
+            (h.state, h.error.clone())
+        };
+        let quality = self
+            .stats
+            .quality
+            .report(state, now_ms, self.polling, self.config.feed);
+        let recovery = self.stats.recovery.lock().unwrap().clone();
+        let cache = self.stats.cache.lock().unwrap();
+        let interval = self.config.interval_ms();
+        let received = self.stats.last_received.load(Relaxed);
+        let mut value = json!({
+            "id":self.config.id(),"state":state,"last_error":last_error,
+            "quality":quality,"recovery":recovery,"recovery_mode":self.recovery_mode,"recovered":cache.recovered,
+            "last_received_ms":(received>0).then_some(received),
+            "received":self.stats.latency.samples(),"receive_p999_ms":self.stats.latency.p999_ms(),
+            (if self.config.feed.is_trade() { "trade_age_p999_ms" } else { "source_age_p999_ms" }):self.stats.age.p999_ms().map(|n| n as u64),
+            "queue_depth":CAPACITY-self.tx.capacity(),"current_rows":cache.current_rows,
+            "next_close_ms":(now_ms()/interval+1)*interval,"snapshot_count":cache.snapshots.len(),
+            "cache_bytes":cache.bytes+cache.current_bytes,"gaps":cache.gaps+cache.current_gaps,
+            "late_rows":self.stats.late.load(Relaxed),"reconnects":self.stats.retries.load(Relaxed),
+        });
+        let pending = cache.pending_checks
+            + cache
+                .active_checks
+                .as_ref()
+                .map_or(0, |(_, checks)| checks.len());
+        if pending > 0 {
+            value["pending_checks"] = json!(pending);
+        }
+        if let Some(outcome) = cache.reconciliation {
+            value["reconciliation"] = json!(outcome);
+        }
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(json!(self.config).as_object().unwrap().clone());
+        value
+    }
+
+    pub async fn shutdown(mut self) -> Result<()> {
+        self.stop_source().await;
+        self.clock.abort();
+        let _ = self.clock.await;
+        drop(self.tx);
+        self.result.await.context("Writer thread panicked")??;
+        Ok(())
+    }
+}

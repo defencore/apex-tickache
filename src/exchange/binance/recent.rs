@@ -1,0 +1,225 @@
+//! Binance USD-M exposes individual public fills through /trades. The
+//! @aggTrade WebSocket cannot reproduce those fills or their quantities.
+use super::{Binance, check_amount, deserialize_ms, pace, validate_page};
+use crate::engine::Sink;
+use crate::model::{Market, Trade, now_ms};
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use std::time::{Duration, Instant};
+use tokio::time::sleep_until;
+
+pub(super) const RECENT: &str = "https://fapi.binance.com/fapi/v1/trades";
+pub(super) const MAX_PAGE: usize = 1000;
+const INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Fill<'a> {
+    id: u64,
+    price: &'a str,
+    qty: &'a str,
+    quote_qty: Option<&'a str>,
+    #[serde(alias = "isRPITrade")]
+    is_rpi_trade: Option<bool>,
+    #[serde(deserialize_with = "deserialize_ms")]
+    time: u64,
+    is_buyer_maker: bool,
+}
+
+impl Fill<'_> {
+    fn trade(&self, received_ms: u64) -> Result<Trade> {
+        check_amount(self.price)?;
+        check_amount(self.qty)?;
+        if let Some(quote) = self.quote_qty {
+            check_amount(quote)?;
+        }
+        Ok(Trade {
+            id: crate::model::TradeId::Numeric(self.id),
+            recovered: false,
+            quantity_unit: None,
+            trade_count: None,
+            price: self.price.into(),
+            quantity: self.qty.into(),
+            quote_quantity: self.quote_qty.map(str::to_owned),
+            is_rpi_trade: self.is_rpi_trade,
+            buyer_maker: self.is_buyer_maker,
+            trade_ms: self.time,
+            event_ms: None,
+            received_ms,
+            first_id: None,
+            last_id: None,
+        })
+    }
+}
+
+pub(super) fn recover(
+    body: &[u8],
+    limit: usize,
+    first: u64,
+    last: u64,
+    received_ms: u64,
+) -> Result<Vec<Trade>> {
+    let rows: Vec<Fill<'_>> =
+        serde_json::from_slice(body).context("Invalid Binance trade history")?;
+    validate_page(&rows, limit, |row| row.id)?;
+    rows.iter()
+        .filter(|row| (first..=last).contains(&row.id))
+        .map(|row| {
+            let mut trade = row.trade(received_ms)?;
+            trade.recovered = true;
+            Ok(trade)
+        })
+        .collect()
+}
+
+// None means that the entire page may be new. Retry once at Binance's
+// maximum page size before allowing the sink to record an ID discontinuity.
+fn new_fills<'rows, 'body>(
+    rows: &'rows [Fill<'body>],
+    limit: usize,
+    cursor: Option<u64>,
+    started_ms: u64,
+) -> Result<Option<&'rows [Fill<'body>]>> {
+    validate_page(rows, limit, |row| row.id)?;
+    let index = match cursor {
+        Some(id) => rows.partition_point(|row| row.id <= id),
+        None => rows
+            .iter()
+            .position(|row| row.time >= started_ms)
+            .unwrap_or(rows.len()),
+    };
+    if limit < MAX_PAGE
+        && rows.len() == limit
+        && index == 0
+        && cursor.is_none_or(|id| rows[0].id > id.saturating_add(1))
+    {
+        return Ok(None);
+    }
+    Ok(Some(&rows[index..]))
+}
+
+impl Binance {
+    pub(super) async fn poll_trades(&self, symbol: &str, sink: &mut Sink) -> Result<()> {
+        let mut limit = if sink.last_id().is_some() {
+            MAX_PAGE
+        } else {
+            64
+        };
+        let mut connected = false;
+        loop {
+            // Weight 5 per call. Share a 1500 weight/minute budget across all
+            // polling subscriptions, including larger-page retries.
+            pace(&self.next_poll, Duration::from_millis(200)).await;
+            let next = Instant::now() + INTERVAL;
+            let url = format!("{RECENT}?symbol={symbol}&limit={limit}");
+            let body = self.get(Market::Futures, &url, 512 << 10).await?;
+            let received = Instant::now();
+            let received_ms = now_ms();
+            let rows: Vec<Fill<'_>> =
+                serde_json::from_slice(&body).context("Invalid Binance recent trades")?;
+            let Some(fills) = new_fills(&rows, limit, sink.last_id(), sink.started_ms())? else {
+                limit = MAX_PAGE;
+                continue;
+            };
+            if !connected {
+                sink.connected();
+                connected = true;
+            }
+            for row in fills {
+                sink.push(row.trade(received_ms)?, received).await?;
+            }
+            // Avoid repeatedly transferring 1000 rows for quiet symbols.
+            limit = (fills.len() * 2).next_power_of_two().clamp(64, MAX_PAGE);
+            sleep_until(next.into()).await;
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Deserialize)]
+struct Page<'a> {
+    received_ms: u64,
+    #[serde(borrow)]
+    data: Vec<Fill<'a>>,
+}
+
+#[cfg(test)]
+fn pages() -> Vec<Page<'static>> {
+    serde_json::from_str(include_str!("../../../tests/data/futures-trades.json")).unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn recorded_trades() -> Vec<Trade> {
+    pages()
+        .into_iter()
+        .flat_map(|page| {
+            page.data
+                .into_iter()
+                .map(move |fill| fill.trade(page.received_ms).unwrap())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_subscription_fills_and_poll_overlap_are_excluded() {
+        let page = pages().remove(0);
+        let rows = &page.data;
+        let start = rows.last().unwrap().time;
+        let fresh = new_fills(rows, MAX_PAGE, None, start).unwrap().unwrap();
+        assert!(fresh.iter().all(|r| r.time >= start));
+        assert_eq!(fresh.len(), rows.iter().filter(|r| r.time >= start).count());
+        let tail = new_fills(rows, MAX_PAGE, Some(rows[1].id), start)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tail[0].id, rows[2].id);
+        assert!(
+            new_fills(rows, MAX_PAGE, Some(rows.last().unwrap().id), start)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn retries_a_truncated_page_before_reporting_gaps() {
+        let page = pages().remove(0);
+        let cursor = Some(page.data[0].id);
+        let rows = &page.data[2..];
+        assert!(new_fills(rows, rows.len(), cursor, 0).unwrap().is_none());
+        assert!(
+            new_fills(rows, rows.len(), None, rows[0].time)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            new_fills(rows, MAX_PAGE, cursor, 0).unwrap().unwrap().len(),
+            rows.len()
+        );
+        assert!(new_fills(rows, rows.len() - 1, cursor, 0).is_err());
+    }
+
+    #[test]
+    fn captured_pages_retain_ids_timestamps_and_decimal_strings() {
+        let data: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/data/futures-trades.json")).unwrap();
+        let trades = recorded_trades();
+        assert!(
+            trades
+                .windows(2)
+                .all(|w| w[0].id.number() < w[1].id.number())
+        );
+        let first = &data[0]["data"][0];
+        let row = &trades[0];
+        assert_eq!(row.id.number().unwrap(), first["id"]);
+        assert_eq!(row.trade_ms, first["time"]);
+        assert_eq!(row.price, first["price"]);
+        assert_eq!(row.quantity, first["qty"]);
+        assert_eq!(row.quote_quantity.as_deref(), first["quoteQty"].as_str());
+        assert_eq!(row.is_rpi_trade, first["isRPITrade"].as_bool());
+        assert_eq!(row.received_ms, data[0]["received_ms"]);
+    }
+}

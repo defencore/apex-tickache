@@ -1,0 +1,590 @@
+[
+  {
+    "data": [
+      {
+        "id": 3721852123,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9200",
+        "qty": "452.39",
+        "quoteQty": "27107.2088",
+        "time": 1797678406361
+      },
+      {
+        "id": 3721852124,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9200",
+        "qty": "39.75",
+        "quoteQty": "2381.8200",
+        "time": 1797678406361
+      },
+      {
+        "id": 3721852125,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9200",
+        "qty": "8.76",
+        "quoteQty": "524.8992",
+        "time": 1797678406889
+      },
+      {
+        "id": 3721852126,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9200",
+        "qty": "1.00",
+        "quoteQty": "59.9200",
+        "time": 1797678407452
+      },
+      {
+        "id": 3721852127,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9200",
+        "qty": "12.09",
+        "quoteQty": "724.4328",
+        "time": 1797678408786
+      },
+      {
+        "id": 3721852128,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.29",
+        "quoteQty": "17.3797",
+        "time": 1797678408830
+      },
+      {
+        "id": 3721852129,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.09",
+        "quoteQty": "5.3937",
+        "time": 1797678409059
+      },
+      {
+        "id": 3721852130,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9200",
+        "qty": "0.09",
+        "quoteQty": "5.3928",
+        "time": 1797678409656
+      },
+      {
+        "id": 3721852131,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9200",
+        "qty": "0.22",
+        "quoteQty": "13.1824",
+        "time": 1797678410438
+      },
+      {
+        "id": 3721852132,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9200",
+        "qty": "84.99",
+        "quoteQty": "5092.6008",
+        "time": 1797678410525
+      },
+      {
+        "id": 3721852133,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9200",
+        "qty": "4.82",
+        "quoteQty": "288.8144",
+        "time": 1797678410559
+      },
+      {
+        "id": 3721852134,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9200",
+        "qty": "0.09",
+        "quoteQty": "5.3928",
+        "time": 1797678410846
+      },
+      {
+        "id": 3721852135,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9200",
+        "qty": "0.56",
+        "quoteQty": "33.5552",
+        "time": 1797678411386
+      },
+      {
+        "id": 3721852136,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "12.69",
+        "quoteQty": "760.5117",
+        "time": 1797678411688
+      },
+      {
+        "id": 3721852137,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "12.16",
+        "quoteQty": "728.7488",
+        "time": 1797678411688
+      },
+      {
+        "id": 3721852138,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9200",
+        "qty": "1.75",
+        "quoteQty": "104.8600",
+        "time": 1797678413686
+      },
+      {
+        "id": 3721852139,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9200",
+        "qty": "0.24",
+        "quoteQty": "14.3808",
+        "time": 1797678414790
+      },
+      {
+        "id": 3721852140,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9200",
+        "qty": "95.39",
+        "quoteQty": "5715.7688",
+        "time": 1797678414798
+      },
+      {
+        "id": 3721852141,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9200",
+        "qty": "104.61",
+        "quoteQty": "6268.2312",
+        "time": 1797678414798
+      },
+      {
+        "id": 3721852142,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9200",
+        "qty": "11.45",
+        "quoteQty": "686.0840",
+        "time": 1797678414896
+      },
+      {
+        "id": 3721852143,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.06",
+        "quoteQty": "3.5958",
+        "time": 1797678415413
+      },
+      {
+        "id": 3721852144,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.26",
+        "quoteQty": "15.5818",
+        "time": 1797678415930
+      },
+      {
+        "id": 3721852145,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9200",
+        "qty": "0.44",
+        "quoteQty": "26.3648",
+        "time": 1797678415970
+      },
+      {
+        "id": 3721852146,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.44",
+        "quoteQty": "26.3692",
+        "time": 1797678416258
+      },
+      {
+        "id": 3721852147,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9200",
+        "qty": "4.45",
+        "quoteQty": "266.6440",
+        "time": 1797678418088
+      },
+      {
+        "id": 3721852148,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "2.70",
+        "quoteQty": "161.8110",
+        "time": 1797678419155
+      },
+      {
+        "id": 3721852149,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.11",
+        "quoteQty": "6.5923",
+        "time": 1797678419155
+      },
+      {
+        "id": 3721852150,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.09",
+        "quoteQty": "5.3937",
+        "time": 1797678419155
+      },
+      {
+        "id": 3721852151,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "4.34",
+        "quoteQty": "260.0962",
+        "time": 1797678419155
+      },
+      {
+        "id": 3721852152,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.45",
+        "quoteQty": "26.9685",
+        "time": 1797678419999
+      },
+      {
+        "id": 3721852153,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "5.00",
+        "quoteQty": "299.6500",
+        "time": 1797678420006
+      },
+      {
+        "id": 3721852154,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.20",
+        "quoteQty": "11.9860",
+        "time": 1797678420335
+      }
+    ],
+    "received_ms": 1797678421119,
+    "source": "https://fapi.binance.com/fapi/v1/trades?symbol=SOLUSDT&limit=32"
+  },
+  {
+    "data": [
+      {
+        "id": 3721852725,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9400",
+        "qty": "0.46",
+        "quoteQty": "27.5724",
+        "time": 1797678471929
+      },
+      {
+        "id": 3721852726,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "1.78",
+        "quoteQty": "106.6754",
+        "time": 1797678472345
+      },
+      {
+        "id": 3721852727,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.83",
+        "quoteQty": "49.7419",
+        "time": 1797678472631
+      },
+      {
+        "id": 3721852728,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.17",
+        "quoteQty": "10.1881",
+        "time": 1797678473428
+      },
+      {
+        "id": 3721852729,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9400",
+        "qty": "100.10",
+        "quoteQty": "5999.9940",
+        "time": 1797678473952
+      },
+      {
+        "id": 3721852730,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9400",
+        "qty": "0.72",
+        "quoteQty": "43.1568",
+        "time": 1797678474993
+      },
+      {
+        "id": 3721852731,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.26",
+        "quoteQty": "15.5818",
+        "time": 1797678475374
+      },
+      {
+        "id": 3721852732,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.59",
+        "quoteQty": "35.3587",
+        "time": 1797678477080
+      },
+      {
+        "id": 3721852733,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9400",
+        "qty": "0.23",
+        "quoteQty": "13.7862",
+        "time": 1797678477369
+      },
+      {
+        "id": 3721852734,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9400",
+        "qty": "0.09",
+        "quoteQty": "5.3946",
+        "time": 1797678477452
+      },
+      {
+        "id": 3721852735,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9400",
+        "qty": "1.45",
+        "quoteQty": "86.9130",
+        "time": 1797678477584
+      },
+      {
+        "id": 3721852736,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.11",
+        "quoteQty": "6.5923",
+        "time": 1797678478803
+      },
+      {
+        "id": 3721852737,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.09",
+        "quoteQty": "5.3937",
+        "time": 1797678478803
+      },
+      {
+        "id": 3721852738,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.10",
+        "quoteQty": "5.9930",
+        "time": 1797678478803
+      },
+      {
+        "id": 3721852739,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.10",
+        "quoteQty": "5.9930",
+        "time": 1797678478803
+      },
+      {
+        "id": 3721852740,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.10",
+        "quoteQty": "5.9930",
+        "time": 1797678478803
+      },
+      {
+        "id": 3721852741,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.32",
+        "quoteQty": "19.1776",
+        "time": 1797678478803
+      },
+      {
+        "id": 3721852742,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.28",
+        "quoteQty": "16.7804",
+        "time": 1797678478803
+      },
+      {
+        "id": 3721852743,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "32.27",
+        "quoteQty": "1933.9411",
+        "time": 1797678478803
+      },
+      {
+        "id": 3721852744,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "16.69",
+        "quoteQty": "1000.2317",
+        "time": 1797678480092
+      },
+      {
+        "id": 3721852745,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9400",
+        "qty": "40.09",
+        "quoteQty": "2402.9946",
+        "time": 1797678481633
+      },
+      {
+        "id": 3721852746,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9400",
+        "qty": "16.00",
+        "quoteQty": "959.0400",
+        "time": 1797678481633
+      },
+      {
+        "id": 3721852747,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9400",
+        "qty": "0.11",
+        "quoteQty": "6.5934",
+        "time": 1797678481633
+      },
+      {
+        "id": 3721852748,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9400",
+        "qty": "0.10",
+        "quoteQty": "5.9940",
+        "time": 1797678481633
+      },
+      {
+        "id": 3721852749,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9400",
+        "qty": "3.32",
+        "quoteQty": "199.0008",
+        "time": 1797678481633
+      },
+      {
+        "id": 3721852750,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9400",
+        "qty": "0.10",
+        "quoteQty": "5.9940",
+        "time": 1797678481633
+      },
+      {
+        "id": 3721852751,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9400",
+        "qty": "0.10",
+        "quoteQty": "5.9940",
+        "time": 1797678481633
+      },
+      {
+        "id": 3721852752,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9400",
+        "qty": "0.28",
+        "quoteQty": "16.7832",
+        "time": 1797678481633
+      },
+      {
+        "id": 3721852753,
+        "isBuyerMaker": false,
+        "isRPITrade": false,
+        "price": "59.9400",
+        "qty": "6.95",
+        "quoteQty": "416.5830",
+        "time": 1797678481633
+      },
+      {
+        "id": 3721852754,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "1.72",
+        "quoteQty": "103.0796",
+        "time": 1797678481718
+      },
+      {
+        "id": 3721852755,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "0.20",
+        "quoteQty": "11.9860",
+        "time": 1797678481729
+      },
+      {
+        "id": 3721852756,
+        "isBuyerMaker": true,
+        "isRPITrade": false,
+        "price": "59.9300",
+        "qty": "24.41",
+        "quoteQty": "1462.8913",
+        "time": 1797678483189
+      }
+    ],
+    "received_ms": 1797678483426,
+    "source": "https://fapi.binance.com/fapi/v1/trades?symbol=SOLUSDT&limit=32"
+  }
+]

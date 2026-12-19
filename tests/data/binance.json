@@ -1,0 +1,96 @@
+{
+  "aggregate": {
+    "data": {
+      "E": 1797678423477,
+      "T": 1797678423327,
+      "a": 1123892396,
+      "e": "aggTrade",
+      "f": 3721852156,
+      "l": 3721852156,
+      "m": true,
+      "nq": "0.18",
+      "p": "59.9200",
+      "q": "0.18",
+      "s": "SOLUSDT",
+      "st": 1
+    },
+    "received_ms": 1797678423610,
+    "source": "wss://fstream.binance.com/market/ws/solusdt@aggTrade"
+  },
+  "futures_info": {
+    "data": {
+      "symbols": [
+        {
+          "contractType": "PERPETUAL",
+          "status": "TRADING",
+          "symbol": "BTCUSDT"
+        },
+        {
+          "contractType": "PERPETUAL",
+          "status": "TRADING",
+          "symbol": "ETHUSDT"
+        },
+        {
+          "contractType": "PERPETUAL",
+          "status": "TRADING",
+          "symbol": "SOLUSDT"
+        },
+        {
+          "contractType": "PERPETUAL",
+          "status": "SETTLING",
+          "symbol": "OMGUSDT"
+        },
+        {
+          "contractType": "TRADIFI_PERPETUAL",
+          "status": "TRADING",
+          "symbol": "XAUUSDT"
+        }
+      ]
+    },
+    "received_ms": 1797678422058,
+    "source": "https://fapi.binance.com/fapi/v1/exchangeInfo"
+  },
+  "spot": {
+    "data": {
+      "E": 1797678423726,
+      "M": true,
+      "T": 1797678423726,
+      "e": "trade",
+      "m": false,
+      "p": "59.95000000",
+      "q": "1.66800000",
+      "s": "SOLUSDT",
+      "t": 2122422940
+    },
+    "received_ms": 1797678423904,
+    "source": "wss://stream.binance.com:443/ws/solusdt@trade"
+  },
+  "spot_info": {
+    "data": {
+      "symbols": [
+        {
+          "isSpotTradingAllowed": true,
+          "status": "TRADING",
+          "symbol": "BTCUSDT"
+        },
+        {
+          "isSpotTradingAllowed": true,
+          "status": "TRADING",
+          "symbol": "ETHUSDT"
+        },
+        {
+          "isSpotTradingAllowed": true,
+          "status": "TRADING",
+          "symbol": "SOLUSDT"
+        },
+        {
+          "isSpotTradingAllowed": true,
+          "status": "BREAK",
+          "symbol": "NEOBTC"
+        }
+      ]
+    },
+    "received_ms": 1797678428421,
+    "source": "https://data-api.binance.vision/api/v3/exchangeInfo?showPermissionSets=false"
+  }
+}

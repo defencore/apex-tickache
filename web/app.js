@@ -1,0 +1,1053 @@
+"use strict";
+
+const $ = (selector) => document.querySelector(selector);
+const all = (selector) => document.querySelectorAll(selector);
+const local = "http://127.0.0.1:8787";
+const pagesHost = "apex.tickache.defencore.com";
+const api = "/api/v1";
+function element(tag, className, ...content) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  node.append(...content);
+  return node;
+}
+function button(label, click, style = "") {
+  const node = element("button", style, label);
+  node.type = "button";
+  node.onclick = click;
+  return node;
+}
+function table(columns, rows, responsive = true) {
+  const head = element("tr", "", ...columns.map(text => element("th", "", text)));
+  const body = element("tbody");
+  for (const row of rows) {
+    body.append(element("tr", "", ...row.map((value, index) => {
+      const cell = element("td", "", value);
+      cell.dataset.label = columns[index];
+      return cell;
+    })));
+  }
+  return element("div", "scroll", element("table", responsive ? "responsive" : "", element("thead", "", head), body));
+}
+function empty(title, description) {
+  return element("div", "empty", element("h3", "", title), element("p", "", description));
+}
+const number = value => value == null ? "—" : value.toLocaleString("en-US");
+const counted = (value, name) => number(value) + " " + name + (value === 1 ? "" : "s");
+const percent = value => value == null ? "—" : value.toFixed(1) + "%";
+const latency = value => value == null ? "—" : value.toFixed(3) + " ms";
+const stamp = value => new Date(value).toISOString().slice(0, 16).replace("T", " ");
+const preciseStamp = value => value == null ? "—" : new Date(value).toISOString().slice(0, 23).replace("T", " ");
+const clock = value => new Date(value).toISOString().slice(11, 19) + " UTC";
+const capitalize = str => str.charAt(0).toUpperCase() + str.slice(1);
+const exchanges = new Map([
+  ["binance", {name: "Binance", futures: "USD-M Futures"}],
+  ["bybit", {name: "Bybit", futures: "Linear perpetuals"}],
+  ["hyperliquid", {name: "Hyperliquid", futures: "Perpetuals"}],
+  ["okx", {name: "OKX", futures: "Perpetual swaps"}],
+]);
+const exchangeName = exchange => exchanges.get(exchange)?.name ?? capitalize(exchange);
+const marketName = (exchange, market) => market === "futures" ? exchanges.get(exchange)?.futures ?? "Futures" : capitalize(market);
+const feedName = feed => feed === "agg_trades" ? "Aggregate trades" : capitalize(feed.replaceAll("_", " "));
+const streamName = s => [s.symbol, exchangeName(s.exchange), marketName(s.exchange, s.market), feedName(s.feed)].join(" · ");
+const isTradeFeed = feed => feed === "trades" || feed === "agg_trades";
+// Older servers advertised recovery only for Binance trade streams.
+const recoveryMode = s => s.recovery_mode ?? (s.exchange === "binance" && isTradeFeed(s.feed) ? "sequential" : "none");
+const hasSequence = s => recoveryMode(s) === "sequential";
+const checksHistory = s => ["paged", "recent"].includes(recoveryMode(s));
+const canRecover = s => hasSequence(s) || checksHistory(s);
+const incompleteCheck = item => ["partial", "unrecoverable"].includes(item.reconciliation);
+const marketFeeds = (exchange, market) => session?.feeds?.get(exchange)?.get(market) ?? [];
+const supportsFeed = (exchange, market, feed) => marketFeeds(exchange, market).includes(feed);
+const streamPath = s => "/subscriptions/" + encodeURIComponent(s.id);
+
+function feedCatalog(catalog) {
+  const result = new Map();
+  for (const name of catalog.exchanges) {
+    const markets = new Map();
+    for (const market of ["spot", "futures"]) {
+      // Servers that predate market_feeds only provided trade feeds.
+      const feeds = catalog.market_feeds
+        ? catalog.market_feeds[name]?.[market]
+        : catalog.feeds?.[name]?.filter(isTradeFeed);
+      if (Array.isArray(feeds) && feeds.length) markets.set(market, feeds);
+    }
+    if (markets.size) result.set(name, markets);
+  }
+  return result;
+}
+function configureMarket(exchange, picker) {
+  for (const option of picker.options) {
+    option.textContent = marketName(exchange, option.value);
+    option.disabled = !marketFeeds(exchange, option.value).length;
+  }
+  if (!marketFeeds(exchange, picker.value).length) picker.value = session.feeds.get(exchange).keys().next().value;
+}
+function configureFeedPicker(exchange, market, picker, preferred) {
+  const feeds = marketFeeds(exchange, market);
+  picker.replaceChildren(...feeds.map(feed => new Option(feedName(feed), feed)));
+  if (feeds.includes(preferred)) picker.value = preferred;
+  picker.disabled = feeds.length <= 1;
+}
+function bytes(value) {
+  if (value == null) return "—";
+  const idx = Math.min(4, Math.max(0, Math.floor(Math.log2(value) / 10)));
+  return (value / 1024 ** idx).toFixed(idx ? 1 : 0) + " " + ["B", "KiB", "MiB", "GiB", "TiB"][idx];
+}
+function uptime(seconds) {
+  const hours = Math.floor(seconds / 3600);
+  return (hours > 23 ? Math.floor(hours / 24) + "d " : "") + hours % 24 + "h " + Math.floor(seconds / 60) % 60 + "m";
+}
+
+let session = null;
+let view = "streams";
+let streams = [];
+let selected = "";
+let snapshots = [];
+let snapshotPage = 0;
+let noticeTimeout;
+
+function showNotice(text) {
+  clearTimeout(noticeTimeout);
+  $("#notice").textContent = text;
+  $("#notice").hidden = false;
+  noticeTimeout = setTimeout(() => { $("#notice").hidden = true; }, 5500);
+}
+function error(container, message) {
+  const block = container.querySelector(".error") || element("p", "error");
+  block.setAttribute("role", "alert");
+  block.hidden = !message;
+  block.textContent = message;
+  if (!block.isConnected) container.append(block);
+}
+function dismiss(dialog) {
+  if (dialog.open) dialog.close();
+  dialog.querySelector(".error")?.remove();
+}
+for (const node of all("[data-close]")) node.onclick = () => dismiss(node.closest("dialog"));
+for (const dialog of all("dialog")) {
+  dialog.addEventListener("close", () => dialog.querySelector(".error")?.remove());
+}
+
+// The hosted dashboard has no API. Never send a bearer token to Pages.
+function isPagesHost(hostname) {
+  const host = hostname.toLowerCase().replace(/\.+$/, "");
+  return host === pagesHost || host.endsWith(".github.io");
+}
+
+function endpoint(value) {
+  const target = value.trim();
+  const explicit = target.includes("://");
+  let url;
+  try {
+    url = new URL(explicit ? target : "https://" + target);
+  } catch {
+    throw new Error("Enter a valid IP address or domain with an optional port.");
+  }
+  if (isPagesHost(url.hostname)) {
+    throw new Error("This is a dashboard address. Enter your server’s HTTPS address or choose Use localhost.");
+  }
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  if (!explicit && loopback) url.protocol = "http:";
+  if (url.protocol !== "https:" && !(loopback && url.protocol === "http:")) {
+    throw new Error("Remote connections require HTTPS. HTTP is only available for loopback addresses.");
+  }
+  if (url.username || url.password || url.hash || url.search || !["/", api, api + "/"].includes(url.pathname)) {
+    throw new Error("Enter only the server origin, such as https://ticks.example.com.");
+  }
+  return url.origin;
+}
+
+const apiUrl = path => session.origin + (path === "/healthz" ? "" : api) + path;
+
+async function apiResponse(path, method = "GET", data, download = false, cancel) {
+  const current = session;
+  if (!current) throw new Error("Connect to a server first.");
+  const headers = path === "/healthz" ? {} : { Authorization: "Bearer " + current.token };
+  if (data) headers["Content-Type"] = "application/json";
+  const signal = AbortSignal.any([current.abort.signal, AbortSignal.timeout(download ? 3600000 : 20000), cancel].filter(Boolean));
+  try {
+    return await fetch(apiUrl(path), {
+      method, headers, signal, cache: "no-store", redirect: "error", credentials: "omit",
+      body: data && JSON.stringify(data),
+    });
+  } catch {
+    throw new Error("Cannot reach the API. Check the address, HTTPS certificate, allowed origins and local network permissions.");
+  }
+}
+
+async function request(path, method = "GET", data, download = false, cancel) {
+  const current = session;
+  const response = await apiResponse(path, method, data, download, cancel);
+  if (response.ok && download) return response.body;
+  const body = response.status === 204 ? {} : await response.json().catch(() => null);
+  if (session !== current) throw new Error("Disconnected.");
+  if (response.status === 401) throw new Error("Access denied. Check the token in the service’s token file.");
+  if (!response.ok) throw new Error(body?.error || "API request failed (HTTP " + response.status + ").");
+  if (body == null && method === "GET") throw new Error("Unexpected API response. Check the server address.");
+  return body;
+}
+
+function reveal(show) {
+  $("#reveal").textContent = show ? "Hide" : "Show";
+  $("#token").type = show ? "text" : "password";
+  $("#reveal").setAttribute("aria-pressed", String(show));
+  $("#reveal").setAttribute("aria-label", (show ? "Hide" : "Show") + " token");
+}
+$("#origin").textContent = location.origin;
+$("#endpoint").value = isPagesHost(location.hostname) || !location.host ? local : location.origin;
+$("#local").onclick = () => { $("#endpoint").value = local; $("#token").focus(); };
+$("#reveal").onclick = () => reveal($("#token").type === "password");
+$("#connect").onsubmit = async event => {
+  event.preventDefault();
+  const submit = $("#connect-btn");
+  if (submit.disabled) return;
+  submit.disabled = true;
+  submit.textContent = "Connecting…";
+  error($("#connect"), "");
+  try {
+    const origin = endpoint($("#endpoint").value);
+    const token = $("#token").value.trim();
+    if (!token) throw new Error("Enter your access token.");
+    session = {origin, token, abort: new AbortController()};
+    const [status, catalog] = await Promise.all([request("/status"), request("/exchanges")]);
+    if (!Array.isArray(catalog?.exchanges)) throw new Error("Exchange catalog unavailable.");
+    session.feeds = feedCatalog(catalog);
+    if (!session.feeds.size) throw new Error("No exchange feeds available.");
+    $("#exchange").replaceChildren(...Array.from(session.feeds.keys(), name => new Option(exchangeName(name), name)));
+    if (!Array.isArray(status?.subscriptions)) throw new Error("This address did not return Tickache service data.");
+    $("#server").textContent = new URL(origin).host;
+    $("#server").className = "dot live";
+    $("#gateway").hidden = true;
+    $("nav").hidden = $("#disconnect").hidden = $("#dashboard").hidden = false;
+    $("#token").value = "";
+    reveal(false);
+    render(status);
+    switchView("streams");
+  } catch (e) {
+    disconnect();
+    error($("#connect"), e.message);
+  } finally {
+    submit.disabled = false;
+    submit.textContent = "Connect";
+  }
+};
+
+function disconnect() {
+  session?.abort.abort();
+  apiGuide.reset();
+  session = null;
+  view = "streams";
+  ++statusRequest;
+  ++snapshotRequest;
+  ++pairRequest;
+  symbols = [];
+  streams = [];
+  selected = "";
+  snapshots = [];
+  $("#filter").value = "";
+  $("#new-token").value = "";
+  $("#token").value = "";
+  reveal(false);
+  for (const modal of all("dialog[open]")) dismiss(modal);
+  for (const target of ["#stream-list", "#resources", "#files", "#detail-content", "#source", "#pairs"]) {
+    $(target).replaceChildren();
+  }
+  $("#server").className = "dot";
+  $("#server").textContent = "Disconnected";
+  $("#gateway").hidden = false;
+  $("nav").hidden = $("#disconnect").hidden = $("#dashboard").hidden = true;
+  $("#problem").hidden = true;
+  $("#notice").hidden = true;
+  $("#token").focus();
+}
+$("#disconnect").onclick = disconnect;
+function switchView(next) {
+  if (view === "api" && next !== view) apiGuide.cancel();
+  view = next;
+  for (const item of all("nav button")) {
+    const active = next === item.dataset.view;
+    $("#" + item.dataset.view).hidden = !active || (view !== "api" && !$("#problem").hidden);
+    if (active) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
+  }
+  $("#add").hidden = next !== "streams";
+  $("#page-title").textContent = next === "api" ? "API" : capitalize(next);
+  $("#page-title").focus({preventScroll: true});
+  if (view === "snapshots" && $("#problem").hidden) loadSnapshots();
+  if (view === "api") apiGuide.open();
+}
+for (const node of all("nav button")) node.onclick = () => switchView(node.dataset.view);
+function showProblem(message) {
+  $("#problem").textContent = message;
+  $("#problem").hidden = !message;
+  for (const item of all("nav button")) {
+    $("#" + item.dataset.view).hidden = (!!message && view !== "api") || view !== item.dataset.view;
+  }
+}
+let statusRequest = 0;
+async function refresh() {
+  const current = session;
+  const id = ++statusRequest;
+  try {
+    const status = await request("/status");
+    if (current !== session || statusRequest !== id) return;
+    render(status);
+    showProblem("");
+    $("#server").className = "dot live";
+    if (view === "snapshots") loadSnapshots();
+  } catch (e) {
+    if (current !== session || statusRequest !== id) return;
+    $("#server").className = "dot retrying";
+    ++snapshotRequest;
+    snapshots = [];
+    $("#refreshed").textContent = "Offline";
+    showProblem(e.message + " Refresh to reconnect.");
+  }
+}
+$("#refresh").onclick = refresh;
+setInterval(() => {
+  if (session && !document.hidden && !$("#dashboard").hidden && !$("dialog[open]")) refresh();
+}, 10000);
+
+function render(status) {
+  if (!Array.isArray(status?.subscriptions)) throw new Error("Stream data unavailable.");
+  streams = status.subscriptions;
+  const totalBytes = streams.reduce((total, s) => total + s.cache_bytes, 0);
+  $("#resources").replaceChildren(details({
+    "Service CPU": percent(status.cpu_percent),
+    "Host CPU": percent(status.host_cpu_percent),
+    "Service memory": bytes(status.memory_bytes),
+    "Host memory": status.host_memory_bytes == null ? "—" : bytes(status.host_memory_bytes) + " of " + bytes(status.host_memory_total_bytes),
+    "Cache size": bytes(totalBytes),
+    "Free disk": bytes(status.disk_free_bytes),
+    "Receive p99.9": latency(status.receive_p999_ms),
+    "Received records": number(status.samples),
+    "Uptime": uptime(status.uptime_ms / 1000),
+    "Live streams": number(streams.filter(s => s.state === "live").length) + " of " + number(streams.length),
+  }));
+  $("#refreshed").textContent = "Updated " + clock(Date.now());
+  $("#filter").disabled = streams.length === 0;
+  renderStreams();
+  if (!streams.some(s => s.id === selected)) {
+    selected = streams[0]?.id || "";
+    snapshotPage = 0;
+    snapshots = [];
+  }
+  $("#source").replaceChildren(...streams.map(s => new Option(streamName(s), s.id)));
+  $("#source").value = selected;
+  $("#source").disabled = !selected;
+  if (view === "api") apiGuide.sync();
+}
+
+function renderStreams() {
+  const query = $("#filter").value.trim().toLowerCase();
+  const visible = streams.filter(s => [streamName(s), s.market, s.feed, s.state].join(" ").toLowerCase().includes(query));
+  if (!visible.length) {
+    $("#stream-list").replaceChildren(streams.length
+      ? empty("No matching streams", "Try a different pair, market or status.")
+      : empty("No subscriptions yet", "Choose New stream to select a pair and start caching market data."));
+    return;
+  }
+  const rows = visible.map(s => {
+    const status = element("div", "", element("span", "dot " + s.state, capitalize(s.state)));
+    if (s.last_error) status.append(element("span", "sub failed", "See details"));
+    else if ((hasSequence(s) && s.gaps) || incompleteCheck(s) || s.recovery?.last_error || s.late_rows) status.append(element("span", "sub caution", "Check coverage"));
+    else if (s.pending_checks) status.append(element("span", "sub", counted(s.pending_checks, "pending check")));
+    else if (s.recovered) status.append(element("span", "sub", number(s.recovered) + " recovered"));
+    return [
+      element("div", "", element("strong", "", s.symbol), element("span", "sub", exchangeName(s.exchange) + " · " + marketName(s.exchange, s.market))),
+      feedName(s.feed),
+      status,
+      element("div", "", s.interval_minutes + " min", element("span", "sub", "Keep " + s.retention_hours + " h")),
+      element("div", "", bytes(s.cache_bytes), element("span", "sub", counted(s.snapshot_count, "snapshot"))),
+      element("div", "row", button("Snapshots", () => openSnapshots(s), "link"), button("Manage", () => streamDetail(s))),
+    ];
+  });
+  const position = Array.from(all("#stream-list button")).indexOf(document.activeElement);
+  $("#stream-list").replaceChildren(table(["Pair", "Feed", "Status", "Window", "Cache", "Actions"], rows));
+  if (position >= 0) all("#stream-list button")[position]?.focus({preventScroll: true});
+}
+$("#filter").oninput = renderStreams;
+function openSnapshots(s) {
+  selected = s.id;
+  $("#source").value = selected;
+  snapshotPage = 0;
+  snapshots = [];
+  switchView("snapshots");
+}
+function details(fields) {
+  return element("dl", "", ...Object.entries(fields).map(([name, value]) =>
+    element("div", "", element("dt", "", name), element("dd", "", value ?? "—"))));
+}
+function coverageText(s, item = s) {
+  if (hasSequence(s)) return counted(item.gaps, "missing ID") + " · " + number(item.recovered) + " recovered";
+  if (!checksHistory(s)) return "ID gaps unknown";
+  const parts = [];
+  if (item.reconciliation) parts.push("Reconnect check · " + capitalize(item.reconciliation));
+  if (item.pending_checks) parts.push(counted(item.pending_checks, "pending check"));
+  if (item.recovered) parts.push(counted(item.recovered, "restored trade"));
+  return parts.join(" · ") || "Coverage unknown";
+}
+function historyNote(s) {
+  const source = recoveryMode(s) === "paged" ? "paginated trade history" : "recent trades";
+  return "Checks use " + source + " and cover only detected interruptions. ID gaps remain unknown.";
+}
+function streamSummary(s) {
+  const summary = element("div", "", details({
+    "Status": capitalize(s.state), "Last received": s.last_received_ms ? stamp(s.last_received_ms) + " UTC" : "—",
+    "Window": s.interval_minutes + " min", "Retention": s.retention_hours + " h",
+    "Open rows": number(s.current_rows), "Next close": s.state === "paused" && !s.current_rows ? "—" : stamp(s.next_close_ms) + " UTC",
+    "Snapshots": number(s.snapshot_count), "Cache size": bytes(s.cache_bytes),
+  }));
+  if (s.last_error) summary.append(element("p", "error", s.last_error));
+  if (canRecover(s)) {
+    const state = s.recovery ? capitalize(s.recovery.state) : "Unknown";
+    summary.append(element("p", s.gaps || incompleteCheck(s) ? "caution" : "hint", "Automatic backfill · " + state + " · " + coverageText(s)));
+    if (s.recovery?.last_error) summary.append(element("p", "caution", s.recovery.last_error));
+    if (checksHistory(s)) summary.append(element("p", "hint", historyNote(s)));
+    else if (s.gaps || s.recovered) summary.append(element("p", "hint", "Recovered trades may wait for the open window to close. Check partial flags even after all detected gaps are filled."));
+  } else if (isTradeFeed(s.feed)) {
+    summary.append(element("p", "hint", "Automatic recovery is unavailable for this feed. ID gaps remain unknown."));
+  } else {
+    summary.append(element("p", "hint", feedInfo(s.exchange, s.market, s.feed)));
+  }
+  if (s.late_rows) summary.append(element("p", "caution", counted(s.late_rows, "late row") + ". Check snapshot coverage before use."));
+  return summary;
+}
+
+// Preserve the disclosure, its focus, and the table's horizontal scroll position.
+function timingPanel(initial, modal, summary) {
+  const source = isTradeFeed(initial.feed) ? "trade" : "source";
+  const label = capitalize(source);
+  const status = element("strong");
+  status.setAttribute("role", "status");
+  const reason = element("span");
+  const failure = element("p", "caution");
+  failure.hidden = true;
+  const sample = element("p", "hint");
+  const limits = element("p", "hint");
+  const note = element("p", "hint");
+  const times = element("div");
+  const totals = element("div");
+  const metrics = [
+    [label + " to event", "exchange_processing_ms"],
+    ["Event to receipt", "delivery_ms"],
+    [label + " to receipt", source + "_age_ms"],
+    ["Receipt to queue", "local_queue_ms"],
+  ];
+  const columns = ["latest", "p50", "p95", "p99", "p999", "samples"];
+  const cells = metrics.map(() => columns.map(() => element("span")));
+  const chart = table(["Duration (ms)", "Latest", "p50", "p95", "p99", "p99.9", "Samples"],
+    metrics.map(([label], i) => [label, ...cells[i]]), false);
+  chart.tabIndex = 0;
+  chart.setAttribute("aria-label", "Rolling timing percentiles in milliseconds");
+  const readings = element("div", "", element("p", "", status, " ", reason), times, sample, chart, limits, note);
+  const panel = element("details", "quality", element("summary", "", "Performance and data quality"),
+    failure, readings, totals, element("p", "hint", "Stream ID " + initial.id));
+
+  function update(s) {
+    const age = s[source + "_age_p999_ms"];
+    totals.replaceChildren(details({
+      "Received": number(s.received), "Queue depth": number(s.queue_depth),
+      "Reconnects": number(s.reconnects), "Late rows": number(s.late_rows),
+      "Overall receive p99.9": latency(s.receive_p999_ms),
+      ["Overall " + source + " age p99.9"]: age == null ? "—" : number(age) + " ms",
+    }));
+    const q = s.quality;
+    if (!q) throw new Error("Timing data unavailable for this stream.");
+    failure.hidden = true;
+    readings.hidden = totals.hidden = false;
+    const assessment = "Live timing · " + capitalize(q.assessment.replaceAll("_", " "));
+    if (status.textContent !== assessment) status.textContent = assessment;
+    status.className = q.assessment === "healthy" ? "live" : q.assessment === "failed" ? "failed" :
+      ["no_timestamp", "waiting", "insufficient", "paused"].includes(q.assessment) ? "" : "caution";
+    reason.textContent = q.reason;
+    const since = q["since_" + source + "_ms"];
+    times.replaceChildren(details({
+      [label + " (UTC)"]: preciseStamp(q["last_" + source + "_ms"]), "Event (UTC)": preciseStamp(q.last_event_ms),
+      "Receipt (UTC)": preciseStamp(q.last_received_ms), "Server now (UTC)": preciseStamp(q.server_ms),
+      [label + " age now"]: since == null ? "—" : number(since) + " ms",
+      "Since receipt": q.since_update_ms == null ? "—" : number(q.since_update_ms) + " ms",
+    }));
+    sample.textContent = counted(q.samples, "sample") + " · Up to " + number(q.capacity) + " in the last " +
+      number(q.window_ms / 1000) + " s · Refreshes every 2 s";
+    metrics.forEach(([, key], i) => {
+      columns.forEach((column, j) => {
+        cells[i][j].textContent = number(q[key]?.[column]);
+      });
+    });
+    const t = q.thresholds ?? {};
+    const limit = t[source + "_age_p95_ms"];
+    const targets = [];
+    if (limit != null && q.assessment !== "no_timestamp") targets.push(label + " to receipt p95 ≤ " + number(limit) + " ms");
+    if (t.local_queue_p999_ms != null) targets.push("Receipt to queue p99.9 < " + number(t.local_queue_p999_ms) + " ms");
+    if (t.min_samples != null) targets.push("Minimum " + counted(t.min_samples, "sample"));
+    if (t.idle_ms != null) targets.push("Idle after " + number(t.idle_ms) + " ms");
+    limits.textContent = targets.length ? "Targets · " + targets.join(" · ") : "";
+    note.textContent = (q.assessment === "no_timestamp"
+      ? "Only the local processing delay can be measured without exchange timestamps."
+      : "Exchange and server clock differences affect delays. " + label + " age includes any polling delay." +
+        (q.last_event_ms == null ? " Separate stages require an exchange event time." : "")) +
+      (s.recovered ? " Live timing excludes recovered trades." : "") +
+      (q.negative_deltas ? " Check clock sync. " + counted(q.negative_deltas, "negative delay") + " detected." : "");
+    note.classList.toggle("caution", !!q.clock_skew);
+  }
+  function unavailable(message) {
+    failure.textContent = message;
+    failure.hidden = false;
+    readings.hidden = totals.hidden = true;
+  }
+
+  const owner = session;
+  let timer, controller;
+  function active() {
+    return panel.open && modal.open && panel.isConnected && !document.hidden && session === owner;
+  }
+  async function poll(signal) {
+    if (!active() || signal.aborted) return;
+    const start = performance.now();
+    try {
+      const data = await request("/subscriptions", "GET", undefined, false, signal);
+      if (!active() || signal.aborted) return;
+      const stream = data.subscriptions.find(s => s.id === initial.id);
+      if (!stream) throw new Error("Stream no longer available.");
+      summary.replaceChildren(streamSummary(stream));
+      update(stream);
+    } catch (e) {
+      if (active() && !signal.aborted) unavailable(e.message);
+    }
+    if (active() && !signal.aborted) timer = setTimeout(() => poll(signal), Math.max(500, 2000 - (performance.now() - start)));
+  }
+  function stop() {
+    clearTimeout(timer);
+    controller?.abort();
+  }
+  function toggle() {
+    stop();
+    if (!active()) return;
+    controller = new AbortController();
+    poll(controller.signal);
+  }
+  if (initial.quality) update(initial);
+  else unavailable("Timing data unavailable for this stream.");
+  panel.ontoggle = toggle;
+  document.addEventListener("visibilitychange", toggle);
+  modal.addEventListener("close", () => {
+    stop();
+    panel.ontoggle = null;
+    document.removeEventListener("visibilitychange", toggle);
+  }, {once: true});
+  return panel;
+}
+
+function streamDetail(s) {
+  const modal = $("#detail");
+  const target = $("#detail-content");
+  const paused = s.state === "paused";
+  const run = action => () => { dismiss(modal); action(); };
+  $("#detail-title").textContent = streamName(s);
+  const summary = element("div", "", streamSummary(s));
+  target.replaceChildren(summary, timingPanel(s, modal, summary));
+  const actions = element("div", "end");
+  if (s.current_rows || s.snapshot_count || !paused) {
+    actions.append(button("Clear cache", run(() => change("Clear stream cache?", "Delete all cached records for " + streamName(s) + "?", "Clear cache", "/cache/" + encodeURIComponent(s.id), "DELETE")), "danger"));
+  } else {
+    actions.append(button("Forget stream", run(() => change("Forget stream?", "Remove the saved configuration for " + streamName(s) + "?", "Forget", streamPath(s) + "?forget=true", "DELETE")), "danger"));
+  }
+  if (paused && !supportsFeed(s.exchange, s.market, s.feed)) {
+    target.append(element("p", "caution", "This feed is unavailable. Create a new stream to use a supported feed."));
+  } else if (paused) {
+    actions.append(button("Edit settings", run(() => subscription(s))),
+      button("Resume", run(() => change("Resume stream?", streamName(s), "Resume", "/subscriptions", "POST", config(s))), "primary"));
+  } else {
+    target.append(element("p", "hint", "Pause this stream to edit its settings."));
+    actions.append(button("Pause stream", run(() => change("Pause stream?", "Stop collecting " + streamName(s) + "? Existing snapshots remain subject to retention.", "Pause", streamPath(s), "DELETE"))));
+  }
+  target.append(actions);
+  modal.showModal();
+}
+
+let symbols = [];
+let pairRequest = 0;
+function config({exchange, market, symbol, feed, interval_minutes, retention_hours}) {
+  return {exchange, market, symbol, feed, interval_minutes, retention_hours};
+}
+function normalize(value) {
+  return value.toUpperCase().replace(/[-/_\s]/g, "");
+}
+function browsePairs(show) {
+  $("#pairs").hidden = !show;
+  $("#browse").textContent = show ? "Hide" : "Browse";
+  $("#browse").setAttribute("aria-expanded", String(show));
+  if (show) filterPairs();
+}
+$("#browse").onclick = () => browsePairs($("#pairs").hidden);
+
+function filterPairs() {
+  const symbol = normalize($("#pair").value);
+  const matches = symbols.filter(pair => pair.includes(symbol));
+  const exact = matches.indexOf(symbol);
+  if (exact > 0) matches.unshift(...matches.splice(exact, 1));
+  $("#pair-count").textContent = counted(matches.length, "pair");
+  estimate();
+  if ($("#pairs").hidden) return;
+  $("#pairs").replaceChildren(...matches.map(pair => {
+    const option = element("button", "", pair);
+    option.type = "button";
+    option.setAttribute("aria-pressed", String(pair === symbol));
+    option.onclick = () => {
+      $("#pair").value = pair;
+      browsePairs(false);
+      filterPairs();
+      $($("#feed").disabled ? "#interval" : "#feed").focus();
+    };
+    return option;
+  }));
+  $("#pairs").scrollTop = 0;
+}
+function configureFeeds(preferred) {
+  const exchange = $("#exchange").value;
+  configureMarket(exchange, $("#market"));
+  configureFeedPicker(exchange, $("#market").value, $("#feed"), preferred);
+  if ($("#exchange").disabled) $("#feed").disabled = true;
+}
+function feedInfo(exchange, market, feed) {
+  if (feed === "liquidations") {
+    return "Liquidation orders can be sparse. Exchange reports may be partial. Side refers to the order.";
+  }
+  if (!isTradeFeed(feed)) {
+    const notes = {
+      order_book: "Sampled order book with up to five bid and five ask levels. Changes between samples are omitted.",
+      mark_price: "Mark price with index price and funding details when available.",
+      open_interest: "Outstanding position size for the instrument at each sample.",
+    };
+    const hints = [notes[feed] ?? feedName(feed)];
+    if (exchange === "bybit" || (exchange === "hyperliquid" && feed === "order_book")) hints.push("REST polling about once a second.");
+    if (exchange === "bybit" && feed !== "order_book") hints.push("Source time is the exchange response time.");
+    if (exchange === "binance" && feed === "open_interest") hints.push("REST polling about every five seconds.");
+    if ((exchange === "hyperliquid" && ["mark_price", "open_interest"].includes(feed)) ||
+        (exchange === "binance" && market === "spot" && feed === "order_book")) {
+      hints.push("Only local receipt time is available.");
+    }
+    if (market === "futures" && exchange === "okx" && feed !== "mark_price") hints.push("Quantities are in contracts.");
+    return hints.join(" ");
+  }
+  if (exchange === "binance" && market === "futures" && feed === "trades") {
+    return "Individual trades · REST polling about once a second.";
+  }
+  const description = feed === "agg_trades" ? "Aggregated executions" : "Individual trades";
+  const info = description + " · WebSocket.";
+  if (market === "futures" && exchange === "okx") return info + " Quantities are in contracts.";
+  if (market === "futures" && exchange === "hyperliquid") return info + " Default perpetuals use USD symbols such as BTCUSD.";
+  return info;
+}
+function estimate() {
+  const interval = Number($("#interval").value);
+  const retention = Number($("#retention").value);
+  const count = Math.ceil(retention * 60 / interval);
+  const invalid = 1440 % interval !== 0 ? "Choose a window that divides evenly into 1,440 minutes."
+    : retention * 60 < interval ? "Retention must cover at least one window."
+    : count > 10000 ? "Choose a longer window or shorter retention to keep at most 10,000 snapshots."
+    : "";
+  $("#estimate").textContent = invalid || "Up to " + counted(count, "snapshot") + " · UTC boundaries";
+  $("#estimate").classList.toggle("caution", !!invalid);
+  const exchange = $("#exchange").value;
+  const feed = $("#feed").value;
+  $("#settings .primary").disabled = !!invalid || !supportsFeed(exchange, $("#market").value, feed) || !symbols.includes(normalize($("#pair").value));
+  $("#feed-info").textContent = feedInfo(exchange, $("#market").value, feed);
+}
+async function loadPairs() {
+  const id = ++pairRequest;
+  symbols = [];
+  browsePairs(false);
+  $("#browse").disabled = true;
+  $("#pairs").replaceChildren();
+  $("#pair-count").textContent = "Loading…";
+  error($("#settings"), "");
+  estimate();
+  try {
+    const query = new URLSearchParams({exchange: $("#exchange").value, market: $("#market").value});
+    const data = await request("/pairs?" + query);
+    if (id !== pairRequest || !$("#subscribe").open) return;
+    if (!Array.isArray(data.symbols)) throw new Error("Trading pairs unavailable.");
+    symbols = data.symbols;
+    $("#browse").disabled = false;
+    if ($("#pair").value && !$("#pair").disabled) browsePairs(true);
+    else filterPairs();
+  } catch (e) {
+    if (id !== pairRequest || !$("#subscribe").open) return;
+    $("#pair-count").replaceChildren(button("Retry", loadPairs, "link"));
+    error($("#settings"), e.message);
+  }
+}
+function subscription(s) {
+  $("#settings").reset();
+  for (const field of ["exchange", "market", "pair"]) $("#" + field).disabled = !!s;
+  $("#subscription-title").textContent = s ? "Edit stream" : "New stream";
+  $("#settings .primary").textContent = s ? "Save and resume" : "Subscribe";
+  if (s) {
+    $("#exchange").value = s.exchange;
+    $("#market").value = s.market;
+    $("#pair").value = s.symbol;
+    $("#interval").value = s.interval_minutes;
+    $("#retention").value = s.retention_hours;
+  }
+  configureFeeds(s?.feed ?? "trades");
+  $("#interval").disabled = !!s && !!(s.snapshot_count || s.current_rows);
+  $("#interval").title = $("#interval").disabled ? "Clear cached data to change the window." : "";
+  $("#browse").hidden = !!s;
+  $("#subscribe").showModal();
+  loadPairs();
+  $(s ? "#retention" : "#pair").focus();
+}
+$("#add").onclick = () => subscription();
+$("#exchange").onchange = $("#market").onchange = () => {
+  $("#pair").value = "";
+  configureFeeds($("#feed").value);
+  loadPairs();
+};
+$("#pair").oninput = () => {
+  if ($("#browse").disabled) return;
+  if ($("#pair").value) browsePairs(true);
+  else { browsePairs(false); filterPairs(); }
+};
+for (const field of ["feed", "interval", "retention"]) $("#" + field).oninput = estimate;
+$("#settings").onsubmit = async event => {
+  event.preventDefault();
+  const submit = $("#settings .primary");
+  if (submit.disabled || !supportsFeed($("#exchange").value, $("#market").value, $("#feed").value)) return;
+  submit.disabled = true;
+  try {
+    const data = {
+      exchange: $("#exchange").value,
+      market: $("#market").value,
+      symbol: normalize($("#pair").value),
+      feed: $("#feed").value,
+      interval_minutes: Number($("#interval").value),
+      retention_hours: Number($("#retention").value),
+    };
+    await request("/subscriptions", "POST", data);
+    dismiss($("#subscribe"));
+    showNotice(data.symbol + " subscription saved.");
+    refresh();
+  } catch (e) {
+    error($("#settings"), e.message);
+  } finally {
+    estimate();
+  }
+};
+
+let snapshotRequest = 0;
+const pageSize = 20;
+const source = () => streams.find(s => s.id === selected);
+function renderSnapshots() {
+  const pages = Math.ceil(snapshots.length / pageSize);
+  snapshotPage = Math.max(0, Math.min(snapshotPage, pages - 1));
+  $("#pagination").hidden = pages <= 1;
+  $("#page-info").textContent = "Page " + (snapshotPage + 1) + " of " + pages;
+  $("#newer").disabled = !snapshotPage;
+  $("#older").disabled = snapshotPage >= pages - 1;
+  $("#download").disabled = !snapshots.length;
+  $("#coverage").hidden = !selected;
+  if (!selected) {
+    $("#files").replaceChildren(empty("No streams", "Create a stream to see available snapshots."));
+    return;
+  }
+  const s = source();
+  const next = s.next_close_ms && s.state !== "paused" ? " · Next close " + stamp(s.next_close_ms) + " UTC" : "";
+  $("#coverage").textContent = counted(snapshots.length, "snapshot") + " · " + s.interval_minutes + " min · " + s.retention_hours + " h retention · NDJSON.gz" + next;
+  if (hasSequence(s)) {
+    $("#coverage").append(element("span", "coverage-note",
+      "Binance backfill runs automatically. A window may still be partial with zero missing IDs."));
+  } else if (checksHistory(s)) {
+    $("#coverage").append(element("span", "coverage-note", historyNote(s)));
+  } else if (!isTradeFeed(s.feed)) {
+    $("#coverage").append(element("span", "coverage-note", feedInfo(s.exchange, s.market, s.feed)));
+  }
+  if (!snapshots.length) {
+    $("#files").replaceChildren(empty("No closed snapshots", s.feed === "liquidations"
+      ? "A snapshot appears after a window with reported liquidation orders closes."
+      : "Completed windows will appear here after the service packs them."));
+    return;
+  }
+  const rows = snapshots.slice(snapshotPage * pageSize, (snapshotPage + 1) * pageSize).map(file => [
+    element("div", "", stamp(file.start_ms), element("span", "sub", "to " + stamp(file.end_ms))),
+    element("div", "", number(file.rows), element("span", "sub", bytes(file.bytes))),
+    element("div", "", element("span", file.partial || (hasSequence(s) && file.gaps) ? "caution" : "", file.partial ? "Partial" : "Closed"),
+      isTradeFeed(s.feed) ? element("span", "sub", coverageText(s, file)) : ""),
+    element("div", "row", button("Preview", () => preview(s, file), "link"),
+      button("Download", () => download(s, file.start_ms, file.end_ms, true))),
+  ]);
+  $("#files").replaceChildren(table(["Window (UTC)", "Rows", "Coverage", "Actions"], rows));
+}
+async function loadSnapshots() {
+  const id = ++snapshotRequest;
+  if (!selected) { renderSnapshots(); return; }
+  const s = source();
+  if (!snapshots.length) {
+    $("#files").replaceChildren(empty("Loading snapshots…", streamName(s)));
+    $("#coverage").hidden = $("#pagination").hidden = $("#download").disabled = true;
+  }
+  try {
+    const data = await request(streamPath(s) + "/snapshots");
+    if (id !== snapshotRequest || selected !== s.id) return;
+    snapshots = data.snapshots.reverse();
+    renderSnapshots();
+  } catch (e) {
+    if (id !== snapshotRequest || selected !== s.id) return;
+    snapshots = [];
+    $("#download").disabled = $("#pagination").hidden = $("#coverage").hidden = true;
+    $("#files").replaceChildren(empty("Snapshots unavailable", e.message));
+  }
+}
+$("#source").onchange = () => {
+  selected = $("#source").value;
+  snapshots = [];
+  snapshotPage = 0;
+  loadSnapshots();
+};
+$("#newer").onclick = () => { snapshotPage--; renderSnapshots(); };
+$("#older").onclick = () => { snapshotPage++; renderSnapshots(); };
+function tradePreview(trades, file) {
+  const columns = ["Trade time (UTC)", "ID", "Price", "Quantity", "Buyer maker"];
+  const hasCount = trades.some(t => t.trade_count != null);
+  const recovered = file.recovered || trades.some(t => t.recovered);
+  if (hasCount) columns.push("Trade count");
+  if (recovered) columns.push("Recovered", "Receipt (UTC)");
+  const rows = trades.map(t => {
+    const quantity = t.quantity_unit ? t.quantity + " " + t.quantity_unit : t.quantity;
+    const row = [
+      new Date(t.trade_ms).toISOString().slice(11, 23), element("span", "trade-id", t.id),
+      t.price, quantity, t.buyer_maker ? "Yes" : "No",
+    ];
+    if (hasCount) row.push(number(t.trade_count));
+    if (recovered) row.push(t.recovered ? "Yes" : "No", preciseStamp(t.received_ms));
+    return row;
+  });
+  const preview = element("div");
+  if (recovered) preview.append(element("p", "hint",
+    "Recovered trades keep the actual fetch time in received_ms, which may be later than this window."));
+  preview.append(table(columns, rows, false));
+  return preview;
+}
+
+function quantityUnit(unit) {
+  return unit === "base" ? "base asset" : unit;
+}
+
+function bookPreview(records) {
+  const picker = element("select");
+  picker.id = "book-sample";
+  const label = element("label", "", "Sample by receipt time (UTC)");
+  label.htmlFor = picker.id;
+  for (const [index, item] of records.entries()) {
+    picker.add(new Option((index + 1) + " · " + preciseStamp(item.received_ms), String(index)));
+  }
+  const book = element("div", "book");
+  function show() {
+    const item = records[picker.selectedIndex];
+    const size = Math.max(item.bids.length, item.asks.length);
+    const rows = Array.from({length: size}, (_, index) => {
+      const [bid, bidSize] = item.bids[index] ?? [];
+      const [ask, askSize] = item.asks[index] ?? [];
+      return [index + 1, bid ?? "—", bidSize ?? "—", ask ?? "—", askSize ?? "—"];
+    });
+    const levels = table(["Level", "Bid price", "Bid size", "Ask price", "Ask size"], rows, false);
+    levels.tabIndex = 0;
+    levels.setAttribute("aria-label", "Sampled order book levels");
+    book.replaceChildren(details({
+      "Size unit": quantityUnit(item.quantity_unit),
+      ...(item.id != null ? {"Update ID": item.id} : {}),
+      ...(item.source_ms != null ? {"Source (UTC)": preciseStamp(item.source_ms)} : {}),
+      ...(item.event_ms != null ? {"Event (UTC)": preciseStamp(item.event_ms)} : {}),
+    }), levels);
+  }
+  picker.onchange = show;
+  show();
+  return element("div", "book-picker", label, picker, book);
+}
+
+function recordPreview(feed, records) {
+  if (feed === "order_book") return bookPreview(records);
+  const columns = [];
+  function field(title, key, format = value => value, optional = false) {
+    if (optional && !records.some(item => item[key] != null)) return;
+    columns.push({title, render: item => item[key] == null ? "—" : format(item[key], item)});
+  }
+  function time(ms) {
+    const [date, clock] = preciseStamp(ms).split(" ");
+    return element("div", "", clock, element("span", "sub", date));
+  }
+  const quantity = (value, item) => item.quantity_unit ? value + " " + quantityUnit(item.quantity_unit) : value;
+  field("Receipt (UTC)", "received_ms", time);
+  if (feed === "liquidations") {
+    field("Order side", "side", capitalize);
+    field("Price", "price");
+    field("Price type", "price_type", type => capitalize(type.replaceAll("_", " ")));
+    field("Quantity", "quantity", quantity);
+    field("Average price", "average_price", undefined, true);
+    field("Filled", "filled_quantity", quantity, true);
+  } else if (feed === "open_interest") {
+    field("Open interest", "open_interest", quantity);
+  } else if (feed === "mark_price") {
+    field("Mark price", "mark_price");
+    field("Index price", "index_price", undefined, true);
+    field("Funding rate", "funding_rate", undefined, true);
+    field("Next funding (UTC)", "next_funding_ms", time, true);
+  }
+  field("Source (UTC)", "source_ms", time, true);
+  field("Event (UTC)", "event_ms", time, true);
+  field("ID", "id", id => element("span", "trade-id", id), true);
+  const preview = table(columns.map(c => c.title), records.map(row => columns.map(c => c.render(row))), false);
+  preview.tabIndex = 0;
+  preview.setAttribute("aria-label", feedName(feed) + " preview");
+  return preview;
+}
+
+async function preview(s, file) {
+  $("#detail-title").textContent = streamName(s) + " · " + stamp(file.start_ms) + " UTC";
+  const trades = isTradeFeed(s.feed);
+  const info = element("p", "", "Loading preview…");
+  const target = element("div", "", details({
+    ...(trades ? {"First ID": file.first_id, "Last ID": file.last_id} : {}),
+    Rows: number(file.rows), "Packed size": bytes(file.bytes), Coverage: file.partial ? "Partial" : "Closed",
+    ...(trades ? {"Missing IDs": hasSequence(s) ? number(file.gaps) : "Unknown"} : {}),
+    ...(canRecover(s) ? {"Recovered trades": number(file.recovered)} : {}),
+    ...(checksHistory(s) ? {"Reconnect check": capitalize(file.reconciliation ?? (file.pending_checks ? "pending" : "unknown"))} : {}),
+    ...(file.pending_checks ? {"Pending checks": number(file.pending_checks)} : {}),
+  }), info);
+  $("#detail-content").replaceChildren(target);
+  $("#detail").showModal();
+  try {
+    const data = await request(streamPath(s) + "/snapshots/" + file.start_ms + "/preview");
+    const rows = trades ? data.trades : data.records;
+    if (!Array.isArray(rows)) throw new Error("Unexpected snapshot format.");
+    info.textContent = counted(rows.length, "preview row") + " from the compressed snapshot.";
+    if (!rows.length) return;
+    if (!trades) target.append(element("p", "hint", feedInfo(s.exchange, s.market, s.feed)));
+    target.append(trades ? tradePreview(rows, file) : recordPreview(s.feed, rows),
+      element("details", "", element("summary", "", "View JSON Lines"),
+        element("pre", "", rows.map(row => JSON.stringify(row)).join("\n"))));
+  } catch (e) {
+    info.textContent = e.message;
+  }
+}
+const iso = ms => new Date(ms).toISOString().slice(0, 16);
+const utc = field => Date.parse($(field).value + ":00Z");
+function updateRange() {
+  const from = utc("#from");
+  const to = utc("#to");
+  const files = snapshots.filter(f => f.end_ms > from && f.start_ms < to);
+  const valid = from < to && files.length > 0;
+  const size = files.reduce((total, item) => total + item.bytes, 0);
+  const s = source();
+  const sum = field => files.reduce((total, item) => total + (item[field] ?? 0), 0);
+  const notes = [];
+  if (isTradeFeed(s.feed)) notes.push(hasSequence(s) ? counted(sum("gaps"), "missing ID") : "ID gaps unknown");
+  if (canRecover(s)) notes.push(number(sum("recovered")) + " recovered");
+  const pending = sum("pending_checks");
+  if (pending) notes.push(counted(pending, "pending check"));
+  $("#size").textContent = valid
+    ? [counted(files.length, "overlapping window"), bytes(size), "NDJSON.gz", ...notes].join(" · ") +
+      (files.some(f => f.partial) ? ". Includes partial windows." : "") +
+      (!window.showSaveFilePicker ? " Your browser buffers the file in memory." : "")
+    : "Select a time range that includes at least one closed snapshot.";
+  $("#range .primary").disabled = !valid;
+}
+$("#download").onclick = () => {
+  $("#range-name").textContent = streamName(source());
+  $("#from").value = iso(snapshots.at(-1).start_ms);
+  $("#to").value = iso(snapshots[0].end_ms);
+  updateRange();
+  $("#range").showModal();
+};
+$("#from").oninput = $("#to").oninput = updateRange;
+$("#period").onsubmit = event => {
+  event.preventDefault();
+  download(source(), utc("#from"), utc("#to"), false);
+};
+async function download(s, from, to, single) {
+  const path = streamPath(s) + (single ? "/snapshots/" + from : "/download?from_ms=" + from + "&to_ms=" + to);
+  const name = [s.exchange, s.market, s.symbol, s.feed, from, to].join("-") + ".ndjson.gz";
+  const current = session;
+  try {
+    const target = window.showSaveFilePicker && await window.showSaveFilePicker({suggestedName: name});
+    if (session !== current) return;
+    dismiss($("#range"));
+    showNotice("Downloading " + s.symbol + "…");
+    const body = await request(path, "GET", undefined, true);
+    if (target) {
+      await body.pipeTo(await target.createWritable());
+    } else {
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(await new Response(body).blob());
+      link.download = name;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+    }
+    showNotice("Download ready · " + name);
+  } catch (e) {
+    if (e.name === "AbortError" || current !== session) return;
+    if ($("#range").open) error($("#period"), e.message);
+    else showNotice(e.message);
+  }
+}
+
+function change(title, warning, action, path, method = "POST", data) {
+  const modal = $("#confirm");
+  $("#question").textContent = title;
+  $("#warning").textContent = warning;
+  $("#accept").textContent = action;
+  $("#accept").className = ["Resume", "Pause", "Restart"].includes(action) ? "primary" : "danger";
+  modal.showModal();
+  const form = modal.querySelector("form");
+  form.onsubmit = async event => {
+    event.preventDefault();
+    $("#accept").disabled = true;
+    form.querySelector("[data-close]").disabled = true;
+    modal.oncancel = e => e.preventDefault();
+    try {
+      const result = await request(path, method, data);
+      dismiss(modal);
+      if (path === "/token") {
+        session.token = result.token;
+        $("#new-token").value = result.token;
+        $("#copy").textContent = "Copy token";
+        $("#rotated").showModal();
+      } else if (path === "/service/stop") {
+        disconnect();
+        showNotice("Stop requested. Start the service on its host to reconnect.");
+        return;
+      } else if (path === "/service/restart") {
+        showNotice("Restart requested. Waiting for the service to return.");
+        $("#server").className = "dot connecting";
+        setTimeout(() => { if (session) refresh(); }, 3000);
+        return;
+      } else {
+        showNotice("Request completed.");
+      }
+      refresh();
+    } catch (e) {
+      error(form, e.message);
+    } finally {
+      $("#accept").disabled = false;
+      form.querySelector("[data-close]").disabled = false;
+      modal.oncancel = null;
+    }
+  };
+}
+$("#rotate").onclick = () => change("Rotate access token?", "The service will replace its token file. Other clients will immediately lose access until updated.", "Rotate token", "/token");
+$("#restart").onclick = () => change("Restart service?", "The API and data collection may be unavailable briefly. A gap in market data is possible.", "Restart", "/service/restart");
+$("#stop").onclick = () => change("Stop service?", "The API and data collection will stop. You will need access to the host to start the service again.", "Stop service", "/service/stop");
+$("#clear").onclick = () => change("Clear all cached data?", "Permanently delete cached records and snapshots for every stream. This action cannot be undone.", "Clear all", "/cache", "DELETE");
+$("#rotated").onclose = () => { $("#new-token").value = ""; };
+$("#copy").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($("#new-token").value);
+    $("#copy").textContent = "Copied";
+  } catch {
+    $("#new-token").select();
+    $("#copy").textContent = "Copy the selection";
+  }
+};

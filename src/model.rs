@@ -1,0 +1,331 @@
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+// Validate decimal strings before they consume space in a bounded queue.
+pub(crate) fn check_amount(value: &str) -> Result<()> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    ensure!(
+        value.len() <= 64
+            && match value.split_once('.') {
+                Some((whole, fraction)) => digits(whole) && digits(fraction),
+                None => digits(value),
+            },
+        "Invalid decimal amount"
+    );
+    Ok(())
+}
+
+pub fn normalize_symbol(input: &str) -> Result<String> {
+    let mut symbol = String::with_capacity(input.len().min(40));
+    for b in input.trim().bytes() {
+        match b {
+            b'-' | b'/' | b'_' | b' ' => (),
+            _ if b.is_ascii_alphanumeric() => symbol.push(b.to_ascii_uppercase() as char),
+            _ => anyhow::bail!("Invalid character in symbol"),
+        }
+    }
+    ensure!((2..=40).contains(&symbol.len()), "Invalid symbol length");
+    Ok(symbol)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Market {
+    Spot,
+    Futures,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Feed {
+    Trades,
+    AggTrades,
+    #[serde(alias = "orderbook")]
+    OrderBook,
+    Liquidations,
+    OpenInterest,
+    MarkPrice,
+}
+
+impl Feed {
+    pub fn is_trade(self) -> bool {
+        matches!(self, Self::Trades | Self::AggTrades)
+    }
+
+    pub fn available_on(self, market: Market) -> bool {
+        market == Market::Futures || self.is_trade() || self == Self::OrderBook
+    }
+
+    pub fn policy(self, exchange: &dyn Exchange) -> IdPolicy {
+        if self.is_trade() {
+            exchange.id_policy()
+        } else {
+            IdPolicy::Observation
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Subscription {
+    pub exchange: String,
+    pub market: Market,
+    pub symbol: String,
+    pub feed: Feed,
+    pub interval_minutes: u32,
+    pub retention_hours: u32,
+}
+
+impl Subscription {
+    pub fn normalized(mut self) -> Result<Self> {
+        self.exchange.make_ascii_lowercase();
+        ensure!(
+            !self.exchange.is_empty()
+                && self.exchange.len() <= 32
+                && self.exchange.bytes().all(|b| b.is_ascii_alphanumeric()),
+            "Invalid exchange"
+        );
+        self.symbol = normalize_symbol(&self.symbol)?;
+        ensure!(
+            self.interval_minutes > 0 && 1440u32.is_multiple_of(self.interval_minutes),
+            "interval_minutes must be a positive divisor of 1440"
+        );
+        ensure!(
+            (1..=720).contains(&self.retention_hours) && self.retention_ms() >= self.interval_ms(),
+            "retention_hours must be 1 to 720 and cover at least one interval"
+        );
+        ensure!(
+            self.retention_ms().div_ceil(self.interval_ms()) <= 10_000,
+            "Use a larger interval or shorter retention (maximum 10000 snapshots)"
+        );
+        Ok(self)
+    }
+    pub fn id(&self) -> String {
+        let market = match self.market {
+            Market::Spot => "spot",
+            Market::Futures => "futures",
+        };
+        let feed = match self.feed {
+            Feed::Trades => "trades",
+            Feed::AggTrades => "agg_trades",
+            Feed::OrderBook => "order_book",
+            Feed::Liquidations => "liquidations",
+            Feed::OpenInterest => "open_interest",
+            Feed::MarkPrice => "mark_price",
+        };
+        format!("{}-{market}-{}-{feed}", self.exchange, self.symbol)
+    }
+    pub fn interval_ms(&self) -> u64 {
+        self.interval_minutes as u64 * 60_000
+    }
+    pub fn retention_ms(&self) -> u64 {
+        self.retention_hours as u64 * 3_600_000
+    }
+}
+
+/// Preserve the native identifier in snapshots, including UUIDs and leading zeros.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TradeId {
+    Numeric(u64),
+    Text(String),
+    /// Some public market feeds do not send an identifier.
+    Absent,
+}
+
+impl TradeId {
+    pub fn number(&self) -> Option<u64> {
+        match self {
+            Self::Numeric(n) => Some(*n),
+            Self::Text(_) | Self::Absent => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IdPolicy {
+    Sequential,
+    Opaque,
+    /// Snapshot observations may repeat, and independent liquidation reports
+    /// can have identical timestamps. Never infer gaps or coalesce these rows.
+    Observation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryMode {
+    None,
+    Recent,
+    Paged,
+}
+
+/// Native fill identity within a single stream. IDs need not be ordered
+/// or globally unique, including for different millisecond timestamps.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct TradeKey {
+    pub trade_ms: u64,
+    pub id: TradeId,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct Interruption {
+    pub before: TradeKey,
+    pub after: TradeKey,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reconciliation {
+    Verified,
+    Recovered,
+    Partial,
+    Unrecoverable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Trade {
+    pub id: TradeId,
+    /// A REST recovery retains its true fetch time even in an earlier window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovered: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantity_unit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trade_count: Option<u64>,
+    pub price: String,
+    pub quantity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote_quantity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_rpi_trade: Option<bool>,
+    pub buyer_maker: bool,
+    pub trade_ms: u64,
+    pub event_ms: Option<u64>,
+    pub received_ms: u64,
+    pub first_id: Option<u64>,
+    pub last_id: Option<u64>,
+}
+
+mod observations;
+pub use observations::{MarketData, Observation, Record};
+
+impl Trade {
+    pub fn key(&self) -> TradeKey {
+        TradeKey {
+            trade_ms: self.trade_ms,
+            id: self.id.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub rows: u64,
+    pub bytes: u64,
+    pub first_id: TradeId,
+    pub last_id: TradeId,
+    pub partial: bool,
+    pub gaps: u64,
+    #[serde(default)]
+    pub recovered: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_trade_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interruptions: Vec<Interruption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciliation: Option<Reconciliation>,
+}
+
+impl Snapshot {
+    pub fn note_recovery(&mut self, added: u64, complete: bool) {
+        use Reconciliation::*;
+        let result = match (complete, added) {
+            (true, 0) => Verified,
+            (true, _) => Recovered,
+            (false, 0) => Unrecoverable,
+            (false, _) => Partial,
+        };
+        self.reconciliation = self.reconciliation.max(Some(result));
+    }
+}
+
+/// A transport owns decoding, pacing and heartbeat checks. The engine owns
+/// supervision, bounded delivery, storage, statistics and the control plane.
+#[async_trait::async_trait]
+pub trait Exchange: Send + Sync {
+    fn feeds(&self) -> &'static [Feed] {
+        &[Feed::Trades]
+    }
+
+    fn id_policy(&self) -> IdPolicy {
+        IdPolicy::Opaque
+    }
+
+    fn supports(&self, market: Market, feed: Feed) -> bool {
+        feed.available_on(market) && self.feeds().contains(&feed)
+    }
+
+    /// Polling is part of the observed data age, so it has a separate target.
+    fn polls(&self, _market: Market, _feed: Feed) -> bool {
+        false
+    }
+
+    /// Connection budget shared across all markets for this exchange.
+    fn exchange_limit(&self) -> Option<usize> {
+        None
+    }
+
+    /// Optional per-market, per-feed cap for upstream rate budgets.
+    fn stream_limit(&self, _market: Market, _feed: Feed) -> Option<usize> {
+        None
+    }
+
+    /// Fetch available native fills from an inclusive sequential ID range.
+    async fn backfill(
+        &self,
+        _config: &Subscription,
+        _first: u64,
+        _last: u64,
+    ) -> Result<Vec<Trade>> {
+        anyhow::bail!("This exchange does not support trade recovery")
+    }
+
+    fn history_mode(&self, _feed: Feed) -> HistoryMode {
+        HistoryMode::None
+    }
+
+    /// Native fills, newest first. Paged histories accept an exclusive cursor.
+    async fn history(
+        &self,
+        _config: &Subscription,
+        _before: Option<&TradeId>,
+    ) -> Result<Vec<Trade>> {
+        anyhow::bail!("This feed has no trade history")
+    }
+
+    async fn pairs(&self, market: Market) -> Result<Vec<String>>;
+    async fn stream(&self, config: &Subscription, sink: &mut crate::engine::Sink) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn canonical_pairs() {
+        for raw in ["btc-usdt", "btc/usdt", " BTC_USDT ", "BTCUSDT"] {
+            assert_eq!(normalize_symbol(raw).unwrap(), "BTCUSDT");
+        }
+        for raw in ["../../foo", "///", "ŁTC", "x;drop", "ABC?"] {
+            assert!(normalize_symbol(raw).is_err());
+        }
+    }
+}

@@ -1,0 +1,34 @@
+# Rust builds, local tool output and coverage
+/target/
+**/*.rs.bk
+*.profraw
+*.profdata
+/coverage/
+
+# Tickache state and credentials, including custom data directories
+/data/
+**/service.lock
+**/subscriptions.json
+**/subscriptions.tmp
+**/token
+**/token.tmp
+**/streams/
+*.jsonl
+*.jsonl.gz
+*.log
+*.pid
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local editor and operating system files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.#*

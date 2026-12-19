@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src https: http:; base-uri 'none'; form-action 'none'">
+  <title>APEX Tickache</title>
+  <link rel="icon" href="./mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./app.js" defer></script>
+  <script src="./api.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="wrap bar">
+      <div class="brand"><img src="./mark.svg" width="28" height="28" alt="">APEX <span>Tickache</span></div>
+      <nav hidden aria-label="Main">
+        <button data-view="streams" aria-current="page">Streams</button>
+        <button data-view="snapshots">Snapshots</button>
+        <button data-view="service">Service</button>
+        <button data-view="api">API</button>
+      </nav>
+      <div class="row connection">
+        <span class="dot" id="server">Disconnected</span>
+        <button class="link" id="disconnect" hidden>Disconnect</button>
+      </div>
+    </div>
+  </header>
+  <main class="wrap">
+    <noscript>Please enable JavaScript to connect to the API.</noscript>
+    <section id="gateway" class="panel">
+      <h1>Connect to server</h1>
+      <form id="connect" autocomplete="off">
+        <div class="between">
+          <label for="endpoint">API address</label>
+          <button class="link" type="button" id="local">Use localhost</button>
+        </div>
+        <input required id="endpoint" type="text" inputmode="url" autocapitalize="off" spellcheck="false" placeholder="IP address or domain">
+        <label for="token">Access token</label>
+        <div class="field">
+          <input required id="token" type="password" placeholder="Paste your token" autocapitalize="off" spellcheck="false" autocomplete="off">
+          <button type="button" class="link" id="reveal" aria-label="Show token" aria-pressed="false">Show</button>
+        </div>
+        <p class="error" role="alert" hidden></p>
+        <button class="primary" id="connect-btn">Connect</button>
+      </form>
+      <details>
+        <summary>Connection help</summary>
+        <p>Find the token in the service’s <code>data/token</code> file. It stays in this tab until you disconnect or reload.</p>
+        <p>Enter the HTTPS address of the server running Tickache. Choose <strong>Use localhost</strong> if it runs on this computer and allow local network access if prompted.</p>
+        <p>For cross-origin access, add <code id="origin"></code> to <code>TICKACHE_ORIGINS</code> on the server.</p>
+      </details>
+    </section>
+
+    <div id="dashboard" hidden>
+      <div class="between heading">
+        <h1 id="page-title" tabindex="-1">Streams</h1>
+        <div class="row"><span class="sub" id="refreshed"></span><button id="refresh">Refresh</button></div>
+      </div>
+      <p role="alert" class="error" id="problem" hidden></p>
+      <section id="streams" aria-label="Streams">
+        <div class="between toolbar">
+          <input id="filter" type="search" aria-label="Filter streams" placeholder="Filter streams" autocomplete="off">
+          <button id="add" class="primary">New stream</button>
+        </div>
+        <div id="stream-list" class="panel"></div>
+      </section>
+      <section id="snapshots" aria-label="Snapshots" hidden>
+        <div class="between toolbar">
+          <select id="source" aria-label="Snapshot stream"></select>
+          <button id="download" class="primary" disabled>Download range</button>
+        </div>
+        <p id="coverage" class="sub" hidden></p>
+        <div id="files" class="panel"></div>
+        <div class="between" id="pagination" hidden>
+          <span class="sub" id="page-info"></span>
+          <div class="row"><button id="newer">Newer</button><button id="older">Older</button></div>
+        </div>
+      </section>
+      <section id="service" aria-label="Service" hidden>
+        <div class="panel monitoring">
+          <h2>Resource usage</h2>
+          <div id="resources"></div>
+        </div>
+        <div class="panel controls">
+          <h2>Service controls</h2>
+          <div class="action"><p>Replace the token for all clients.</p><button id="rotate">Rotate token</button></div>
+          <div class="action"><p>Reload the service and reconnect streams.</p><button id="restart">Restart service</button></div>
+          <div class="action"><p>Stop collection and the API. Start again on the host.</p><button class="danger" id="stop">Stop service</button></div>
+          <div class="action"><p>Delete current and closed snapshots for all streams.</p><button class="danger" id="clear">Clear all data</button></div>
+        </div>
+      </section>
+      <section id="api" aria-label="API" hidden>
+        <div class="panel api-connect">
+          <div class="row">
+            <strong>Base URL</strong>
+            <code id="api-base"></code>
+            <button id="api-copy-url" class="link">Copy URL</button>
+          </div>
+          <details>
+            <summary>How to connect</summary>
+            <ol>
+              <li>Use the base URL above. On the server itself, the default is <code>http://127.0.0.1:8787/api/v1</code>. From another machine, use the server’s HTTPS address.</li>
+              <li>Read the token from <code>data/token</code> on the server. Send it in the <code>Authorization: Bearer</code> header. The token grants full access. Keep it out of URLs.</li>
+              <li>Choose a request below. Use <strong>Send request</strong> to test a JSON read here, or <strong>Copy curl</strong> and paste the command into Bash or zsh. The dashboard uses your connected session automatically.</li>
+              <li>For a snapshot, start with <strong>List streams</strong>, select a stream in <strong>List snapshots</strong>, then use the window’s <code>start_ms</code> to preview or download it. Only closed windows are available.</li>
+            </ol>
+            <p>For browser clients on another origin, add that origin to <code>TICKACHE_ORIGINS</code>. A 401 means the token is missing or invalid. Reconnect with the current token after a rotation.</p>
+          </details>
+        </div>
+        <div class="api-layout">
+          <aside aria-label="API requests" id="api-menu" class="panel"></aside>
+          <div class="panel api-main">
+            <div class="api-request">
+              <label class="api-compact" for="api-operation">Request</label>
+              <select id="api-operation" class="api-compact"></select>
+              <h2 id="api-heading"></h2>
+              <code id="api-route"></code>
+              <p id="api-description"></p>
+              <div id="api-inputs"></div>
+              <p id="api-hint" class="hint" role="status" hidden></p>
+              <p id="api-warning" class="caution" hidden></p>
+            </div>
+            <section class="api-example" aria-label="curl example">
+              <div class="between">
+                <h3>curl</h3>
+                <div class="row">
+                  <label id="api-auth"><input type="checkbox" id="api-include" checked> Include token when copying</label>
+                  <button id="api-copy">Copy curl</button>
+                </div>
+              </div>
+              <p class="sub" id="api-privacy"></p>
+              <pre id="api-command" tabindex="0"></pre>
+            </section>
+            <section class="api-test" aria-label="Test request">
+              <div class="row">
+                <button class="primary" id="api-send">Send request</button>
+                <span id="api-status" class="sub" role="status"></span>
+                <button id="api-copy-result" class="link" hidden>Copy response</button>
+              </div>
+              <pre id="api-response" aria-label="Response" tabindex="0" hidden></pre>
+            </section>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+  <div id="notice" role="status" hidden></div>
+
+  <dialog id="subscribe" aria-labelledby="subscription-title">
+    <form id="settings">
+      <div class="between"><h2 id="subscription-title">New stream</h2><button class="icon" type="button" data-close aria-label="Close">×</button></div>
+      <div class="two">
+        <div><label for="exchange">Exchange</label><select id="exchange" required></select></div>
+        <div><label for="market">Market</label><select id="market" required><option value="futures">Futures</option><option value="spot">Spot</option></select></div>
+      </div>
+      <div class="between">
+        <label for="pair">Trading pair</label>
+        <span class="sub" id="pair-count" aria-live="polite"></span>
+      </div>
+      <div class="field">
+        <input id="pair" required type="search" spellcheck="false" autocomplete="off" placeholder="Search pairs" aria-controls="pairs">
+        <button type="button" class="link" id="browse" aria-controls="pairs" aria-expanded="false">Browse</button>
+      </div>
+      <div id="pairs" role="group" aria-label="Available pairs" hidden></div>
+      <label for="feed">Feed</label>
+      <select id="feed" required aria-describedby="feed-info"></select>
+      <p class="hint" id="feed-info" aria-live="polite"></p>
+      <div class="two">
+        <div><label for="interval">Window (minutes)</label><input required id="interval" type="number" min="1" max="1440" step="1" list="windows" value="15"><datalist id="windows"><option>1</option><option>5</option><option>15</option><option>30</option><option>60</option><option>240</option><option>1440</option></datalist></div>
+        <div><label for="retention">Retention (hours)</label><input required id="retention" type="number" min="1" max="720" step="1" value="48"></div>
+      </div>
+      <p class="hint" id="estimate"></p>
+      <div class="end"><button data-close type="button">Cancel</button><button class="primary">Subscribe</button></div>
+    </form>
+  </dialog>
+  <dialog id="range" aria-labelledby="range-title">
+    <form id="period">
+      <div class="between"><h2 id="range-title">Download snapshots</h2><button class="icon" type="button" data-close aria-label="Close">×</button></div>
+      <p id="range-name"></p>
+      <label for="from">From (UTC)</label><input id="from" type="datetime-local" required>
+      <label for="to">To (UTC)</label><input id="to" type="datetime-local" required>
+      <p class="hint" id="size"></p>
+      <div class="end"><button data-close type="button">Cancel</button><button class="primary">Download</button></div>
+    </form>
+  </dialog>
+  <dialog id="detail" class="wide" aria-labelledby="detail-title">
+    <div class="between"><h2 id="detail-title"></h2><button class="icon" data-close aria-label="Close">×</button></div>
+    <div id="detail-content"></div>
+  </dialog>
+  <dialog id="confirm" aria-labelledby="question">
+    <form>
+      <h2 id="question"></h2>
+      <p id="warning"></p>
+      <div class="end"><button data-close type="button">Cancel</button><button class="danger" id="accept"></button></div>
+    </form>
+  </dialog>
+  <dialog id="rotated" aria-labelledby="rotated-title">
+    <h2 id="rotated-title">Access token replaced</h2>
+    <p>This session uses the new token. Update your other clients before closing this window.</p>
+    <label for="new-token">New access token</label>
+    <input id="new-token" readonly spellcheck="false" autocomplete="off">
+    <div class="end"><button id="copy">Copy token</button><button class="primary" data-close>Done</button></div>
+  </dialog>
+</body>
+</html>

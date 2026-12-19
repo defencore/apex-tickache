@@ -1,0 +1,308 @@
+# APEX Tickache
+
+A Rust service for caching trades, order books, liquidation reports, open interest and mark prices from Binance, Bybit, OKX and Hyperliquid on a small VPS. One binary serves a REST API and a browser dashboard. The [hosted dashboard](https://apex.tickache.defencore.com/) connects directly to the API address you select. All market data comes from live public endpoints. No exchange credentials are needed.
+
+## How it works
+
+The dashboard and downstream services use the same authenticated REST API. Each subscription selects one exchange, market, pair and feed, with its own window length and retention period.
+
+![An API subscription starts an exchange adapter. Normalized records pass through a per-stream queue to a disk writer, which publishes compressed UTC snapshots for download until they expire.](docs/service-flow.drawio.png)
+
+To edit the diagram, open [service-flow.drawio.png](docs/service-flow.drawio.png) in draw.io. The PNG contains the editable diagram. When exporting changes, keep **Include a copy of my diagram** enabled.
+
+For a **15-minute SOLUSDT stream**, a record received at 12:14:59.999 UTC belongs to the 12:00–12:15 window. At 12:15:00 the next window starts. The writer finishes and syncs the previous archive before publishing it. With 48-hour retention, clients can retrieve up to 192 closed windows.
+
+- **Recovery.** The stream supervisor reconnects interrupted feeds. Background workers request missing Binance IDs and check interrupted Bybit, OKX and Hyperliquid trade streams against exchange history. The writer can [publish a repaired snapshot](#automatic-trade-recovery) after the window closes.
+- **Monitoring.** The [timing report](#interpreting-live-delay) separates exchange data age from local queue delay. On Linux, the optional systemd watchdog can restart the service if the runtime or a writer stalls.
+
+## Run locally
+
+Build with Rust 1.90 or later and a C toolchain on Linux or macOS. Compile on a machine with enough RAM for the Rust toolchain, then copy the release binary to a compatible VPS.
+
+```sh
+cargo build --release --locked
+./target/release/apex-tickache
+```
+
+Open [the local console](http://127.0.0.1:8787/) and paste the value printed by `cat data/token` in a second terminal. The first launch generates a random 256-bit bearer token. Its file has mode 0600 on Unix. Keep the entire data directory private. The console holds the token in memory until disconnect or reload.
+
+In **Streams → New stream**, choose **Binance**, **USD-M Futures**, **SOLUSDT**, **Trades**, **15 minutes**, and **48 hours**. Open **Snapshots** to inspect or download closed windows. Select **Manage** in **Streams** for health, latency and queue details.
+
+### Exchanges and feeds
+
+Every adapter lists active Spot pairs and perpetual contracts. Set `market` to `spot` or `futures`. Each exchange has a separate symbol catalog and separate streams, so a pair on two exchanges produces two independent caches. Use `market_feeds[exchange][market]` from `GET /api/v1/exchanges` for the allowed choices. The older `feeds` field lists the union across both markets. Unsupported combinations are rejected before market discovery.
+
+| Exchange | Futures market | Individual `trades` | `agg_trades` |
+| --- | --- | --- | --- |
+| `binance` | USDⓈ-M perpetuals | Spot WebSocket `@trade`, Futures REST `/fapi/v1/trades` | WebSocket `@aggTrade` |
+| `bybit` | Linear perpetuals | V5 WebSocket `publicTrade` | Unavailable |
+| `okx` | Perpetual swaps | Business WebSocket `trades-all` | Public WebSocket `trades` |
+| `hyperliquid` | Default perpetual DEX | Mainnet WebSocket `trades` | Unavailable |
+
+The service refreshes each market catalog on demand after five minutes. It accepts `btc-usdt`, `btc/usdt` and `btc_usdt` as `BTCUSDT`. Each adapter maps that canonical name back to its native instrument. Only supported ASCII pairs with an unambiguous mapping are offered. The service keeps quote currencies distinct. A symbol ending in USDC does not become USDT.
+
+- **Binance** polls individual USDⓈ-M fills about once per second. It requests overlapping pages, retries possibly truncated pages with up to 1,000 rows and deduplicates by ID. Up to four enabled raw Futures streams share a five-request-per-second budget. Insurance fund and ADL trades are excluded upstream. A burst or outage longer than the recent-trade page can leave gaps. Binance Spot and aggregate feeds use WebSockets.
+- **Bybit** uses Spot and linear market catalogs, including pagination for linear instruments. It uses the native symbol from each catalog to subscribe. Individual trade IDs can be long strings or UUIDs.
+- **OKX** maps `BTC-USDT` and `BTC-USDT-SWAP` to `BTCUSDT` under separate markets. Swap quantities are counts of contracts. Use OKX instrument specifications for any conversion to base or quote currency.
+- **Hyperliquid** labels the default BTC perpetual `BTCUSD`. USD is a contract naming convention. Spot symbols use the actual token names from `spotMeta`, such as `HYPEUSDC` and `UBTCUSDC`. The adapter maps them to exchange coin names and indices. Other perpetual DEXs are outside this adapter. Order books share a REST budget. Each other enabled stream uses one socket. The service caps Hyperliquid at ten enabled streams and spaces connection attempts by at least 2.1 seconds. Other programs sharing the public IP consume the same upstream budget.
+
+A WebSocket reconnect can miss trades. The service marks known interruptions and never invents missing fills. An aggregate may contain multiple executions. Choose `trades` for an archive of individual executions.
+
+Exchange references include [Binance Spot](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md), [Binance Futures](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data), [Bybit public trades](https://bybit-exchange.github.io/docs/v5/websocket/public/trade), [OKX market data](https://www.okx.com/docs-v5/en/), [Hyperliquid subscriptions](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions) and [Hyperliquid rate limits](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits).
+
+### Record other market data
+
+Select **Streams → New stream → Feed**. Add a separate subscription for each pair and feed. Every stream has independent UTC windows and retention. A 15-minute window groups all samples received in that period into one file. The sampling cadence depends on the feed.
+
+| API feed | Markets | Binance | Bybit | OKX | Hyperliquid |
+| --- | --- | --- | --- | --- | --- |
+| `order_book` | Spot and Futures | Partial depth, 1 s Spot and 500 ms Futures | REST, about 1 s | `books5` on change | REST `l2Book`, about 1 s |
+| `liquidations` | Futures | `forceOrder` | `allLiquidation` | `liquidation-orders` | Unavailable |
+| `open_interest` | Futures | REST, about 5 s | REST ticker, about 1 s | `open-interest` | `activeAssetCtx` |
+| `mark_price` | Futures | `markPrice@1s` | REST ticker, about 1 s | `mark-price` | `activeAssetCtx` |
+
+Order books contain **up to five best levels per side**. Each sample stands alone. Changes between samples and deeper levels cannot be reconstructed. Bybit and Hyperliquid polling is paced across streams. The Hyperliquid adapter issues at most eight book requests per second in total. Binance allows up to twelve concurrent open interest streams in this service.
+
+Liquidations appear only when the exchange reports an event. Empty windows produce no archive. Binance reports at most the largest liquidation order per symbol per second. OKX publishes a subset of reports. This data cannot establish a complete count. The dashboard shows **Waiting** during quiet periods. Order books, liquidations, mark prices and open interest are observations. The service never invents historical observations between samples.
+
+For source details see [Binance liquidation snapshots](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/market), [Bybit liquidations](https://bybit-exchange.github.io/docs/v5/websocket/public/all-liquidation), [Bybit books](https://bybit-exchange.github.io/docs/v5/market/orderbook), [OKX liquidation orders](https://www.okx.com/docs-v5/en/#public-data-websocket-liquidation-orders-channel) and [Hyperliquid book snapshots](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint).
+
+## Use the API
+
+After connecting to the dashboard, open **API** in the top navigation. Expand **How to connect** for the base URL, authentication and the snapshot workflow. Select a request to build its curl command with the current server address. On smaller screens, use the **Request** dropdown.
+
+- **Send request** runs a read-only JSON request against the connected server and shows the HTTP status, elapsed time and response. This time includes the browser round trip. The local queue latency is available separately as `receive_p999_ms` in **Service status**.
+- **Copy curl** includes your current bearer token by default. The preview masks it. Paste the command into Bash or zsh on a trusted machine. Anyone with access to the clipboard or saved shell history may be able to use this token. To keep it out of the command, uncheck **Include token when copying** and set `TICKACHE_TOKEN` in your shell.
+- **Create or resume** builds a subscription from the selected exchange’s active pairs and supported feeds. Commands that change the service are copy-only. They take effect when executed in a terminal.
+- **List snapshots** accepts optional UTC dates. **Preview records** and **Download file** use actual closed windows from the selected stream. Use **Refresh windows** to see new snapshots after a boundary. Downloads use curl to write a gzip file in the current directory.
+
+[OpenAPI 3.1](docs/openapi.yaml) describes the routes and schemas. All routes under `/api/v1` require the same full-control credential. The dashboard files and `GET /healthz` are public. In a second shell from the repository root, run the following example.
+
+```sh
+API=http://127.0.0.1:8787/api/v1
+ID=binance-futures-SOLUSDT-trades
+tickache_api() {
+  curl --fail-with-body --silent --show-error \
+    --header "Authorization: Bearer $(cat data/token)" "$@"
+}
+
+tickache_api "$API/exchanges"
+tickache_api "$API/pairs?exchange=bybit&market=spot"
+tickache_api "$API/pairs?exchange=okx&market=futures"
+tickache_api "$API/pairs?exchange=hyperliquid&market=futures"
+tickache_api "$API/pairs?exchange=binance&market=futures"
+tickache_api --json '{
+  "exchange": "binance",
+  "market": "futures",
+  "symbol": "SOLUSDT",
+  "feed": "trades",
+  "interval_minutes": 15,
+  "retention_hours": 48
+}' "$API/subscriptions"
+tickache_api "$API/status"
+tickache_api "$API/subscriptions/$ID/snapshots"
+```
+
+To record SOLUSDT order books alongside trades, use the same authenticated helper. Change `feed` to `liquidations`, `open_interest` or `mark_price` to enable another stream.
+
+```sh
+tickache_api --json '{
+  "exchange": "binance", "market": "futures", "symbol": "SOLUSDT",
+  "feed": "order_book", "interval_minutes": 15, "retention_hours": 48
+}' "$API/subscriptions"
+tickache_api "$API/subscriptions/binance-futures-SOLUSDT-order_book/snapshots"
+```
+
+After the first window closes, download all retained trade windows. Check the gzip file before importing it. A download can be interrupted by expiry, cache deletion or shutdown.
+
+```sh
+tickache_api --output SOLUSDT.ndjson.gz "$API/subscriptions/$ID/download" &&
+  gzip -t SOLUSDT.ndjson.gz
+```
+
+| Method and path under `/api/v1` | Effect |
+| --- | --- |
+| `GET /exchanges` | List registered adapters and their supported feeds |
+| `GET /pairs?exchange=binance&market=spot` | List tradable pairs for Spot or Futures |
+| `GET /status` | Read CPU, RAM, free storage, latency, and per-stream state |
+| `GET /subscriptions` | List live, connecting, retrying, paused and failed streams |
+| `POST /subscriptions` | Create or resume a stream, or update a paused stream |
+| `DELETE /subscriptions/{id}` | Pause collection and retain the cache |
+| `DELETE /subscriptions/{id}?forget=true` | Remove the configuration of a paused, empty stream |
+| `GET /subscriptions/{id}/snapshots` | List closed snapshots in ascending order, including any repairs |
+| `GET /subscriptions/{id}/snapshots/{start_ms}/preview` | Decode the first ten rows at most |
+| `GET /subscriptions/{id}/snapshots/{start_ms}` | Download a single gzip file |
+| `GET /subscriptions/{id}/download` | Stream matching snapshots as successive gzip members |
+| `DELETE /cache/{id}` or `DELETE /cache` | Delete current and sealed data for one or all streams. Active streams start collecting again |
+| `POST /token` | Return a new token, replace the file and revoke the previous credential |
+| `POST /service/restart` | Drain, reload persistent state and recreate the server runtime in the same process |
+| `POST /service/stop` | Flush and exit successfully. Start the process externally to bring it back |
+
+Use a positive interval in whole minutes dividing 1,440, and a retention of 1–720 whole hours covering at least one window. The service caps the requested history at 10,000 snapshots per stream and 32 saved streams. An identical active subscription is idempotent. Pause to change retention. Clear stored data before changing the interval. Lowering retention can immediately expire data.
+
+### Time units
+
+All stored timestamps and API time bounds are **integer Unix milliseconds in UTC**, across Spot, Futures, WebSocket messages, REST responses and recovered data. The adapters convert seconds, milliseconds, microseconds and nanoseconds before sorting, filtering or comparing timestamps. Conversion truncates sub-millisecond fractions. Invalid timestamp scales and dates outside 2009–2099 are rejected. Missing source timestamps remain null. Execution, publication and local receipt times describe different events and can differ after normalization.
+
+Local latency is a duration in milliseconds with up to three decimal places. API clients should read `receive_p999_ms`, `quality.local_queue_ms`, `quality.thresholds.local_queue_p999_ms`, `quality.window_ms` and `uptime_ms`. These replace the earlier microsecond latency and second duration fields. The subscription settings `interval_minutes` and `retention_hours` retain their existing units.
+
+### Snapshot contract for consumers
+
+Both list and bulk download accept optional Unix milliseconds `?from_ms=...&to_ms=...`. A snapshot qualifies when it overlaps the half-open period `[from_ms, to_ms)`. Returned windows are whole files. A list with no matches is empty. An empty download returns 404.
+
+- Live rows use **local receipt time in UTC**. A trade received at 12:14:59.999 belongs to the 12:00–12:15 window. At 12:15:00.000 the next one begins. Publication follows compression finalization and a filesystem sync. A timer closes idle windows. Empty windows produce no file.
+- Retention is rolling. A window expires when its end is at or before the cutoff. At 48 hours and 15 minutes this gives up to 192 sealed windows plus the current one. Subscribing starts collection now and does not fetch 48 hours of history.
+- Rows are UTF-8 JSON Lines in gzip. Binance trade rows follow increasing trade IDs, including later repairs. Other live records retain capture order. Historical fills are inserted before the first observed trade after an interruption. Bulk downloads concatenate gzip members. Use a multi-member decoder such as `gzip -dc`, Python's `gzip.open`, or Rust's `MultiGzDecoder`. There is no HTTP content encoding.
+- Treat `partial` as a coverage warning for a mid-window start, interruption, recovery or detected gap. Only Binance trade feeds track skipped numeric IDs in `gaps`. These may include exchange exclusions. For other exchanges the counter stays at zero and sequence coverage is unknown. Empty intervals can also mean no activity. Inspect the time grid independently. A clean flag alone cannot establish completeness.
+- For a Binance Vision merge, match exchange, market, symbol and feed. Normalize units, deduplicate by trade ID and filter by `trade_ms` after decoding. A trade may arrive after its exchange-time window has closed. Include later receive windows, especially after reconnects, and reconcile with the official archive when available. Keep raw and aggregate IDs separate.
+
+### Market record format
+
+Trade manifests retain `schema_version: 1` with a `trades` preview array. Other manifests use `schema_version: 2` and a `records` preview array. Each new row includes `feed`, `id`, `source_ms`, `event_ms`, and `received_ms`. Unknown IDs and timestamps are null. The source time is the venue's data timestamp or the message timestamp when that is the only time supplied. Bybit REST tickers use the response timestamp. Binance Spot partial books and Hyperliquid asset contexts provide no source time. Separate publication time appears in `event_ms` when available.
+
+- `order_book` has `bids` and `asks` arrays of decimal-string pairs `[price, quantity]`, best first. Native update IDs can repeat or jump. A repeated snapshot is a new observation.
+- `liquidations` uses `side` for the liquidation order direction. Bybit's closed-position side is inverted. The `price_type` field distinguishes Binance order price, Bybit bankruptcy price and OKX liquidation mark. Binance preserves original `quantity`, optional `average_price` and `filled_quantity`. Bybit reports the executed quantity.
+- `open_interest` contains the exchange's decimal-string position size. For books, liquidation reports and open interest, read `quantity_unit` before comparing markets. OKX swaps use contracts. Other feeds use base units.
+- `mark_price` can include `index_price`, `funding_rate` as a decimal fraction and the future `next_funding_ms` where supplied. Hyperliquid uses its oracle price for `index_price`.
+
+### Automatic trade recovery
+
+Open **Streams → Manage** for progress and **Snapshots → Coverage** for each closed window. Recovery always uses the same exchange, market, symbol and feed as the original stream. The stream field `recovery_mode` describes how a gap can be detected and repaired.
+
+| Feed | Mode | Source and limits |
+| --- | --- | --- |
+| Binance trades and aggregates | `sequential` | Gaps between increasing IDs. Spot trades and aggregates on both markets support lookup by ID. USDⓈ-M individual trades have a recent tail of up to 1,000 public fills. |
+| OKX individual trades | `paged` | Older fills from [trade history](https://www.okx.com/docs-v5/en/#order-book-trading-market-data-get-trades-history), starting at the first ID after the interruption. Up to 40 pages of 100 fills per check. |
+| Bybit individual trades | `recent` | [Recent executions](https://bybit-exchange.github.io/docs/v5/market/recent-trade) up to 60 Spot or 1,000 linear fills. |
+| Hyperliquid individual trades | `recent` | [Recent trades](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint) and the initial WebSocket replay, joined on matching fills when they overlap. |
+| OKX aggregates and all observation feeds | `none` | Public individual fills cannot reconstruct the original groups or observations. |
+
+**Binance** checks skipped IDs during collection and on startup. The worker can prefetch up to 4,000 missing rows in memory per active window. Closed archives are checked and repaired in bounded batches. The worker retries unavailable ranges with backoff while the stream remains enabled and the archive is retained. Exchange exclusions and rate limits can leave gaps.
+
+**Bybit, OKX and Hyperliquid** record the last accepted trade before a disconnect or service restart and the first new trade after it. The recovery worker checks history immediately and saves the response next to the journal until the window closes. It compares native `(trade_ms, id)` keys in the affected and preceding archives and preserves the original order of simultaneous fills. A deliberate pause starts a new capture period for these streams. An initial subscription has no earlier boundary and never downloads pre-subscription history.
+
+- `pending_checks` counts interruptions awaiting publication. The field is absent when there are none. Numeric `gaps` remains zero on exchanges without a contiguous ID sequence.
+- `reconciliation` describes the worst completed check in a window or across retained windows. **Verified** means both boundaries were covered with no missing rows. **Recovered** means the interval was covered and rows were restored. **Partial** means some trades were restored from incomplete history. **Unrecoverable** means history was incomplete and yielded no new trades. Without a completed check, coverage is **Unknown**. These results apply only to detected interruptions. An unnoticed loss in a connected stream cannot be ruled out.
+- Every added row has `recovered: true`. It goes into the window containing the first live trade after the gap. Its `trade_ms` is the exchange execution time. Its `received_ms` is the actual history or replay receipt time, which can be outside the window. Missing publication times remain null. History never contributes to live latency or throughput measurements.
+- The writer publishes a new archive revision atomically after validating the original gzip file. Re-list windows with `gaps` or `pending_checks` and replace your copy if `recovered` increases. A check with zero new trades changes metadata only. Refresh the list and retry after HTTP 410 or an interrupted bulk transfer. The original `partial` flag remains set even after a successful repair.
+
+### Trade format and deduplication
+
+To inspect real records, choose **Snapshots → Preview** on any closed window. API clients can obtain the same first ten rows using `GET /api/v1/subscriptions/{id}/snapshots/{start_ms}/preview`.
+
+Prices and quantities retain decimal strings. OKX swaps include `quantity_unit: "contracts"`. The optional `quote_quantity` and `is_rpi_trade` fields reflect upstream data. `trade_ms` is the exchange execution time, `event_ms` the publication time when available, and `received_ms` the local capture time. The aggregate fields `first_id` and `last_id` identify the underlying fill range when available. OKX aggregates include `trade_count` and identify the last fill in `id`. Binance uses a separate aggregate ID.
+
+- `id` is a JSON integer for Binance and Hyperliquid, and a string for Bybit and OKX. Preserve strings exactly and use a 64-bit integer decoder for numeric IDs. Existing Binance snapshots and journals retain their format.
+- For Binance, the service tracks increasing IDs. For the other exchanges the writer checks a bounded history of up to 4,096 recent keys per stream using the pair `(trade_ms, id)`. It rebuilds that history from the open journal after a restart. Long replays or a restart after sealing can exceed this protection. Deduplicate across downloads using the stream identity, timestamp and native ID. Hyperliquid IDs are hashes and can decrease from one trade to the next.
+- Snapshot metadata includes the UTC boundaries, compressed bytes, row count, IDs of the first and last stored rows, remaining gaps, recovered row count and partial flag.
+
+## Deploy on Linux
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TICKACHE_BIND` | `127.0.0.1:8787` | HTTP listener |
+| `TICKACHE_DATA_DIR` | `./data` | Token, subscriptions, process lock, journals and snapshots |
+| `TICKACHE_ORIGINS` | Empty for the standalone binary | Additional exact browser origins separated by commas, without paths or trailing slashes. The supplied systemd unit includes `https://apex.tickache.defencore.com`. |
+
+Use an executable built for the VPS operating system and architecture. The included unit gives the process a private state directory, automatic recovery on failures and a 30-second systemd watchdog.
+
+```sh
+sudo install -m 0755 target/release/apex-tickache /usr/local/bin/apex-tickache
+sudo install -m 0644 deploy/apex-tickache.service /etc/systemd/system/apex-tickache.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now apex-tickache
+sudo cat /var/lib/apex-tickache/token
+sudo journalctl -u apex-tickache -f
+```
+
+The unit reads optional overrides from `/etc/apex-tickache.env`. Restart the unit after changing environment variables. An API restart reloads the files using the existing executable and environment. After installing a new binary, restart the process on the host to load the new version. An intentional stop leaves the service stopped. Start again with `sudo systemctl start apex-tickache`.
+
+Keep the listener on loopback. For remote access use an HTTPS reverse proxy with a trusted certificate, for example [deploy/Caddyfile](deploy/Caddyfile) with your hostname, or an SSH tunnel to the local listener. A remote IP works with a certificate valid for that IP. Protect access to the full-control token. For a downstream service that only reads snapshots, restrict its network path to the required GET routes or use a separate proxy credential.
+
+### GitHub Pages
+
+GitHub Pages hosts the static dashboard at [apex.tickache.defencore.com](https://apex.tickache.defencore.com/). Run the Rust API on your VPS or local computer. The browser sends requests directly to the selected API. Keep the token, cache and server configuration private.
+
+#### Publish the dashboard
+
+1. In [repository Pages settings](https://github.com/defencore/apex-tickache/settings/pages), select **GitHub Actions** under **Build and deployment**. Set **Custom domain** to `apex.tickache.defencore.com` and save. The workflow checks this setting against [web/CNAME](web/CNAME). GitHub Actions deployments require the domain to be configured in Pages settings.
+2. Verify the [custom domain](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site) and its DNS record. In the `defencore.com` zone the CNAME named `apex.tickache` should point directly to `defencore.github.io`. Enable **Enforce HTTPS** when the certificate is ready.
+3. Push to `main` or use **Actions → Deploy dashboard → Run workflow**. The [workflow](.github/workflows/pages.yml) runs on changes to `web/`, its [packaging script](deploy/prepare-pages.sh) or the workflow itself. It publishes only the HTML, CSS, JavaScript, SVG and domain file. It requires no application token or exchange credentials.
+4. Check the deployment in **Actions**, then open the HTTPS dashboard. To inspect the same package locally, run the following commands from the repository root.
+
+```sh
+preview="$(mktemp -d)/dashboard"
+bash deploy/prepare-pages.sh "$preview"
+ls -l "$preview"
+```
+
+#### Connect the API
+
+The [systemd unit](deploy/apex-tickache.service) allows the exact HTTPS dashboard origin. If you already have an installation, set `TICKACHE_ORIGINS=https://apex.tickache.defencore.com` in `/etc/apex-tickache.env` and run `sudo systemctl restart apex-tickache`. A comma-separated value can retain other trusted origins. An empty value disables additional origins.
+
+For a standalone local API, start the executable with the same setting.
+
+```sh
+TICKACHE_ORIGINS=https://apex.tickache.defencore.com ./target/release/apex-tickache
+```
+
+Choose **Use localhost** for `http://127.0.0.1:8787` on the computer running the browser, or enter the separate HTTPS address of your VPS API. Paste the service token into the dashboard. The dashboard rejects its own Pages hostname as an API destination. Allow local network access if prompted. If the browser blocks loopback requests, open the [embedded dashboard](http://127.0.0.1:8787/) on that computer.
+
+To check browser access from the API host without a token, run the following command. The response should include `access-control-allow-origin: https://apex.tickache.defencore.com` and allow the authorization header.
+
+```sh
+curl -i -X OPTIONS http://127.0.0.1:8787/api/v1/status \
+  -H 'Origin: https://apex.tickache.defencore.com' \
+  -H 'Access-Control-Request-Method: GET' \
+  -H 'Access-Control-Request-Headers: authorization' \
+  -H 'Access-Control-Request-Private-Network: true'
+```
+
+## Operations and performance
+
+The async runtime uses two worker threads. Each saved subscription has an independent disk writer and a bounded queue of 2,048 messages. Backpressure slows the producer when full. Compression runs incrementally alongside the current raw journal. A directory rename publishes each completed snapshot atomically. The journal flushes roughly once per second and syncs at seal or graceful stop. A crash can lose queued or unsynced data. Recovery replays complete lines and truncates a torn final line. A malformed complete row or inconsistent archive stops startup for inspection.
+
+Budget disk for compressed history, open raw and compressed files, and temporary overhead. Time retention does not impose a hard disk quota. `cache_bytes` counts closed archive bytes plus open raw journal bytes. Monitor `disk_free_bytes` on the data volume. Stream file statistics refresh roughly once per second. Process CPU counts 100% per occupied logical core. Host CPU is measured across cores.
+
+Each adapter checks socket or HTTP timeouts. The supervisor reconnects with exponential backoff and jitter up to about a minute. An exchange outage appears as `retrying` in status. Local health checks monitor the runtime, control plane and writer heartbeats. Under systemd, a local stall or failed writer withholds watchdog notifications so the manager can restart the process. Investigate repeated failures, especially disk exhaustion, before restarting again.
+
+### Interpreting live delay
+
+Open **Streams → Manage → Performance and data quality**. The panel refreshes every two seconds while visible. Each stream in `GET /api/v1/status` and `GET /api/v1/subscriptions` exposes the same `quality` report. It covers the latest 2,048 live records received in the last 60 seconds, excluding all backfills. Each stage reports the latest measurement and p50, p95, p99 and p99.9. With fewer than 1,000 samples, p99.9 equals the maximum.
+
+| Measurement | Meaning |
+| --- | --- |
+| Trade to event | Exchange publication time minus execution time, when both are supplied |
+| Event to receipt | Server receipt minus publication time, including transport and clock differences |
+| Trade to receipt | Server receipt minus execution time, including batching or polling |
+| Receipt to queue | Local processing from a complete message or REST body to admission into the writer queue |
+| Trade age now | Server time at measurement minus the most recently received trade's execution time |
+| Since receipt | Time since that trade reached the server, including any quiet period |
+
+**Healthy** requires at least 20 trades or 5 other market updates, a receipt in the last 30 seconds, source-to-receipt p95 at most 500 ms on WebSockets or 2,000 ms for REST polling, and local p99.9 below 2 ms. These are operational defaults. Use your own maximum acceptable trade age when deciding whether a feed fits a strategy. **Idle** can also mean a quiet market. Negative differences trigger **Clock skew**. Keep the server clock synchronized. Timestamps alone cannot isolate one-way network latency.
+
+For market records, the API uses `last_source_ms`, `since_source_ms`, `source_age_ms` and `source_age_p999_ms` in place of their trade equivalents. **No timestamp** means only local receipt and queue measurements are available. Source age can reflect exchange publication cadence and snapshot age even on a fast connection.
+
+**The 2 ms p99.9 target measures local admission latency.** Timing begins when a complete WebSocket message or REST response body is available and ends when the decoded row enters the writer queue, including any queue wait. A REST page shares one starting timestamp. `receive_p999_ms` covers accepted rows since startup, in milliseconds with up to three decimal places. `trade_age_p999_ms` estimates receipt time minus exchange trade time and includes polling, network delay and clock skew. Keep the server clock synchronized. Neither metric measures durable publication time.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+node --check web/app.js
+node --check web/api.js
+
+# Live exchange checks, including UTC rotation, previews and gzip downloads
+cargo test --release --locked --test service -- --include-ignored --test-threads=3
+
+# Live API lifecycle checks and venue-specific history checks
+cargo test --release --locked --bin apex-tickache -- --ignored --test-threads=1
+```
+
+Offline tests use [recorded production data](tests/data/README.md). Network tests use temporary data directories and need access to the public endpoints. The service tests also bind private loopback listeners. Benchmark on the intended VPS with representative subscriptions, concurrent downloads and full snapshot rotations. A brief local check cannot establish a production percentile.
+
+### Add an exchange
+
+Implement `model::Exchange` in `src/exchange/` and register it in `exchange::adapters` in `src/exchange/mod.rs`. Return canonical symbols from `pairs`, retaining the mapping to exchange-specific symbols inside the adapter. The shared `common` module provides bounded HTTP requests, catalog caching, socket transport and connection pacing. In `stream`, validate the subscription, call `Sink::connected`, then pass normalized trades to `Sink::push` or other market records to `Sink::observe` with the original local receive instant. Return errors to trigger supervision.
+
+Declare feed capabilities with `feeds`. Implement `polls` for REST sources. The default `supports` method applies the market restrictions in `Feed::available_on`. Use `exchange_limit` for shared connection budgets and `stream_limit` for per-market, per-feed limits. The default ID policy treats IDs as opaque. Opt into `IdPolicy::Sequential` only for contiguous, increasing numeric IDs. For opaque IDs, implement `history_mode` and `history` only if the venue can return the same native trades in newest-first order. Use `common::epoch_ms` or `common::deserialize_ms` on every exchange timestamp. Add exchange labels and market-specific notes in `web/app.js`, then add a production feed check in `tests/service.rs`.

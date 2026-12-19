@@ -1,0 +1,940 @@
+//! Black-box checks against a private, temporary service and data directory.
+use anyhow::{Result, bail, ensure};
+use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    fs,
+    net::TcpListener,
+    process::{Child, Command},
+    time::Duration,
+};
+use tokio::time::{Instant, sleep};
+
+struct Service {
+    process: Child,
+    address: String,
+    dir: tempfile::TempDir,
+    client: Client,
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+impl Service {
+    async fn start() -> Result<Self> {
+        Self::start_with_origin("").await
+    }
+    async fn start_with_origin(origin: &str) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let process = Command::new(env!("CARGO_BIN_EXE_apex-tickache"))
+            .env("TICKACHE_DATA_DIR", dir.path())
+            .env("TICKACHE_BIND", addr.to_string())
+            .env_remove("NOTIFY_SOCKET")
+            .env("TICKACHE_ORIGINS", origin)
+            .spawn()?;
+        let mut s = Self {
+            process,
+            address: format!("http://{addr}"),
+            dir,
+            client: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(15))
+                .build()?,
+        };
+        s.ready().await?;
+        Ok(s)
+    }
+    async fn ready(&mut self) -> Result<()> {
+        for _ in 0..100 {
+            if let Some(exit) = self.process.try_wait()? {
+                bail!("Service exited: {exit}");
+            }
+            if self
+                .client
+                .get(format!("{}/healthz", self.address))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        bail!("Service never became healthy")
+    }
+    fn token(&self) -> String {
+        fs::read_to_string(self.dir.path().join("token"))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+    fn post(&self, path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!("{}/api/v1/{path}", self.address))
+            .bearer_auth(self.token())
+    }
+    async fn get(&self, path: &str) -> Result<Value> {
+        Ok(self
+            .client
+            .get(format!("{}/api/v1/{path}", self.address))
+            .bearer_auth(self.token())
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+    async fn restart(&mut self) -> Result<()> {
+        assert_eq!(
+            self.post("service/restart").send().await?.status(),
+            StatusCode::ACCEPTED
+        );
+        sleep(Duration::from_millis(300)).await;
+        self.ready().await
+    }
+    async fn stop(&mut self) -> Result<()> {
+        assert_eq!(
+            self.post("service/stop").send().await?.status(),
+            StatusCode::ACCEPTED
+        );
+        for _ in 0..100 {
+            if let Some(exit) = self.process.try_wait()? {
+                ensure!(exit.success(), "Failed shutdown: {exit}");
+                return Ok(());
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        bail!("Stop request timed out")
+    }
+}
+
+#[tokio::test]
+async fn pages_origin_reaches_local_api_with_deployment_settings() -> Result<()> {
+    let origin = include_str!("../deploy/apex-tickache.service")
+        .lines()
+        .find_map(|line| line.strip_prefix("Environment=TICKACHE_ORIGINS="))
+        .expect("Missing dashboard origin in the systemd unit");
+    assert_eq!(
+        origin,
+        format!("https://{}", include_str!("../web/CNAME").trim())
+    );
+    let mut service = Service::start_with_origin(origin).await?;
+    let url = format!("{}/api/v1/status", service.address);
+    let response = service
+        .client
+        .request(reqwest::Method::OPTIONS, &url)
+        .header("origin", origin)
+        .header("access-control-request-method", "GET")
+        .header("access-control-request-headers", "authorization")
+        .header("access-control-request-private-network", "true")
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(response.headers()["access-control-allow-origin"], origin);
+    assert_eq!(
+        response.headers()["access-control-allow-private-network"],
+        "true"
+    );
+    let response = service
+        .client
+        .get(&url)
+        .header("origin", origin)
+        .bearer_auth(service.token())
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(response.headers()["access-control-allow-origin"], origin);
+    assert_eq!(response.json::<Value>().await?["subscriptions"], json!([]));
+    service.stop().await
+}
+
+#[tokio::test]
+async fn local_server_restarts_and_stops() -> Result<()> {
+    let mut s = Service::start().await?;
+    let page = s.client.get(&s.address).send().await?.text().await?;
+    assert!(page.contains("APEX"));
+    assert_eq!(s.get("status").await?["subscriptions"], json!([]));
+    let before = s.token();
+    s.restart().await?;
+    assert_eq!(before, s.token());
+    assert_eq!(s.get("status").await?["samples"], 0);
+    s.stop().await
+}
+
+fn has_live_samples(stream: &Value) -> bool {
+    stream["state"] == "live"
+        && stream["received"].as_u64().is_some_and(|n| n > 0)
+        && stream["quality"]["samples"].as_u64().is_some_and(|n| n > 0)
+}
+
+// Every timestamp in a production record must be an integer Unix
+// millisecond, including nested funding times, and never a native ID.
+fn verify_time_units(row: &Value) {
+    for (name, value) in row.as_object().unwrap() {
+        if name.ends_with("_ms") && !value.is_null() {
+            let epoch = value.as_u64().unwrap();
+            assert!(
+                (1_230_768_000_000..4_102_444_800_000).contains(&epoch),
+                "{name}={epoch}"
+            );
+        }
+    }
+}
+
+fn latency_ms(value: &Value) -> f64 {
+    let ms = value.as_f64().unwrap();
+    assert!(ms.is_finite() && ms >= 0.0);
+    assert!((ms * 1000.0 - (ms * 1000.0).round()).abs() < 1e-6);
+    ms
+}
+
+fn verify_recovery(data: &Value, enabled: bool) {
+    if let Some(checks) = data.get("pending_checks") {
+        assert!(enabled && checks.as_u64().is_some_and(|count| count > 0));
+    }
+    if let Some(result) = data.get("reconciliation") {
+        assert!(enabled);
+        assert!(matches!(
+            result.as_str(),
+            Some("verified" | "recovered" | "partial" | "unrecoverable")
+        ));
+    }
+}
+
+fn verify_quality(stream: &Value) {
+    let report = &stream["quality"];
+    let polling = stream["exchange"] == "binance"
+        && stream["market"] == "futures"
+        && stream["feed"] == "trades";
+    let has_event = stream["exchange"] == "bybit" || (stream["exchange"] == "binance" && !polling);
+    let samples = report["samples"].as_u64().unwrap();
+    assert!((1..=2048).contains(&samples));
+    assert_eq!(report["capacity"], 2048);
+    assert_eq!(report["window_ms"], 60_000);
+    let age_limit = if polling { 2000 } else { 500 };
+    let limits = &report["thresholds"];
+    assert_eq!(limits["trade_age_p95_ms"], age_limit);
+    assert_eq!(limits["local_queue_p999_ms"].as_f64(), Some(2.0));
+    assert_eq!(limits["idle_ms"], 30_000);
+    assert_eq!(limits["min_samples"], 20);
+
+    // The timestamps within this report refer to the same fill. The feed
+    // may advance while the service collects the outer stream counters.
+    let received = report["last_received_ms"].as_i64().unwrap();
+    let trade = report["last_trade_ms"].as_i64().unwrap();
+    assert!(received > 0 && trade > 0);
+    assert_eq!(report["trade_age_ms"]["latest"], received - trade);
+    latency_ms(&report["local_queue_ms"]["latest"]);
+    latency_ms(&stream["receive_p999_ms"]);
+    if has_event {
+        let event = report["last_event_ms"].as_i64().unwrap();
+        assert!(event > 0);
+        assert_eq!(report["exchange_processing_ms"]["latest"], event - trade);
+        assert_eq!(report["delivery_ms"]["latest"], received - event);
+    } else {
+        assert_eq!(report.get("last_event_ms"), Some(&Value::Null));
+    }
+    for key in [
+        "trade_age_ms",
+        "local_queue_ms",
+        "exchange_processing_ms",
+        "delivery_ms",
+    ] {
+        let summary = &report[key];
+        if !has_event && matches!(key, "exchange_processing_ms" | "delivery_ms") {
+            assert_eq!(summary["samples"], 0);
+            for field in ["latest", "p50", "p95", "p99", "p999"] {
+                assert_eq!(summary.get(field), Some(&Value::Null));
+            }
+        } else {
+            assert_eq!(summary["samples"], samples);
+            let quantiles = ["p50", "p95", "p99", "p999"].map(|p| {
+                if key == "local_queue_ms" {
+                    latency_ms(&summary[p])
+                } else {
+                    summary[p].as_i64().unwrap() as f64
+                }
+            });
+            assert!(quantiles.is_sorted(), "{key}: {summary}");
+        }
+    }
+    let since = report["since_update_ms"].as_i64().unwrap();
+    let server = report["server_ms"].as_i64().unwrap();
+    assert_eq!(since, server - received);
+    assert_eq!(report["since_trade_ms"], server - trade);
+    let skew = report["clock_skew"].as_bool().unwrap();
+    if report["negative_deltas"].as_u64().unwrap() > 0 || since < 0 {
+        assert!(skew);
+    }
+    let expected = if skew {
+        "clock_skew"
+    } else if since >= 30_000 {
+        "idle"
+    } else if samples < 20 {
+        "insufficient"
+    } else if report["trade_age_ms"]["p95"].as_i64().unwrap() > age_limit
+        || report["local_queue_ms"]["p999"].as_f64().unwrap() >= 2.0
+    {
+        "slow"
+    } else {
+        "healthy"
+    };
+    assert_eq!(report["assessment"], expected, "{report}");
+    assert!(report["reason"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(stream["recovered"].is_u64());
+    let mode = match (stream["exchange"].as_str(), stream["feed"].as_str()) {
+        (Some("binance"), _) => "sequential",
+        (Some("okx"), Some("trades")) => "paged",
+        (Some("bybit" | "hyperliquid"), Some("trades")) => "recent",
+        _ => "none",
+    };
+    assert_eq!(stream["recovery_mode"], mode);
+    verify_recovery(stream, matches!(mode, "paged" | "recent"));
+    if mode == "none" {
+        assert_eq!(stream["recovered"], 0);
+    }
+    let recovery = &stream["recovery"];
+    assert!(matches!(
+        recovery["state"].as_str(),
+        Some("idle" | "pending" | "fetching" | "retrying" | "unavailable")
+    ));
+    assert!(matches!(
+        recovery.get("last_error"),
+        Some(Value::Null | Value::String(_))
+    ));
+}
+
+#[tokio::test]
+#[ignore = "Uses public Binance network access. Run explicitly on the target VPS."]
+async fn live_binance() -> Result<()> {
+    let mut s = Service::start().await?;
+    let mut issues = vec![];
+    let feeds = [
+        ("spot", "trades"),
+        ("futures", "trades"),
+        ("futures", "agg_trades"),
+    ];
+    for (market, feed) in feeds {
+        let response = s
+            .post("subscriptions")
+            .json(&json!({
+                "exchange":"binance","symbol":"sol-usdt","feed":feed,"market":market,
+                "retention_hours":48,"interval_minutes":15
+            }))
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            issues.push(format!("{market} {feed}: {}", response.text().await?));
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(35);
+    loop {
+        let status = s.get("status").await?;
+        let subs = status["subscriptions"].as_array().unwrap();
+        ensure!(
+            subs.len() + issues.len() == feeds.len(),
+            "Missing Binance subscriptions: {status}"
+        );
+        if subs.iter().all(has_live_samples) || Instant::now() >= deadline {
+            println!("{status}");
+            for sub in subs {
+                if has_live_samples(sub) {
+                    verify_quality(sub);
+                } else {
+                    issues.push(format!(
+                        "No live samples from {} ({})",
+                        sub["id"], sub["last_error"]
+                    ));
+                }
+            }
+            break;
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+    s.stop().await?;
+    ensure!(issues.is_empty(), "{}", issues.join("\n"));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Waits for a UTC boundary and uses the public Binance Futures API."]
+async fn live_snapshot() -> Result<()> {
+    let mut s = Service::start().await?;
+    s.post("subscriptions")
+        .json(&json!({
+            "exchange":"binance","symbol":"SOLUSDT","feed":"trades","market":"futures",
+            "interval_minutes":1,"retention_hours":48
+        }))
+        .send()
+        .await?
+        .error_for_status()?;
+    verify_snapshot(&s, "binance-futures-SOLUSDT-trades").await?;
+    s.stop().await
+}
+
+async fn verify_snapshot(s: &Service, stream: &str) -> Result<()> {
+    verify_trade_window(s, stream, 0, &mut HashSet::new()).await
+}
+
+async fn verify_trade_window(
+    s: &Service,
+    stream: &str,
+    from: u64,
+    seen: &mut HashSet<(u64, Value)>,
+) -> Result<()> {
+    use std::io::Read;
+    let path = format!("subscriptions/{stream}");
+    let deadline = Instant::now() + Duration::from_secs(125);
+    let manifest = format!("{path}/snapshots");
+    let selected = format!("{manifest}?from_ms={from}");
+    let (metadata, start, end, preview, bytes) = loop {
+        ensure!(
+            Instant::now() < deadline,
+            "No stable snapshot. Status: {}",
+            s.get("status").await?
+        );
+        let list = s.get(&selected).await?;
+        let Some(snapshot) = list["snapshots"].as_array().unwrap().first() else {
+            sleep(Duration::from_secs(1)).await;
+            continue;
+        };
+        let start = snapshot["start_ms"].as_u64().unwrap();
+        if from > 0 {
+            assert_eq!(start, from);
+        }
+        let end = snapshot["end_ms"].as_u64().unwrap();
+        assert_eq!(start % 60_000, 0);
+        assert_eq!(end, start + 60_000);
+        let preview = s.get(&format!("{manifest}/{start}/preview")).await;
+        let download = s
+            .client
+            .get(format!(
+                "{}/api/v1/{path}/download?from_ms={start}&to_ms={end}",
+                s.address
+            ))
+            .bearer_auth(s.token())
+            .send()
+            .await?;
+        // A gap repair can replace the archive between the three requests.
+        // Compare the preview and bytes only against the same revision.
+        if s.get(&selected).await?["snapshots"][0] != *snapshot {
+            continue;
+        }
+        break (
+            snapshot.clone(),
+            start,
+            end,
+            preview?,
+            download.error_for_status()?.bytes().await?,
+        );
+    };
+    assert_eq!(bytes.len() as u64, metadata["bytes"]);
+    let mut lines = String::new();
+    flate2::read::GzDecoder::new(&bytes[..]).read_to_string(&mut lines)?;
+    let mut prev = Value::Null;
+    let previous_rows = seen.len();
+    let opaque = !stream.starts_with("binance-") && stream.ends_with("-trades");
+    verify_recovery(&metadata, opaque);
+    let mut recovered = 0u64;
+    for (index, line) in lines.lines().enumerate() {
+        let row: Value = serde_json::from_str(line)?;
+        verify_time_units(&row);
+        let id = &row["id"];
+        assert!(seen.insert((row["trade_ms"].as_u64().unwrap(), id.clone())));
+        if index == 0 {
+            assert_eq!(metadata["first_id"], *id);
+        }
+        if stream.starts_with("binance-") {
+            let n = id.as_u64().unwrap();
+            assert!(prev.as_u64().is_none_or(|p| p < n));
+        } else {
+            assert_eq!(metadata["gaps"], 0);
+            if stream.starts_with("hyperliquid-") {
+                assert!(id.is_u64());
+            } else {
+                assert!(id.as_str().is_some_and(|s| !s.is_empty()));
+            }
+        }
+        if stream.starts_with("okx-futures-") {
+            assert_eq!(row["quantity_unit"], "contracts");
+        }
+        if stream.starts_with("okx-") && stream.ends_with("-agg_trades") {
+            let count = row["trade_count"].as_u64().unwrap();
+            assert!(count >= 1);
+            assert_eq!(
+                row["first_id"].as_u64().unwrap() + count - 1,
+                row["last_id"]
+            );
+        }
+        let received = row["received_ms"].as_u64().unwrap();
+        if let Some(flag) = row.get("recovered") {
+            // The REST receipt can fall inside the window for a staged
+            // repair, or after its end for a later download.
+            assert_eq!(*flag, true);
+            assert!(stream.starts_with("binance-") || opaque);
+            assert!(received >= start);
+            assert_eq!(row.get("event_ms"), Some(&Value::Null));
+            assert!((index as u64) + 1 < metadata["rows"].as_u64().unwrap());
+            recovered += 1;
+        } else {
+            assert!((start..end).contains(&received));
+        }
+        if index < 10 {
+            assert_eq!(preview["trades"][index], row);
+        }
+        prev = id.clone();
+    }
+    assert_eq!((seen.len() - previous_rows) as u64, metadata["rows"]);
+    assert_eq!(prev, metadata["last_id"]);
+    assert_eq!(metadata["recovered"], recovered);
+    if recovered > 0 || metadata["gaps"].as_u64().unwrap() > 0 {
+        assert_eq!(metadata["partial"], true);
+    }
+    println!("{stream} snapshot={metadata}");
+    Ok(())
+}
+
+/// Discover both markets from the running service before opening their feeds.
+/// Never substitute a different exchange if its catalog or stream is unavailable.
+async fn subscribe_market(
+    service: &Service,
+    exchange: &str,
+    market: &str,
+    feed: &str,
+    candidates: &[&str],
+) -> Result<String> {
+    let catalog = service
+        .client
+        .get(format!("{}/api/v1/pairs", service.address))
+        .query(&[("exchange", exchange), ("market", market)])
+        .bearer_auth(service.token())
+        .timeout(Duration::from_secs(35))
+        .send()
+        .await?;
+    ensure!(
+        catalog.status().is_success(),
+        "{exchange} {market} catalog: {}",
+        catalog.text().await?
+    );
+    let data: Value = catalog.json().await?;
+    let Some(symbols) = data["symbols"].as_array() else {
+        bail!("Missing symbols in {exchange} {market} catalog")
+    };
+    let Some(symbol) = candidates
+        .iter()
+        .copied()
+        .find(|pair| symbols.iter().any(|entry| entry.as_str() == Some(*pair)))
+    else {
+        bail!("{exchange} {market} lists none of {candidates:?}")
+    };
+    println!(
+        "{exchange} {market}: {} pairs, subscribing to {symbol}",
+        symbols.len()
+    );
+    let response = service
+        .post("subscriptions")
+        .json(&json!({
+            "exchange": exchange, "market": market, "symbol": symbol,
+            "feed": feed, "retention_hours": 48, "interval_minutes": 1
+        }))
+        .send()
+        .await?;
+    ensure!(
+        response.status() == StatusCode::NO_CONTENT,
+        "{exchange} {market} {symbol} subscription: {}",
+        response.text().await?
+    );
+    Ok(format!("{exchange}-{market}-{symbol}-{feed}"))
+}
+
+async fn check_venue(exchange: &str, spot: &[&str], futures: &[&str]) -> Result<()> {
+    let mut service = Service::start().await?;
+    let (spot_id, futures_id) = tokio::try_join!(
+        subscribe_market(&service, exchange, "spot", "trades", spot),
+        subscribe_market(&service, exchange, "futures", "trades", futures)
+    )?;
+    let mut ids = vec![spot_id, futures_id];
+    if exchange == "okx" {
+        for (market, pairs) in [("spot", spot), ("futures", futures)] {
+            ids.push(subscribe_market(&service, exchange, market, "agg_trades", pairs).await?);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = service.get("status").await?;
+        let Some(streams) = status["subscriptions"].as_array() else {
+            bail!("Missing {exchange} subscriptions: {status}")
+        };
+        let active = ids.iter().all(|id| {
+            streams.iter().any(|stream| {
+                stream["id"].as_str() == Some(id.as_str())
+                    && has_live_samples(stream)
+                    && stream["last_received_ms"].as_u64().is_some_and(|ms| ms > 0)
+                    && stream["cache_bytes"].as_u64().is_some_and(|size| size > 0)
+            })
+        });
+        if active {
+            println!("{status}");
+            for stream in streams {
+                verify_quality(stream);
+            }
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "Missing live {exchange} trades: {status}"
+        );
+        sleep(Duration::from_secs(1)).await;
+    }
+    for id in ids {
+        verify_snapshot(&service, &id).await?;
+    }
+    service.stop().await
+}
+
+#[tokio::test]
+#[ignore = "Uses live Bybit Spot and linear perpetual trades"]
+async fn live_venues_bybit() -> Result<()> {
+    check_venue("bybit", &["BTCUSDT"], &["BTCUSDT"]).await
+}
+
+#[tokio::test]
+#[ignore = "Uses live OKX Spot and perpetual swap trades"]
+async fn live_venues_okx() -> Result<()> {
+    check_venue("okx", &["BTCUSDT"], &["BTCUSDT"]).await
+}
+
+#[tokio::test]
+#[ignore = "Uses live Hyperliquid Spot and perpetual trades"]
+async fn live_venues_hyperliquid() -> Result<()> {
+    check_venue("hyperliquid", &["HYPEUSDC", "UBTCUSDC"], &["BTCUSD"]).await
+}
+
+#[tokio::test]
+#[ignore = "Restarts a private recorder with three live futures feeds and waits for UTC close"]
+async fn live_venues_recovery_after_restart() -> Result<()> {
+    let mut service = Service::start().await?;
+    let ids = futures_util::future::try_join_all([
+        subscribe_market(&service, "bybit", "futures", "trades", &["BTCUSDT"]),
+        subscribe_market(&service, "okx", "futures", "trades", &["BTCUSDT"]),
+        subscribe_market(&service, "hyperliquid", "futures", "trades", &["BTCUSD"]),
+    ])
+    .await?;
+
+    // Each stream needs at least one accepted trade for a recovery boundary.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = service.get("status").await?;
+        let streams = status["subscriptions"].as_array().unwrap();
+        if streams.len() == ids.len()
+            && streams.iter().all(|stream| {
+                has_live_samples(stream) && stream["cache_bytes"].as_u64().is_some_and(|n| n > 0)
+            })
+        {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "Missing pre-restart trades: {status}"
+        );
+        sleep(Duration::from_secs(1)).await;
+    }
+    service.restart().await?;
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        let status = service.get("status").await?;
+        let streams = status["subscriptions"].as_array().unwrap();
+        if streams.len() == ids.len()
+            && streams.iter().all(|stream| {
+                has_live_samples(stream)
+                    && stream["reconciliation"].is_string()
+                    && stream.get("pending_checks").is_none()
+            })
+        {
+            break status;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "Unsettled restart recovery: {status}"
+        );
+        sleep(Duration::from_secs(1)).await;
+    };
+    latency_ms(&status["receive_p999_ms"]);
+    let mut history_available = false;
+    for stream in status["subscriptions"].as_array().unwrap() {
+        verify_quality(stream);
+        let id = stream["id"].as_str().unwrap();
+        assert!(ids.iter().any(|stream_id| stream_id == id));
+        let manifest = service
+            .get(&format!("subscriptions/{id}/snapshots"))
+            .await?;
+        let mut seen = HashSet::new();
+        let mut checked = false;
+        let mut recovered = 0;
+        // A restart can straddle the UTC boundary. Check native identities
+        // across both archives without assuming that numeric IDs are sorted.
+        for snapshot in manifest["snapshots"].as_array().unwrap() {
+            if let Some(result) = snapshot.get("reconciliation") {
+                checked = true;
+                history_available |= result != "unrecoverable";
+                assert_eq!(snapshot["partial"], true);
+                assert!(snapshot.get("pending_checks").is_none());
+            }
+            recovered += snapshot["recovered"].as_u64().unwrap();
+            verify_trade_window(
+                &service,
+                id,
+                snapshot["start_ms"].as_u64().unwrap(),
+                &mut seen,
+            )
+            .await?;
+        }
+        assert!(checked, "No reconciled snapshot for {id}");
+        assert_eq!(stream["recovered"], recovered);
+    }
+    service.stop().await?;
+    ensure!(history_available, "No venue supplied usable trade history");
+    Ok(())
+}
+
+fn timestamp_unavailable(stream: &Value) -> bool {
+    (stream["exchange"] == "binance" && stream["market"] == "spot")
+        || (stream["exchange"] == "hyperliquid" && stream["feed"] != "order_book")
+}
+
+fn verify_observation_quality(stream: &Value) {
+    let quality = &stream["quality"];
+    assert_eq!(stream["gaps"], 0, "{}", stream["id"]);
+    assert_eq!(stream["recovered"], 0);
+    let count = quality["samples"].as_u64().unwrap();
+    assert!(count <= 2048);
+    assert_eq!(stream["recovery_mode"], "none");
+    verify_recovery(stream, false);
+    assert_eq!(quality["local_queue_ms"]["samples"], count);
+    assert!(quality["assessment"].is_string());
+    if quality["last_received_ms"].is_null() {
+        assert_eq!(stream["feed"], "liquidations");
+        assert_eq!(count, 0);
+        assert_eq!(quality["source_age_ms"]["samples"], 0);
+        assert!(quality["local_queue_ms"]["p999"].is_null());
+        return;
+    }
+    let received = quality["last_received_ms"].as_i64().unwrap();
+    assert!(received > 0);
+    assert_eq!(
+        quality["since_update_ms"],
+        quality["server_ms"].as_i64().unwrap() - received
+    );
+    // Liquidations can legitimately age out of the rolling quality window.
+    if count == 0 {
+        assert_eq!(stream["feed"], "liquidations");
+        return;
+    }
+    latency_ms(&quality["local_queue_ms"]["p999"]);
+    latency_ms(&stream["receive_p999_ms"]);
+    if timestamp_unavailable(stream) {
+        assert!(quality["last_source_ms"].is_null());
+        assert!(quality["since_source_ms"].is_null());
+        assert_eq!(quality["source_age_ms"]["samples"], 0);
+        assert!(quality["source_age_ms"]["latest"].is_null());
+        assert!(stream["source_age_p999_ms"].is_null());
+    } else {
+        let source = quality["last_source_ms"].as_i64().unwrap();
+        assert!(source > 0);
+        assert_eq!(quality["source_age_ms"]["latest"], received - source);
+        if let Some(event) = quality["last_event_ms"].as_i64() {
+            assert_eq!(quality["exchange_processing_ms"]["latest"], event - source);
+            assert_eq!(quality["delivery_ms"]["latest"], received - event);
+        }
+    }
+}
+
+fn observation_payload(row: &Value, stream: &Value) {
+    verify_time_units(row);
+    let decimal = |v: &Value| {
+        let s = v.as_str().unwrap();
+        assert!(s.parse::<f64>().is_ok_and(|x| x.is_finite() && x >= 0.0));
+    };
+    assert!(row.get("trade_ms").is_none());
+    if stream["feed"] != "order_book" || stream["exchange"] == "hyperliquid" {
+        assert_eq!(row.get("id"), Some(&Value::Null));
+    } else if stream["exchange"] != "okx" {
+        assert!(row["id"].is_u64());
+    }
+    if timestamp_unavailable(stream) {
+        assert_eq!(row.get("source_ms"), Some(&Value::Null));
+        assert_eq!(row.get("event_ms"), Some(&Value::Null));
+    } else {
+        assert!(row["source_ms"].as_u64().is_some_and(|t| t > 0));
+    }
+    if stream["feed"] != "mark_price" {
+        let contracts = stream["exchange"] == "okx" && stream["market"] == "futures";
+        assert_eq!(
+            row["quantity_unit"],
+            if contracts { "contracts" } else { "base" }
+        );
+    }
+    match stream["feed"].as_str().unwrap() {
+        "order_book" => {
+            for side in ["bids", "asks"] {
+                let levels = row[side].as_array().unwrap();
+                assert!((1..=5).contains(&levels.len()));
+                for level in levels {
+                    assert_eq!(level.as_array().unwrap().len(), 2);
+                    decimal(&level[0]);
+                    decimal(&level[1]);
+                }
+            }
+        }
+        "open_interest" => decimal(&row["open_interest"]),
+        "mark_price" => decimal(&row["mark_price"]),
+        "liquidations" => {
+            assert!(matches!(row["side"].as_str(), Some("buy" | "sell")));
+            assert!(matches!(
+                row["price_type"].as_str(),
+                Some("order" | "bankruptcy" | "liquidation_mark")
+            ));
+            decimal(&row["price"]);
+            decimal(&row["quantity"]);
+        }
+        other => panic!("Unexpected market feed {other}"),
+    }
+}
+
+async fn verify_observation_snapshot(service: &Service, stream: &Value) -> Result<bool> {
+    use std::io::{BufRead, BufReader};
+
+    let id = stream["id"].as_str().unwrap();
+    let path = format!("subscriptions/{id}/snapshots");
+    let manifest = service.get(&path).await?;
+    assert_eq!(manifest["schema_version"], 2, "{id}");
+    assert_eq!(manifest["time_basis"], "received_ms");
+    assert_eq!(manifest["format"], "ndjson.gz");
+    let Some(meta) = manifest["snapshots"].as_array().unwrap().first() else {
+        // A sparse event arriving in the new minute may still be unsealed.
+        ensure!(
+            stream["feed"] == "liquidations" && stream["snapshot_count"] == 0,
+            "Missing archive for {id}"
+        );
+        return Ok(false);
+    };
+    let start = meta["start_ms"].as_u64().unwrap();
+    let end = meta["end_ms"].as_u64().unwrap();
+    assert_eq!(start % 60_000, 0);
+    assert_eq!(end, start + 60_000);
+    assert_eq!(meta["gaps"], 0);
+    let preview = service.get(&format!("{path}/{start}/preview")).await?;
+    let records = preview["records"].as_array().unwrap();
+    let bytes = service
+        .client
+        .get(format!("{}/api/v1/{path}/{start}", service.address))
+        .bearer_auth(service.token())
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    assert_eq!(bytes.len() as u64, meta["bytes"]);
+    let gzip = flate2::read::GzDecoder::new(&bytes[..]);
+    let mut count = 0;
+    let mut last = Value::Null;
+    for line in BufReader::new(gzip).lines() {
+        let row: Value = serde_json::from_str(&line?)?;
+        assert_eq!(row["feed"], stream["feed"], "{id}");
+        assert!((start..end).contains(&row["received_ms"].as_u64().unwrap()));
+        if count < 10 {
+            assert_eq!(records[count], row);
+        }
+        if count == 0 {
+            assert_eq!(meta["first_id"], row["id"]);
+        }
+        observation_payload(&row, stream);
+        last = row["id"].clone();
+        count += 1;
+    }
+    assert!(count > 0);
+    assert_eq!(records.len(), count.min(10));
+    assert_eq!(meta["rows"], count);
+    assert_eq!(meta["last_id"], last);
+    Ok(true)
+}
+
+#[tokio::test]
+#[ignore = "Opens 19 live public market feeds and waits for a UTC minute boundary"]
+async fn live_market_data() -> Result<()> {
+    let mut service = Service::start().await?;
+    let mut subscriptions = vec![];
+    for exchange in ["binance", "bybit", "okx", "hyperliquid"] {
+        let (spot, perpetual): (&[&str], &[&str]) = if exchange == "hyperliquid" {
+            (&["HYPEUSDC", "UBTCUSDC"], &["BTCUSD"])
+        } else {
+            (&["BTCUSDT"], &["BTCUSDT"])
+        };
+        // The service coalesces concurrent requests to the same venue catalog.
+        subscriptions.push(subscribe_market(
+            &service,
+            exchange,
+            "spot",
+            "order_book",
+            spot,
+        ));
+        for feed in ["order_book", "open_interest", "mark_price", "liquidations"] {
+            if exchange == "hyperliquid" && feed == "liquidations" {
+                continue;
+            }
+            subscriptions.push(subscribe_market(
+                &service, exchange, "futures", feed, perpetual,
+            ));
+        }
+    }
+    let ids = futures_util::future::try_join_all(subscriptions).await?;
+    assert_eq!(ids.len(), 19);
+    let deadline = Instant::now() + Duration::from_secs(100);
+    let streams = loop {
+        let status = service.get("status").await?;
+        let streams = status["subscriptions"].as_array().unwrap();
+        let mut pending = Vec::new();
+        for stream in streams {
+            let sparse = stream["feed"] == "liquidations";
+            let ready = stream["state"] == "live"
+                && (sparse || (has_live_samples(stream) && stream["snapshot_count"] != 0));
+            if !ready {
+                pending.push(format!(
+                    "{} {} {}",
+                    stream["id"], stream["state"], stream["last_error"]
+                ));
+            }
+        }
+        if pending.is_empty() && streams.len() == ids.len() {
+            break streams.clone();
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "Only {} of 19 streams ready. Pending: {}",
+            streams.len() - pending.len(),
+            pending.join(", ")
+        );
+        sleep(Duration::from_secs(1)).await;
+    };
+    let mut archives = 0;
+    for stream in &streams {
+        assert!(ids.iter().any(|id| stream["id"] == id.as_str()));
+        verify_observation_quality(stream);
+        if verify_observation_snapshot(&service, stream).await? {
+            archives += 1;
+        }
+    }
+    assert!(archives >= 16);
+    println!(
+        "19 live market feeds, {archives} verified archives including {} liquidation archives",
+        archives - 16
+    );
+    service.stop().await
+}
