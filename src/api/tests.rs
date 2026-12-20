@@ -1,5 +1,7 @@
 //! Use the production adapter, monitor, and HTTP stack. Only tests marked
-//! "live_" call public Binance endpoints, and they require explicit opt-in.
+//! "live_" call public exchange endpoints, and they require explicit opt-in.
+mod history_jobs;
+mod history_matrix;
 use super::*;
 use crate::{exchange, metrics, model::now_ms, storage::snapshot_path};
 use axum::{
@@ -22,6 +24,8 @@ fn subscription() -> Value {
 }
 
 struct Client {
+    history: Arc<HistoryQueue>,
+    jobs: TaskTracker,
     router: Router,
     engine: Arc<Engine>,
     token: String,
@@ -35,6 +39,7 @@ impl Client {
         let engine = Arc::new(Engine::load(dir.to_owned(), adapters).await.unwrap());
         let (control, actions) = mpsc::channel(1);
         let app = App {
+            history: HistoryQueue::open(dir).unwrap(),
             engine: engine.clone(),
             tokens: Arc::new(Tokens::load(dir).unwrap()),
             host: metrics::monitor(dir.to_owned()),
@@ -44,6 +49,8 @@ impl Client {
             stop: tokio_util::sync::CancellationToken::new(),
         };
         Self {
+            history: app.history.clone(),
+            jobs: app.jobs.clone(),
             stop: app.stop.clone(),
             router: router(app, vec![HeaderValue::from_static(ORIGIN)]),
             engine,
@@ -110,6 +117,9 @@ impl Client {
     }
 
     async fn close(self) {
+        self.stop.cancel();
+        self.jobs.close();
+        self.jobs.wait().await;
         self.engine.shutdown().await.unwrap();
     }
 }
@@ -346,6 +356,7 @@ async fn embedded_dashboard_scripts_are_public_javascript() {
     for (path, script) in [
         ("/app.js", include_str!("../../web/app.js")),
         ("/api.js", include_str!("../../web/api.js")),
+        ("/history.js", include_str!("../../web/history.js")),
         ("/schemas.js", include_str!("../../web/schemas.js")),
     ] {
         let response = client
@@ -422,13 +433,126 @@ async fn schema_reference_covers_every_market_feed_and_round_trips_real_rows() {
         }
         assert_eq!(entries.len(), expected, "{venue}");
     }
-    for path in ["/exchange-coverage.drawio.png", "/service-flow.drawio.png"] {
+    client.close().await;
+}
+
+#[tokio::test]
+async fn public_diagrams_include_their_editable_drawio_models() {
+    let dir = tempdir().unwrap();
+    let client = Client::open(dir.path()).await;
+    let dashboard = include_str!("../../web/index.html");
+    for path in [
+        "/exchange-coverage.drawio.png",
+        "/service-flow.drawio.png",
+        "/history-coverage.drawio.png",
+        "/history-flow.drawio.png",
+    ] {
+        assert!(dashboard.contains(&format!("href=\".{path}\"")));
+        let asset = |path| HttpRequest::get(path).body(Body::empty()).unwrap();
         let png = client.send(asset(path), 200).await;
         assert_eq!(png.headers()[header::CONTENT_TYPE], "image/png");
         let body = bytes(png).await;
         assert!(body.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(body.windows(7).any(|w| w == b"mxfile\0"));
     }
+    client.close().await;
+}
+
+#[tokio::test]
+async fn history_schema_reference_matches_every_source_and_validates_export_rows() {
+    use crate::model::Record;
+    let dir = tempdir().unwrap();
+    let client = Client::open(dir.path()).await;
+    let request = HttpRequest::get("/history-schemas.json")
+        .body(Body::empty())
+        .unwrap();
+    let response = client.send(request, 200).await;
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    let body = bytes(response).await;
+    let text = std::str::from_utf8(&body).unwrap().to_ascii_lowercase();
+    for marker in [
+        "authorization",
+        "bearer ",
+        "api_key",
+        "apikey=",
+        "signature=",
+    ] {
+        assert!(
+            !text.contains(marker),
+            "Credential marker in public reference"
+        );
+    }
+    let mut entries: serde_json::Map<String, Value> = serde_json::from_slice(&body).unwrap();
+    assert!(entries.len() >= 85);
+    let catalog = client.get("/history/sources").await;
+    for venue in catalog["sources"].as_array().unwrap() {
+        let exchange = venue["exchange"].as_str().unwrap();
+        let market = venue["market"].as_str().unwrap();
+        for option in venue["options"].as_array().unwrap() {
+            let name = option["feed"].as_str().unwrap();
+            let provider = option["source"].as_str().unwrap();
+            let key = format!("{exchange}.{market}.{name}.{provider}");
+            let entry = entries
+                .remove(&key)
+                .unwrap_or_else(|| panic!("Missing or duplicate {key}"));
+            let has_delta = name == "order_book_l2" && provider == "archive";
+            assert_eq!(entry.get("delta").is_some(), has_delta, "{key}");
+            for (label, kind) in [("example", "snapshot"), ("delta", "delta")] {
+                if label == "delta" && !has_delta {
+                    continue;
+                }
+                let example = &entry[label];
+                let original = example["original"].as_str().unwrap().trim();
+                assert!(!example["symbol"].as_str().unwrap().is_empty(), "{key}");
+                match (provider, entry["transport"].as_str().unwrap()) {
+                    ("archive", "CSV") => {
+                        assert!(
+                            original.contains(',') && original.lines().count() == 1,
+                            "{key}"
+                        );
+                        assert!(!original.starts_with(['{', '[']), "{key}");
+                    }
+                    ("archive", "JSON") | ("recent" | "samples", "REST") => {
+                        let raw: Value = serde_json::from_str(original).unwrap();
+                        assert!(raw.is_object() || raw.is_array(), "{key}");
+                    }
+                    _ => panic!("Unexpected source format for {key}"),
+                }
+                let feed: Feed = serde_json::from_value(option["feed"].clone()).unwrap();
+                assert_eq!(
+                    option["schema_version"],
+                    if feed.is_trade() { 1 } else { 2 },
+                    "{key}"
+                );
+                let stored = example["row"].as_str().unwrap();
+                let row: Record = serde_json::from_str(stored).unwrap();
+                row.validate_history(feed)
+                    .unwrap_or_else(|e| panic!("{key}: {e}"));
+                let fields: Value = serde_json::from_str(stored).unwrap();
+                assert_eq!(serde_json::to_value(&row).unwrap(), fields, "{key}");
+                assert_eq!(row.received_ms(), example["received_ms"], "{key}");
+                if has_delta {
+                    assert_eq!(fields["kind"], kind, "{key}");
+                    assert_eq!(entry["example"]["received_ms"], example["received_ms"]);
+                }
+                for field in fields.as_object().unwrap().keys() {
+                    if !matches!(field.as_str(), "feed" | "received_ms") {
+                        assert!(
+                            entry["fields"][field]
+                                .as_str()
+                                .is_some_and(|s| !s.trim().is_empty()),
+                            "Missing mapping for {key} {field}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        entries.is_empty(),
+        "Unexpected schemas: {:?}",
+        entries.keys()
+    );
     client.close().await;
 }
 
@@ -778,5 +902,196 @@ async fn live_clear_fences_the_writer_and_restarts_the_source() {
     let retained = archived + stream["current_rows"].as_u64().unwrap();
     assert!(retained > 0);
     assert!(retained <= stream["received"].as_u64().unwrap() - before);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn historical_downloads_are_protected_and_independent_of_subscriptions() {
+    let dir = tempdir().unwrap();
+    let mut client = Client::open(dir.path()).await;
+    for path in ["sources", "archives", "download"] {
+        let request = HttpRequest::get(format!("/api/v1/history/{path}"))
+            .body(Body::empty())
+            .unwrap();
+        client.send(request, 401).await;
+    }
+    client.token = client.issue("/reader-token").await;
+    let catalog = client.get("/history/sources").await;
+    assert_eq!(catalog["max_days"], 31);
+    let sources = catalog["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 20);
+    for exchange in client.engine.exchanges() {
+        for market in ["spot", "futures"] {
+            let venue = sources
+                .iter()
+                .find(|s| s["exchange"] == exchange && s["market"] == market)
+                .unwrap();
+            let options = venue["options"].as_array().unwrap();
+            assert!(
+                options
+                    .iter()
+                    .any(|o| o["feed"] == "trades" && o["source"] == "recent")
+            );
+            for option in options {
+                let mut args = json!({"exchange":exchange,"market":market,"symbol":"SOLUSDT","feed":option["feed"],
+                    "source":option["source"],"from_ms":1746403200000u64,"to_ms":1746403260000u64});
+                if exchange == "hyperliquid" {
+                    args["symbol"] = json!(if market == "spot" {
+                        "HYPEUSDC"
+                    } else {
+                        "BTCUSD"
+                    });
+                }
+                let request: crate::exchange::archives::Request =
+                    serde_json::from_value(args).unwrap();
+                let plan = request.plan(crate::model::now_ms()).unwrap();
+                assert_eq!(plan.schema_version, option["schema_version"]);
+                assert_eq!(!plan.archives.is_empty(), option["source"] == "archive");
+            }
+        }
+    }
+    client.call(Method::GET,"/history/archives?source=recent&exchange=binance&market=spot&symbol=SOLUSDT&feed=trades&from_ms=1746403200000&to_ms=1746403260000",None,400).await;
+    client
+        .call(Method::HEAD, "/history/download", None, 405)
+        .await;
+    let path = "/history/download?exchange=binance&market=futures&symbol=SOLUSDT&feed=trades&from_ms=1746403200000&to_ms=1746403200000";
+    client.call(Method::GET, path, None, 400).await;
+    client
+        .call(
+            Method::GET,
+            "/history/archives?url=https://example.com",
+            None,
+            400,
+        )
+        .await;
+    assert_eq!(
+        client.get("/subscriptions").await["subscriptions"],
+        json!([])
+    );
+    client.close().await;
+}
+
+#[tokio::test]
+#[ignore = "Downloads a real Binance Vision daily ZIP and its published checksum"]
+async fn live_historical_export_filters_execution_ms_and_leaves_cache_empty() {
+    use std::io::Read;
+    let dir = tempdir().unwrap();
+    let client = Client::open(dir.path()).await;
+    let query = "exchange=binance&market=spot&symbol=sol%2Fusdt&feed=agg_trades&from_ms=1746403200057&to_ms=1746403200324";
+    let manifest = client.get(&format!("/history/archives?{query}")).await;
+    assert_eq!(manifest["symbol"], "SOLUSDT");
+    assert_eq!(manifest["archives"][0]["status"], "available");
+    let result = client
+        .call(
+            Method::GET,
+            &format!("/history/download?{query}"),
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(result.headers()[header::CONTENT_TYPE], "application/gzip");
+    let body = bytes(result).await;
+    let mut jsonl = String::new();
+    flate2::read::GzDecoder::new(body.as_ref())
+        .read_to_string(&mut jsonl)
+        .unwrap();
+    let trade: crate::model::Trade = serde_json::from_str(&jsonl).unwrap();
+    assert_eq!(trade.id.number(), Some(532285866));
+    assert_eq!(trade.trade_ms, 1746403200057);
+    assert_eq!(
+        client.get("/subscriptions").await["subscriptions"],
+        json!([])
+    );
+    assert_eq!(client.get("/status").await["samples"], 0);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn trade_start_authentication_limits_and_empty_windows() {
+    let dir = tempdir().unwrap();
+    let mut other = subscription();
+    other["exchange"] = json!("bybit");
+    let mut quote = subscription();
+    quote["feed"] = json!("book_ticker");
+    fs::write(
+        dir.path().join("subscriptions.json"),
+        json!([
+            {"config":subscription(),"enabled":false},
+            {"config":other,"enabled":false},
+            {"config":quote,"enabled":false},
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let mut client = Client::open(dir.path()).await;
+    client.token = client.issue("/reader-token").await;
+    let base = format!("/subscriptions/{ID}");
+    for path in ["open", "coverage", "bootstrap", "replay?after_id=1"] {
+        client
+            .send(
+                HttpRequest::get(format!("/api/v1{base}/{path}"))
+                    .body(Body::empty())
+                    .unwrap(),
+                401,
+            )
+            .await;
+        client
+            .call(
+                Method::GET,
+                &format!("/subscriptions/unknown/{path}"),
+                None,
+                404,
+            )
+            .await;
+        client
+            .call(
+                Method::GET,
+                &format!("/subscriptions/binance-futures-SOLUSDT-book_ticker/{path}"),
+                None,
+                400,
+            )
+            .await;
+    }
+    for path in ["open", "replay"] {
+        client
+            .call(Method::HEAD, &format!("{base}/{path}"), None, 405)
+            .await;
+    }
+    for query in [
+        "",
+        "?after_id=-1",
+        "?after_id=1&limit=0",
+        "?after_id=1&limit=4001",
+        "?after_id=1&until=2",
+    ] {
+        client
+            .call(Method::GET, &format!("{base}/replay{query}"), None, 400)
+            .await;
+    }
+    client
+        .call(
+            Method::GET,
+            "/subscriptions/bybit-futures-SOLUSDT-trades/replay?after_id=1",
+            None,
+            400,
+        )
+        .await;
+    client
+        .call(Method::GET, &format!("{base}/open"), None, 204)
+        .await;
+    client
+        .call(Method::GET, &format!("{base}/replay?after_id=1"), None, 409)
+        .await;
+    let plan = client.get(&format!("{base}/bootstrap")).await;
+    assert_eq!(plan["coverage"]["snapshot_count"], 0);
+    assert_eq!(plan["live_path"], format!("{base}/live"));
+    assert_eq!(
+        plan["coverage"]["missing_ranges"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        client.get(&format!("{base}/coverage")).await["snapshot_count"],
+        0
+    );
     client.close().await;
 }

@@ -166,6 +166,21 @@ impl Engine {
         Ok((engine, api_host))
     }
 
+    /// Temporary history downloads share the recorder's volume. Never spend
+    /// the configured reserve or compete with a suspended cache for free space.
+    pub(crate) fn history_scratch(
+        &self,
+        free: Option<u64>,
+        bytes: u64,
+    ) -> Option<&std::path::Path> {
+        let needed = self
+            .pressure
+            .min_free_bytes
+            .checked_add(bytes)?
+            .checked_add(64 << 20)?;
+        (!self.pressure.suspended() && free? > needed).then_some(&self.root)
+    }
+
     pub fn storage_pressure(&self) -> Value {
         let reason = *self.pressure.reason.lock().unwrap();
         json!({

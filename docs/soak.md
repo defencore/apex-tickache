@@ -8,6 +8,12 @@ Use the [short capacity test](performance.md#test-a-release-build) to try settin
 
 Record the build and writer thread count alongside the report. Check `subscriptions[].storage` in `GET /api/v1/status` for `journal_codec`, `journal_format`, `journal_sync_ms`, `compact_snapshots` and `adaptive_batching`. The monitor records the batch target in bytes. It omits these configuration fields. The supplied Linux unit selects indexed gzip (ATJ3), compact snapshots and a pool of two writer threads. A resumed window can still use an older journal format until rotation.
 
+### Include History in a mixed workload
+
+Measure a live-only interval first. Then [queue a sequential archive export](../README.md#queue-historical-exports) while the same streams run, followed by a second export that extends the first interval by one complete period. Keep the first result ready. Compare the two jobs' network input, reused periods and completion times. Check the [local measurements](performance.md#history-exports-during-live-recording) for an example.
+
+Record the job times and `GET /api/v1/history/jobs` limits separately. The soak monitor does not poll this endpoint. Watch `pressure`, `effective_cpu_percent`, `effective_download_bps`, `output_bps` and `used_bytes` alongside live admission delay, publication and disk space. With a separate worker, also sample the [worker cgroup](history-limits.md) on Linux. Recorder process memory alone excludes that worker.
+
 ## Run
 
 From the repository root, use a private output directory outside the cache. Keep the terminal session alive for the selected duration. Adjust the token path for your deployment. With a local development recorder the default reader path is `data/reader-token`.

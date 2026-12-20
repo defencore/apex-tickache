@@ -30,7 +30,7 @@ impl Read for MemberReader {
 
 /// Reading through the end of a single gzip member also verifies the CRC.
 /// Never publish a revision built from a truncated or mismatched source file.
-pub(super) fn scan_trades(
+pub(crate) fn scan_trades(
     dir: &Path,
     snapshot: &Snapshot,
     mut visit: impl FnMut(u64, Trade, &[u8]) -> Result<()>,

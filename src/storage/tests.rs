@@ -279,6 +279,11 @@ fn legacy_restart_repairs_torn_tail_and_upgrades_on_rotation() -> Result<()> {
     assert_eq!(store.last_id(), first.id.number());
     assert!(!store.append(first)?);
     assert!(store.append(next)?);
+    check_open_trades(
+        store.open_trades()?.unwrap(),
+        start(first, &cfg),
+        &rows[..2],
+    )?;
     store.shutdown()?;
     drop(store);
     original.extend_from_slice(&line);
@@ -781,6 +786,7 @@ fn native_ids_round_trip_and_replays_are_deduplicated_after_recovery() -> Result
         for (i, row) in rows.iter().enumerate() {
             assert_eq!(store.append(row)?, i >= 3);
         }
+        check_open_trades(store.open_trades()?.unwrap(), capture.start_ms, &rows)?;
         store.tick(capture.start_ms + cfg.interval_ms())?;
         drop(store);
 
@@ -1286,9 +1292,12 @@ fn indexed_gzip_keeps_the_resume_key_out_of_public_rows() -> Result<()> {
     store.append(&rows[0])?;
     store.interrupt();
     store.append(&rows[1])?;
+    check_open_trades(store.open_trades()?.unwrap(), begin, &rows[..2])?;
     store.shutdown()?;
     drop(store);
-    let restored = Store::open(dir, &cfg, begin + cfg.interval_ms(), IdPolicy::Opaque)?;
+    let mut restored = Store::open(dir, &cfg, begin, IdPolicy::Opaque)?;
+    check_open_trades(restored.open_trades()?.unwrap(), begin, &rows[..2])?;
+    restored.tick(begin + cfg.interval_ms())?;
     let snap = &restored.snapshots()[0];
     assert_eq!(snap.interruptions.len(), 1);
     assert_eq!(snap.interruptions[0].before, rows[0].key());
@@ -1297,6 +1306,90 @@ fn indexed_gzip_keeps_the_resume_key_out_of_public_rows() -> Result<()> {
         serde_json::to_value(read(dir, snap)?)?,
         serde_json::to_value(&rows[..2])?
     );
+    Ok(())
+}
+
+fn check_open_trades(cut: OpenTrades, begin: u64, expected: &[Trade]) -> Result<()> {
+    assert_eq!(cut.start_ms, begin);
+    assert_eq!(cut.rows, expected.len() as u64);
+    assert_eq!(cut.last_id, expected.last().unwrap().id.number());
+    let mut rows = expected.iter();
+    cut.replay(|line| {
+        assert_eq!(line, serde_json::to_vec(rows.next().unwrap())?);
+        Ok(())
+    })?;
+    assert!(rows.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn open_trades_pin_a_fixed_prefix_through_append_restart_and_rotation() -> Result<()> {
+    let cfg = config();
+    let rows = recorded_trades();
+    let begin = start(&rows[0], &cfg);
+    for codec in [Codec::Lz4, Codec::Zstd, Codec::Gzip] {
+        let root = tempdir()?;
+        let dir = root.path();
+        let mut store = Store::open(dir, &cfg, begin, IdPolicy::Sequential)?;
+        store.settings.codec = codec;
+        store.settings.compact = true;
+        assert!(store.open_trades()?.is_none());
+        store.append(&rows[0])?;
+        let pending_only = store.open_trades()?.unwrap();
+        store.shutdown()?;
+        store.append(&rows[1])?;
+        store.active.as_mut().unwrap().flush_batch()?;
+        store.append(&rows[2])?;
+        let cut = store.open_trades()?.unwrap();
+        let window = store.active.as_ref().unwrap();
+        assert!(!window.pending.is_empty());
+        assert_eq!(window.journal.pending_index() > 0, codec == Codec::Gzip);
+        store.append(&rows[3])?;
+        store.shutdown()?;
+        drop(store);
+
+        let mut restored = Store::open(dir, &cfg, begin, IdPolicy::Sequential)?;
+        restored.append(&rows[4])?;
+        restored.shutdown()?;
+        restored.append(&rows[5])?;
+        let resumed = restored.open_trades()?.unwrap();
+        restored.append(&rows[6])?;
+        restored.tick(begin + cfg.interval_ms())?;
+        assert!(restored.open_trades()?.is_none());
+        check_open_trades(pending_only, begin, &rows[..1])?;
+        check_open_trades(cut, begin, &rows[..3])?;
+        check_open_trades(resumed, begin, &rows[..6])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn open_trades_stop_on_cancellation_or_corruption_without_mutating_the_journal() -> Result<()> {
+    let cfg = config();
+    let rows = recorded_trades();
+    let begin = start(&rows[0], &cfg);
+    let root = tempdir()?;
+    let mut store = Store::open(root.path(), &cfg, begin, IdPolicy::Sequential)?;
+    store.settings.codec = Codec::Zstd;
+    for trade in &rows[..4] {
+        store.append(trade)?;
+    }
+    store.shutdown()?;
+    let mut calls = 0;
+    let result = store.open_trades()?.unwrap().replay(|_| {
+        calls += 1;
+        anyhow::bail!("client disconnected")
+    });
+    assert!(result.is_err());
+    assert_eq!(calls, 1);
+
+    let cut = store.open_trades()?.unwrap();
+    let path = root.path().join(CURRENT).join(JOURNAL);
+    let mut damaged = fs::read(&path)?;
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&path, &damaged)?;
+    assert!(cut.replay(|_| panic!("corrupt row")).is_err());
+    assert_eq!(fs::read(path)?, damaged);
     Ok(())
 }
 

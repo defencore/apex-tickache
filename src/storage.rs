@@ -22,6 +22,7 @@ pub(crate) use activity::Activity;
 use activity::{Archive, Totals};
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, write::GzEncoder};
+pub(crate) use journal::OpenTrades;
 
 use crate::model::{
     Feed, IdPolicy, Interruption, Record, Snapshot, Subscription, Trade, TradeId, TradeKey,

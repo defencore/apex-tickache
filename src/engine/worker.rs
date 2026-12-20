@@ -10,7 +10,7 @@ use crate::{
         Exchange, Feed, HistoryMode, IdPolicy, Interruption, Observation, Reconciliation, Record,
         Snapshot, Subscription, TimeBasis, Trade, now_ms,
     },
-    storage::{Activity, Store, integrity},
+    storage::{Activity, OpenTrades, Store, integrity},
 };
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -49,6 +49,23 @@ struct Cache {
 }
 
 impl Cache {
+    // Binance trade and aggregate trade IDs increase across receive windows.
+    // Keep the preceding checkpoint even if the caller is already at the tip.
+    fn replay_slice(&self, to: u64, after_id: u64, limit: usize) -> &[Snapshot] {
+        let end = self.snapshots.partition_point(|s| s.start_ms < to);
+        let sealed = &self.snapshots[..end];
+        let first = sealed.partition_point(|s| s.last_id.number().is_some_and(|n| n <= after_id));
+        // The first matching window may have only one row after the cursor.
+        // Count only subsequent whole windows, plus a lookahead for has_more.
+        let mut stop = (first + 1).min(end);
+        let mut remaining = (limit as u64).saturating_add(1);
+        while stop < end && remaining != 0 {
+            remaining = remaining.saturating_sub(sealed[stop].rows);
+            stop += 1;
+        }
+        &sealed[first.saturating_sub(1)..stop]
+    }
+
     fn update(&mut self, store: &Store, peak: usize) {
         let mut activity = store.activity();
         activity.peak_queue_depth = peak;
@@ -120,6 +137,7 @@ struct Health {
     state: &'static str,
     error: Option<String>,
     heartbeat: Instant,
+    tick_delay: Duration,
 }
 
 struct Stats {
@@ -163,6 +181,7 @@ impl Stats {
                 state: "paused",
                 error: None,
                 heartbeat: Instant::now(),
+                tick_delay: Duration::ZERO,
             }),
             cache: Mutex::new(cache),
         }
@@ -179,10 +198,11 @@ impl Stats {
 enum Command {
     Integrity(integrity::Report),
     Row(Record),
-    Tick(u64),
-    Flush(u64),
+    Tick(u64, Instant),
+    Flush(u64, Instant),
     Interrupted,
     Replay(Vec<Trade>),
+    OpenTrades(oneshot::Sender<Result<Option<OpenTrades>>>),
     LoadNumeric(u64, oneshot::Sender<Result<crate::storage::staged::Load>>),
     StageNumeric(crate::storage::staged::Encoded, oneshot::Sender<Result<()>>),
     Stage {
@@ -384,6 +404,7 @@ async fn write_loop(
     // this task owns the Store, so an executor handoff cannot reorder rows.
     while let Some(message) = rx.recv().await {
         let mut ack = None;
+        let mut tick = None;
         let old_len = store.snapshots().len();
         let old_last = store.snapshots().last().map(|s| s.start_ms);
         let mut accepted = false;
@@ -429,8 +450,14 @@ async fn write_loop(
                     continue;
                 }
             }
-            Command::Tick(now) => store.tick(now)?,
-            Command::Flush(now) => store.flush_due(now)?,
+            Command::Tick(now, sent) => {
+                tick = Some(sent);
+                store.tick(now)?;
+            }
+            Command::Flush(now, sent) => {
+                tick = Some(sent);
+                store.flush_due(now)?;
+            }
             Command::Integrity(report) => {
                 store.checked(report);
                 stats.cache.lock().unwrap().update(&store, peak);
@@ -451,6 +478,12 @@ async fn write_loop(
                     stats.live.snapshot(start, true);
                 }
                 let _ = reply.send(result);
+                continue;
+            }
+            Command::OpenTrades(reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(store.open_trades());
+                }
                 continue;
             }
             Command::LoadNumeric(start, reply) => {
@@ -532,7 +565,15 @@ async fn write_loop(
         {
             stats.wake.notify_one();
         }
-        stats.health.lock().unwrap().heartbeat = Instant::now();
+        {
+            let mut health = stats.health.lock().unwrap();
+            health.heartbeat = Instant::now();
+            if let Some(sent) = tick {
+                // Includes waiting for admission and queued writes before
+                // flush/rotation. Keep the clock off the per-row path.
+                health.tick_delay = health.heartbeat.duration_since(sent);
+            }
+        }
         if let Some(done) = ack {
             let _ = done.send(());
         }
@@ -579,6 +620,7 @@ async fn verify_windows(dir: PathBuf, stats: Arc<Stats>, tx: mpsc::Sender<Comman
 }
 
 pub(super) struct Worker {
+    admission: super::history::Admission,
     allocation: tokio::sync::watch::Receiver<super::allocation::Sample>,
     pub config: Subscription,
     pub enabled: bool,
@@ -596,6 +638,40 @@ pub(super) struct Worker {
 }
 
 impl Worker {
+    pub(super) fn open_trades(
+        &self,
+    ) -> Result<oneshot::Receiver<Result<Option<OpenTrades>>>, super::Error> {
+        if !self.config.feed.is_trade() {
+            return Err(super::Error::Invalid(
+                "Only trade feeds support open-window replay".into(),
+            ));
+        }
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .try_send(Command::OpenTrades(tx))
+            .map_err(|_| super::Error::Conflict("Writer busy or unavailable"))?;
+        Ok(rx)
+    }
+
+    pub(super) fn history_pressure(&mut self, now: Instant) -> u8 {
+        // A failed writer cannot drain a queue or send heartbeats. Pausing
+        // unrelated exports indefinitely would not restore its health.
+        if self.tx.is_closed() || self.clock.is_finished() {
+            return 2;
+        }
+        let local = self.admission.sample(now, &self.stats.latency);
+        let capacity = self.tx.max_capacity();
+        let writer = self.stats.health.try_lock().map_or(2, |health| {
+            super::history::writer_level(
+                capacity - self.tx.capacity(),
+                capacity,
+                health.tick_delay,
+                now.saturating_duration_since(health.heartbeat),
+            )
+        });
+        local.max(writer)
+    }
+
     pub async fn open(
         dir: PathBuf,
         config: Subscription,
@@ -662,9 +738,9 @@ impl Worker {
                     .as_ref()
                     .is_some_and(|busy| busy());
                 let command = if upstream || producer.fence.busy() {
-                    Command::Flush(cutoff)
+                    Command::Flush(cutoff, Instant::now())
                 } else {
-                    Command::Tick(cutoff)
+                    Command::Tick(cutoff, Instant::now())
                 };
                 if timer.send(command).await.is_err() {
                     break;
@@ -673,6 +749,7 @@ impl Worker {
         });
         let verifier = tokio::spawn(verify_windows(dir.clone(), stats.clone(), tx.clone()));
         Ok(Self {
+            admission: super::history::Admission::default(),
             allocation: super::allocation::monitor(dir.clone()),
             config,
             enabled: false,
@@ -782,6 +859,15 @@ impl Worker {
         let cache = self.stats.cache.lock().unwrap();
         cache.current_rows == 0 && cache.snapshots.is_empty()
     }
+    pub(super) fn replay_snapshots(&self, to: u64, after_id: u64, limit: usize) -> Vec<Snapshot> {
+        self.stats
+            .cache
+            .lock()
+            .unwrap()
+            .replay_slice(to, after_id, limit)
+            .to_vec()
+    }
+
     pub fn snapshots<T>(
         &self,
         from: u64,
@@ -929,6 +1015,44 @@ mod tests {
     };
     use flate2::read::GzDecoder;
     use std::{fs::File, io::Read};
+
+    #[test]
+    fn replay_keeps_the_last_checkpoint_and_excludes_a_rotated_open_window() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = Subscription {
+            exchange: "binance".into(),
+            market: Market::Futures,
+            symbol: "SOLUSDT".into(),
+            feed: Feed::Trades,
+            interval_minutes: 1,
+            retention_hours: 48,
+            depth: None,
+            update_ms: None,
+        };
+        let rows = recorded_trades();
+        let mut store = Store::open(dir.path(), &cfg, rows[0].received_ms, IdPolicy::Sequential)?;
+        let mut cache = Cache::default();
+        assert!(cache.replay_slice(u64::MAX, 0, 1).is_empty());
+        for trade in &rows {
+            store.append(trade)?;
+        }
+        let open = store.open_trades()?.unwrap();
+        store.tick(open.start_ms + cfg.interval_ms())?;
+        cache.update(&store, 0);
+        assert_eq!(cache.snapshots.len(), 2);
+        let first = &cache.snapshots[0];
+        assert!(cache.replay_slice(first.start_ms, 0, 1).is_empty());
+        let before = cache.replay_slice(open.start_ms, 0, 1);
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].last_id, first.last_id);
+        let at_boundary = first.last_id.number().unwrap();
+        assert_eq!(cache.replay_slice(u64::MAX, at_boundary - 1, 1).len(), 2);
+        assert_eq!(cache.replay_slice(u64::MAX, at_boundary, 1).len(), 2);
+        let latest = cache.replay_slice(u64::MAX, open.last_id.unwrap(), 1);
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0].start_ms, open.start_ms);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn pooled_writers_drain_independent_fifos_before_recovery() -> Result<()> {
@@ -1122,6 +1246,7 @@ mod tests {
         }
         tx.send(Command::Tick(
             rows.last().unwrap().received_ms + config.interval_ms(),
+            Instant::now(),
         ))
         .await
         .unwrap();

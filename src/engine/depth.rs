@@ -11,7 +11,7 @@ type Level = [String; 2];
 const MAX_PATCH: usize = 128;
 const MAX_INDEXED_BATCH: usize = 512;
 
-pub(super) struct Change {
+pub(crate) struct Change {
     pub bids: Vec<Level>,
     pub asks: Vec<Level>,
     pub best_bid: String,
@@ -20,7 +20,7 @@ pub(super) struct Change {
     pub best_ask_qty: String,
 }
 
-pub(super) struct Depth {
+pub(crate) struct Depth {
     depth: usize,
     capacity: usize,
     finite_seed: bool,
@@ -56,7 +56,7 @@ impl Depth {
         Self::with_reserve(depth, capacity, capacity > usize::from(depth))
     }
 
-    pub(super) fn with_reserve(depth: u16, capacity: usize, finite_seed: bool) -> Self {
+    pub(crate) fn with_reserve(depth: u16, capacity: usize, finite_seed: bool) -> Self {
         Self {
             depth: usize::from(depth),
             capacity,
@@ -73,7 +73,7 @@ impl Depth {
         side.levels.get(index).map(|level| level[0].as_str())
     }
 
-    pub(super) fn apply(
+    pub(crate) fn apply(
         &mut self,
         snapshot: bool,
         bids: Vec<Level>,

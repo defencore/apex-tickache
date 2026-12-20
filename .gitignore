@@ -17,6 +17,12 @@ __pycache__/
 **/reader-token
 **/reader-token.tmp
 **/streams/
+**/history/queue.json
+**/history/queue.tmp
+**/history.quarantine-*/
+*.ndjson
+*.ndjson.gz
+*.ndjson.gz.part
 *.atj
 *.atc
 *.jsonl

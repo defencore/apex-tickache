@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", test))]
+mod cgroup;
 pub mod quality;
 
 use std::path::PathBuf;
@@ -20,6 +22,12 @@ pub struct Host {
     pub host_memory_bytes: Option<u64>,
     pub host_memory_total_bytes: Option<u64>,
     pub disk_free_bytes: Option<u64>,
+    // Feed the History governor separately. API host figures still describe
+    // the entire host, even when the process runs in a smaller cgroup.
+    #[serde(skip)]
+    pub(crate) quota_cpu_percent: Option<f32>,
+    #[serde(skip)]
+    pub(crate) quota_memory_percent: Option<f32>,
 }
 
 /// Sample independently of API traffic. Only inspect this process and the data volume.
@@ -42,13 +50,22 @@ pub fn monitor(data_dir: PathBuf) -> watch::Receiver<Host> {
 
         // CPU usage is a delta. The first pass establishes the baseline.
         let mut warm = false;
+        #[cfg(target_os = "linux")]
+        let mut cgroup = cgroup::Monitor::new();
         while !tx.is_closed() {
             system.refresh_cpu_usage();
             system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
             system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, process);
             let this = system.process(pid);
             let memory_known = system.total_memory() > 0;
+            #[cfg(target_os = "linux")]
+            let (quota_cpu_percent, quota_memory_percent) =
+                cgroup.sample(std::time::Instant::now());
+            #[cfg(not(target_os = "linux"))]
+            let (quota_cpu_percent, quota_memory_percent) = (None, None);
             let sample = Host {
+                quota_cpu_percent,
+                quota_memory_percent,
                 // CPU needs two readings. A missing probe differs from a
                 // successful measurement of an idle machine or full volume.
                 cpu_percent: this.filter(|_| warm).map(|p| p.cpu_usage()),
@@ -166,6 +183,21 @@ impl Latency {
 
     pub fn p999_ms(&self) -> Option<f64> {
         self.snapshot().1
+    }
+
+    /// Reuse the existing lock-free counters for History pressure. The three
+    /// boundaries lie in the exact (linear) part of the histogram. No second
+    /// histogram, extra counters or timing calls on the live ingest path.
+    pub(crate) fn admission_bands(&self) -> [u64; 4] {
+        let mut counts = [0; 4];
+        for (page, data) in self.pages.iter().enumerate() {
+            if let Some(bins) = data.get() {
+                for (index, bin) in bins.iter().enumerate() {
+                    counts[((page * PAGE + index) / 500).min(3)] += bin.load(Relaxed);
+                }
+            }
+        }
+        counts
     }
 }
 

@@ -17,6 +17,9 @@ function curlCommand({path, method, body, filename, live, sha256}, token) {
     args.push("--data-raw " + shellWord(JSON.stringify(body, null, 2)));
   }
   if (sha256) args.push("--header " + shellWord('If-Match: "' + sha256 + '"'));
+  // Streaming downloads can fail after the server has sent its headers.
+  if (filename && path.endsWith("/open")) args.push("--dump-header -");
+  if (filename && (path.includes("/download?") || path.endsWith("/download") || path.endsWith("/open"))) args.push("--remove-on-error");
   if (filename) args.push("--output " + shellWord(filename));
   args.push(shellWord(apiUrl(path)));
   return args.join(" \\\n  ");
@@ -33,11 +36,31 @@ const apiGuide = (() => {
       ["live", "GET", "Live records", "/subscriptions/{id}/live", "Read one JSON event per line. Live rows are provisional and can arrive before disk sync. Save the cursor after processing each event. Reconcile sealed and revised windows against the snapshot list. On reset or an expired cursor, reconnect without a cursor and check retained snapshots for missed data."],
       ["health", "GET", "Health check", "/healthz", "Probe the service and its writers without a token. HTTP 503 signals a problem. Use Stream readiness to check exchange data."],
     ]],
+    ["Cold / warm start", [
+      ["coverage", "GET", "Trade coverage", "/subscriptions/{id}/coverage", "Check closed windows by receipt time. Review warning_ranges for partial or uncertain coverage. An open, empty or expired window can appear in missing_ranges. Zero known gaps cannot prove that every trade was captured."],
+      ["bootstrap", "GET", "Bootstrap plan", "/subscriptions/{id}/bootstrap", "Buffer Live records first. This plan combines History, closed snapshots and the open window without starting downloads. Within a stream, match overlaps by trade_ms and native ID. Missing IDs make exact matching uncertain."],
+      ["open", "GET", "Open window", "/subscriptions/{id}/open", "Download plain NDJSON from the start of the current trade window through a fixed cutoff. HTTP 204 means there are no rows. Check X-Window-Start-Ms and X-Window-Rows, then reconcile provisional rows with the closed snapshot."],
+      ["replay", "GET", "Replay by ID", "/subscriptions/{id}/replay", "Resume after the last processed Binance trade or aggregate trade ID. Each consecutive record includes window_start_ms, provisional and data. While has_more is true, pass next_after_id as after_id. HTTP 409 means the page crosses a gap or falls outside retention. Check Trade coverage before resuming."],
+    ]],
     ["Snapshots", [
-      ["list", "GET", "List snapshots", "/subscriptions/{id}/snapshots", "List closed windows in chronological order. A partial flag warns that collection may be incomplete."],
+      ["list", "GET", "List snapshots", "/subscriptions/{id}/snapshots", "List closed windows in chronological order. A partial flag warns that collection may be incomplete. Compare the opaque revision for each start_ms to detect changes to metadata or file contents. On revision changes, download again unless sha256 confirms identical bytes."],
       ["preview", "GET", "Preview records", "/subscriptions/{id}/snapshots/{start_ms}/preview", "Read up to ten rows from a closed window. Prices and quantities are decimal strings."],
       ["file", "GET", "Download file", "/subscriptions/{id}/snapshots/{start_ms}", "Save one closed window as gzip-compressed JSON Lines. The filename includes its UTC start in milliseconds."],
       ["range", "GET", "Download range", "/subscriptions/{id}/download", "Save matching windows as a single file with multiple gzip members. Use gzip -dc to read every member."],
+    ]],
+    ["History", [
+      ["historySources", "GET", "History sources", "/history/sources", "Find a feed and source in options for the selected exchange and market. Check quotes, max_files and utc_offset_minutes. Open Data schemas → History to compare original rows and normalized exports. Use List snapshots for recorder data."],
+      ["historyArchives", "GET", "List archives", "/history/archives", "Check the exchange calendar before downloading. Missing can mean a period is still open. Unknown means the metadata check was inconclusive. For Bitget the link and size cover the first part. Fetch originals without your Tickache token."],
+      ["historyDownload", "GET", "Download history", "/history/download", "Keep the connection open and verify the file with gzip -t. Normalized NDJSON.gz includes the UTC start and excludes the end. Trades use trade_ms and observations use source_ms. Cached rows retain the original retrieval time in received_ms."],
+      ["historyJobs", "GET", "Export queue", "/history/jobs", "One export runs at a time. Up to 12 more can wait, including paused jobs. Inspect limits.pressure, effective_download_bps, effective_cpu_percent and output_bps. At critical pressure, input and conversion wait for load to fall."],
+      ["historyEnqueue", "POST", "Add to queue", "/history/jobs", "Save the id from HTTP 202 and poll Job status. If reused is true, updates and cancellation affect everyone sharing this export. Sequential archive jobs can reuse matching periods and resume from checkpoints after a restart."],
+      ["historyJob", "GET", "Job status", "/history/jobs/{job_id}", "Check position, file counts, rows and errors. downloaded_bytes and cached_bytes track network and cached archive input. reused_periods and reused_bytes track normalized output copied from ready exports. Both downloaded and converted include reused_files."],
+      ["historyResult", "GET", "Download result", "/history/jobs/{job_id}/download", "Download a ready file promptly. The queue retains up to 16 finished jobs for 30 minutes, so a file can disappear before expires_ms. Use gzip -dc to read every member. Retry an interrupted transfer in full."],
+      ["historyPriority", "POST", "Change priority", "/history/jobs/{job_id}/priority", "Change the priority of a waiting or paused export. Changing priority does not resume paused work."],
+      ["historyPause", "POST", "Pause export", "/history/jobs/{job_id}/pause", "Pause a waiting or running background export. Sequential exports can keep completed periods. Use Job status to check checkpoint_files."],
+      ["historyResume", "POST", "Resume export", "/history/jobs/{job_id}/resume", "Sequential archive jobs continue at the first unfinished period. Other exports start over. If HTTP 409 follows a pause, let the worker finish stopping and refresh Job status."],
+      ["historyRetry", "POST", "Retry export", "/history/jobs/{job_id}/retry", "Requeue a failed background export after checking its error and available disk space."],
+      ["historyDelete", "DELETE", "Cancel or remove", "/history/jobs/{job_id}", "Cancel an active export or remove a completed job and its temporary files. This affects all users, including anyone waiting for a direct download."],
     ]],
     ["Manage streams", [
       ["create", "POST", "Create or resume", "/subscriptions", "Start caching market data. An identical active subscription is unchanged. Pause a stream before changing retention and clear its cache before changing the window."],
@@ -73,6 +96,7 @@ const apiGuide = (() => {
   let pending;
   let raw = "";
   let selectionKey = "";
+  let archiveSelection;
   const sendLabel = send.textContent;
 
   let menuRole;
@@ -141,11 +165,11 @@ const apiGuide = (() => {
     const {method, title, path, description} = spec;
     for (const item of menu.querySelectorAll("button")) item.removeAttribute("aria-current");
     spec.item.setAttribute("aria-current", "true");
-    const binary = key === "file" || key === "range";
+    const download = ["file", "range", "open", "historyDownload", "historyResult"].includes(key);
     const warning = $("#api-warning");
-    warning.hidden = method === "GET" && !binary;
-    warning.textContent = binary
-      ? "Run curl in your terminal to save the archive. An existing file with the same name will be overwritten."
+    warning.hidden = method === "GET" && !download;
+    warning.textContent = download
+      ? "Run curl in your terminal to save the file. An existing file with the same name will be overwritten."
       : "Copy only. Running this command in a terminal changes the service.";
     $(".api-test").hidden = !warning.hidden;
     $("#api-auth").hidden = $("#api-privacy").hidden = key === "health";
@@ -160,6 +184,10 @@ const apiGuide = (() => {
 
     if (key === "pairs" || key === "create") {
       marketFields(spec);
+    } else if (key === "historyArchives" || key === "historyDownload" || key === "historyEnqueue") {
+      historyFields(spec, revision);
+    } else if (path.includes("{job_id}")) {
+      jobFields(spec, revision);
     } else if (path.includes("{id}")) {
       streamFields(spec, revision);
     } else {
@@ -180,6 +208,152 @@ const apiGuide = (() => {
     const row = element("div", "two");
     inputs.append(row);
     return row;
+  }
+
+  async function jobFields({method, path}, revision) {
+    setRequest(null, "Loading exports…");
+    const refresh = button("Refresh jobs", () => select(operation), "link");
+    inputs.append(refresh);
+    try {
+      const {jobs} = await request("/history/jobs");
+      if (revision !== generation) return;
+      const download = path.endsWith("/download");
+      const edit = path.endsWith("/priority");
+      const action = path.split("/").at(-1);
+      const available = jobs.filter(job => {
+        if (download) return job.state === "ready";
+        if (edit) return historyGuide.canPrioritize(job);
+        return method !== "POST" || historyGuide.nextAction(job) === action;
+      });
+      if (!available.length) {
+        return setRequest(null, "No jobs match this action. Check the export queue in History, then refresh this list.");
+      }
+      const input = control(inputs, "Export", "job");
+      for (const job of available) {
+        const label = [capitalize(job.state), exchangeName(job.exchange), marketName(job.exchange, job.market),
+          job.symbol, feedName(job.feed), stamp(job.from_ms) + " UTC", job.id].join(" · ");
+        input.add(new Option(label, job.id));
+      }
+      const priority = edit && control(inputs, "New priority", "job-priority");
+      function build() {
+        const job = available[input.selectedIndex];
+        const body = edit ? {priority: priority.value} : undefined;
+        setRequest(download ? historyGuide.prepared(job) : {
+          method, path: path.replace("/history/jobs/{job_id}", historyGuide.jobPath(job)), body,
+        });
+      }
+      input.onchange = () => {
+        if (edit) historyGuide.priorityOptions(priority, available[input.selectedIndex].priority);
+        build();
+      };
+      if (edit) priority.onchange = build;
+      inputs.append(refresh);
+      input.onchange();
+    } catch (e) {
+      if (revision === generation) setRequest(null, e.message);
+    }
+  }
+
+  async function historyFields({method, path}, revision) {
+    setRequest(null, "Loading history sources…");
+    try {
+      const catalog = await historyGuide.getSources();
+      if (revision !== generation) return;
+      const list = path === "/history/archives";
+      const sources = catalog.sources.map(s => ({
+        ...s, options: s.options.filter(o => !list || o.source === "archive"),
+      })).filter(s => s.options.length);
+      if (!sources.length) return setRequest(null, "This server has no matching history sources.");
+      const previous = archiveSelection;
+      const market = control(inputs, "Exchange and market", "source");
+      for (const {exchange, market: name} of sources) {
+        market.add(new Option(exchangeName(exchange) + " · " + marketName(exchange, name), exchange + "-" + name));
+      }
+      market.value = previous?.market ?? "binance-futures";
+      if (market.selectedIndex < 0) market.selectedIndex = 0;
+      const instrument = pair();
+      const symbol = control(instrument, "Trading pair", "symbol", "text");
+      Object.assign(symbol, {value: previous?.symbol ?? "SOLUSDT", maxLength: 80, spellcheck: false, autocomplete: "off"});
+      const feed = control(instrument, "Data type", "feed");
+      const provider = control(inputs, "Source", "history-source");
+      provider.parentElement.hidden = list;
+      const period = pair();
+      const from = control(period, "From (UTC)", "from", "datetime-local");
+      const to = control(period, "To (UTC, exclusive)", "to", "datetime-local");
+      from.step = to.step = "0.001";
+      let priority, conversion;
+      if (!list) {
+        const scheduling = pair();
+        priority = control(scheduling, "Priority", "history-priority");
+        conversion = control(scheduling, "Archive conversion", "history-conversion");
+        historyGuide.priorityOptions(priority, previous?.priority);
+        historyGuide.conversionOptions(conversion, previous?.conversion);
+        priority.onchange = conversion.onchange = build;
+      }
+      let option;
+      function build() {
+        const s = sources[market.selectedIndex];
+        archiveSelection = {market: market.value, symbol: symbol.value, feed: feed.value,
+          priority: priority?.value ?? previous?.priority, conversion: conversion?.value ?? previous?.conversion,
+          source: option.source, mode: historyGuide.dateMode(option), from: from.value, to: to.value};
+        try {
+          const query = historyGuide.buildQuery(s.exchange, s.market, option, symbol.value,
+            from.valueAsNumber, to);
+          let note = historyGuide.description(option);
+          if (list) return setRequest({method, path: path + "?" + query}, note);
+          const params = historyGuide.withOptions(query, priority.value, conversion.value);
+          if (option.source === "archive") {
+            if (conversion.value === "after_download") note += " Allow space for all compressed inputs. Each Bitget part counts toward the 64-file limit.";
+            else if (conversion.value === "parallel") note += " Allow space for two inputs while the next file downloads during conversion.";
+            else note += " One source file at a time minimizes temporary disk use.";
+          } else if (method === "GET") {
+            note += " Add --dump-header - to curl to see the row count and exchange time bounds in the X-History-* headers. Gaps are possible.";
+          }
+          if (method === "GET" && priority.value === "high") note += " High priority requires an admin token.";
+          if (method === "POST") return setRequest({method, path, body: historyGuide.jobBody(params)}, note);
+          const filename = ["history", market.value, params.get("symbol"), feed.value, option.source, from.valueAsNumber, params.get("to_ms") ?? "latest"]
+            .join("-").replace(/[^a-zA-Z0-9_-]/g, "_") + ".ndjson.gz";
+          setRequest({method, path: path + "?" + params, filename}, note);
+        } catch (e) {
+          setRequest(null, e.message);
+        }
+      }
+      function chooseSource() {
+        option = sources[market.selectedIndex].options.find(o => o.feed === feed.value && o.source === provider.value);
+        if (!list) conversion.parentElement.hidden = option.source !== "archive";
+        const mode = historyGuide.dateMode(option);
+        historyGuide.configureEnd(option, to);
+        if (!archiveSelection || archiveSelection.mode !== mode) historyGuide.setDates(option, from, to);
+        else {
+          from.value = archiveSelection.from;
+          to.value = archiveSelection.to;
+        }
+        build();
+      }
+      function chooseFeed() {
+        const options = sources[market.selectedIndex].options.filter(o => o.feed === feed.value);
+        const preferred = provider.value || previous?.source;
+        provider.replaceChildren(...options.map(o => new Option(historyGuide.sourceName(o), o.source)));
+        if (options.some(o => o.source === preferred)) provider.value = preferred;
+        provider.disabled = options.length === 1;
+        chooseSource();
+      }
+      function changeMarket() {
+        const feeds = new Set(sources[market.selectedIndex].options.map(o => o.feed));
+        const preferred = feed.value || previous?.feed;
+        feed.replaceChildren(...Array.from(feeds, name => new Option(feedName(name), name)));
+        if (feeds.has(preferred)) feed.value = preferred;
+        feed.disabled = feeds.size === 1;
+        chooseFeed();
+      }
+      market.onchange = changeMarket;
+      feed.onchange = chooseFeed;
+      provider.onchange = chooseSource;
+      symbol.oninput = from.oninput = to.oninput = build;
+      changeMarket();
+    } catch (e) {
+      if (revision === generation) setRequest(null, e.message);
+    }
   }
 
   function marketFields({method, path}) {
@@ -270,15 +444,24 @@ const apiGuide = (() => {
       return setRequest(null, canManage() ? "No saved streams. Use Streams → New stream to start collecting data."
         : "No saved streams. An administrator can add streams to this server.");
     }
+    const plan = operation === "coverage" || operation === "bootstrap";
+    const replay = operation === "replay";
+    const available = plan || replay || operation === "open"
+      ? streams.filter(s => isTradeFeed(s.feed) && (!replay || s.exchange === "binance"))
+      : streams;
+    if (!available.length) {
+      return setRequest(null, replay ? "Replay requires a saved Binance trade or aggregate trade stream."
+        : "Choose a server with a saved trade or aggregate trade stream.");
+    }
     const stream = control(inputs, "Stream", "stream");
-    for (const s of streams) stream.add(new Option(streamName(s), s.id));
-    stream.value = streams.find(s => s.id === chosen)?.id || selected || streams[0].id;
+    for (const s of available) stream.add(new Option(streamName(s), s.id));
+    const selectedStream = available.find(s => s.id === chosen) || available.find(s => s.id === selected) || available[0];
+    stream.value = selectedStream.id;
     stream.onchange = () => {
       chosen = stream.value;
       select(operation);
     };
     const id = stream.value;
-    const selectedStream = streams.find(s => s.id === id);
     if (selectedStream.feed === "order_book_l2" && ["live", "file", "range", "preview"].includes(operation)) {
       $("#api-description").textContent += " Replace both sides on a snapshot. Apply each delta in order by price. Size is absolute and zero removes a level. After any gap, wait for a fresh snapshot.";
       if (operation === "live") $("#api-description").textContent += " Connecting without a cursor requests a checkpoint. Start with data.kind=snapshot. An event with type=snapshot only announces a closed file.";
@@ -294,11 +477,31 @@ const apiGuide = (() => {
       const note = hasSequence(selectedStream)
         ? "The gaps count tracks missing IDs."
         : "Use pending_checks and reconciliation to track reconnects. A zero gaps count cannot verify these trades.";
-      $("#api-description").textContent += " " + note + " Download a window again if its recovered count increases.";
+      $("#api-description").textContent += " " + note;
     }
     const route = path.replace("{id}", encodeURIComponent(id));
     const filename = "ticks-" + id.replace(/[^a-zA-Z0-9_-]/g, "_");
-    if (operation === "live") {
+    if (operation === "open") {
+      setRequest({method, path: route, filename: filename + "-open.ndjson"});
+    } else if (replay) {
+      const row = pair();
+      const after = control(row, "After ID (exclusive)", "after-id", "text");
+      Object.assign(after, {inputMode: "numeric", spellcheck: false, autocomplete: "off"});
+      const limit = control(row, "Record limit (optional)", "limit", "number");
+      Object.assign(limit, {min: 1, max: 4000, placeholder: "1000"});
+      function build() {
+        const id = after.value.trim();
+        if (!/^(0|[1-9]\d{0,19})$/.test(id) || BigInt(id) > 18446744073709551615n) {
+          return setRequest(null, "Enter the last processed ID as an unsigned 64-bit integer.");
+        }
+        if (!limit.checkValidity()) return setRequest(null, "Choose a whole number from 1 to 4,000 or leave the limit blank.");
+        const params = new URLSearchParams({after_id: id});
+        if (limit.value) params.set("limit", limit.valueAsNumber);
+        setRequest({method, path: route + "?" + params});
+      }
+      after.oninput = limit.oninput = build;
+      build();
+    } else if (operation === "live") {
       const row = pair();
       const after = control(row, "Resume cursor (optional)", "after", "text");
       Object.assign(after, {placeholder: "Start now", spellcheck: false, autocomplete: "off"});
@@ -322,19 +525,24 @@ const apiGuide = (() => {
       build();
     } else if (path.includes("{start_ms}")) {
       windowField(route, filename, id, revision);
-    } else if (operation === "list" || operation === "range") {
-      const basis = control(inputs, "Filter windows by", "time-basis");
-      basis.add(new Option("Receipt time", "received_ms"));
-      basis.add(new Option("Exchange source time", "source_ms"));
+    } else if (plan || operation === "list" || operation === "range") {
+      const basis = plan ? null : control(inputs, "Filter windows by", "time-basis");
+      if (basis) {
+        basis.add(new Option("Receipt time", "received_ms"));
+        basis.add(new Option("Exchange source time", "source_ms"));
+        basis.onchange = build;
+      }
       const row = pair();
       const from = control(row, "From (UTC, optional)", "from", "datetime-local");
       const to = control(row, "To (UTC, optional)", "to", "datetime-local");
       from.step = to.step = "0.001";
+      if (plan) from.min = to.min = "2017-01-01T00:00";
       function build() {
         const params = new URLSearchParams();
-        const bySource = basis.value === "source_ms";
+        const bySource = basis?.value === "source_ms";
         if (bySource) params.set("time_basis", basis.value);
         for (const [input, name] of [[from, "from_ms"], [to, "to_ms"]]) {
+          if (input.validity.rangeUnderflow) return setRequest(null, "Choose a UTC date from 2017 onward.");
           if (!input.validity.valid) return setRequest(null, "Enter a complete UTC date and time.");
           if (!input.value) continue;
           const ms = input.valueAsNumber;
@@ -342,15 +550,22 @@ const apiGuide = (() => {
           params.set(name, ms);
         }
         if (from.valueAsNumber >= to.valueAsNumber) return setRequest(null, "From must be earlier than To.");
+        const path = route + (params.size ? "?" + params : "");
+        if (plan) {
+          if (to.valueAsNumber - from.valueAsNumber > 30 * 86400000) {
+            return setRequest(null, "Choose a period of at most 30 days.");
+          }
+          return setRequest({method, path}, "Choose up to 30 days ending no later than server time. The end is exclusive. Leave both dates blank for the last 30 days.");
+        }
         const file = operation === "range" ? filename + (bySource ? "-source-" : "-") + (params.get("from_ms") || "first") +
           "-" + (params.get("to_ms") || "latest") + ".ndjson.gz" : undefined;
         const note = bySource
           ? "Returns whole windows whose source times overlap the range, plus windows with incomplete or unknown coverage. Filter rows locally by " +
             (isTradeFeed(selectedStream.feed) ? "trade_ms." : "source_ms and handle missing timestamps separately.")
           : "Leave both dates blank for all retained windows. Overlapping windows are returned whole.";
-        setRequest({method, path: route + (params.size ? "?" + params : ""), filename: file}, note + " The end is exclusive.");
+        setRequest({method, path, filename: file}, note + " The end is exclusive.");
       }
-      basis.onchange = from.oninput = to.oninput = build;
+      from.oninput = to.oninput = build;
       build();
     } else {
       setRequest({method, path: route});
@@ -506,6 +721,7 @@ const apiGuide = (() => {
 
   function reset() {
     ++generation;
+    archiveSelection = undefined;
     chosen = selectionKey = "";
     $("#api-storage-guide").open = false;
     operation = "status";
@@ -523,5 +739,5 @@ const apiGuide = (() => {
     if (menuRole !== session.role) return open();
     if (selectionKey && selectionKey !== streamKey()) select(operation);
   }
-  return {open, sync, reset, cancel};
+  return {open, sync, reset, cancel, copyText};
 })();

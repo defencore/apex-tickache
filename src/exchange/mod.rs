@@ -1,16 +1,24 @@
+pub(crate) mod archive_books;
+pub(crate) mod archive_rows;
+pub(crate) mod archives;
 mod binance;
 mod bingx;
 mod bitget;
 mod bybit;
 mod common;
 mod gate;
+pub(crate) mod gate_files;
+pub(crate) mod history_metrics;
+pub(crate) mod history_trades;
 mod htx;
 mod hyperliquid;
 mod kucoin;
 mod mexc;
+pub(crate) mod more_files;
 mod okx;
 mod shared;
 mod ticker;
+pub(crate) mod vision;
 
 use crate::engine::Adapters;
 use anyhow::Result;

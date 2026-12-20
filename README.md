@@ -1,6 +1,6 @@
 # APEX Tickache
 
-A Rust service for caching trades, order books, best quotes, liquidation reports, open interest and mark prices from [ten exchanges](#exchanges-and-feeds) on a small VPS. One binary serves a REST API, live NDJSON streams and a browser dashboard. The [hosted dashboard](https://apex.tickache.defencore.com/) connects directly to the API address you select. All market data comes from live public endpoints. No exchange credentials are needed.
+A Rust service for caching trades, order books, best quotes, liquidation reports, open interest and mark prices from [ten exchanges](#exchanges-and-feeds) on a small VPS. One binary serves a REST API, live NDJSON streams and a browser dashboard. The [hosted dashboard](https://apex.tickache.defencore.com/) connects directly to the API address you select. Market data comes from public exchange feeds and [historical data sources](#download-historical-data). No exchange credentials are needed.
 
 ## How it works
 
@@ -10,12 +10,21 @@ Tickache keeps a rolling cache. A downstream tool can [follow live records](#fol
 
 ![Shared or dedicated feeds enter an ordered queue per stream. The writer sends provisional events to live readers, syncs the archive and journal, then publishes closed windows and any later revisions.](docs/service-flow.drawio.png)
 
-Open **Data flow** in [Data schemas](https://apex.tickache.defencore.com/#schemas) to zoom or download the diagram. To edit [service-flow.drawio.png](docs/service-flow.drawio.png), open it in draw.io and keep **Include a copy of my diagram** enabled on export.
+Open **Data schemas** to zoom or download a diagram. Choose the view that matches the data you need.
+
+| View | How data moves | Available data |
+| --- | --- | --- |
+| [Live streams](http://127.0.0.1:8787/#schemas) | [Data flow](docs/service-flow.drawio.png) from ingestion to publication | [Exchange coverage](docs/exchange-coverage.drawio.png) with book depths and trade recovery |
+| [History](http://127.0.0.1:8787/#schemas/history) | [Export flow](docs/history-flow.drawio.png) for exchange data and recordings | [History sources](docs/history-coverage.drawio.png) by market, feed and source |
+
+Each PNG contains the editable draw.io diagram. Open the downloaded file in draw.io and keep **Include a copy of my diagram** enabled when exporting a revised PNG.
 
 | Consumer task | Where to read | What to keep |
 | --- | --- | --- |
 | Process live updates | [Live API](#follow-live-records) | Save the cursor after processing a record. Live rows can arrive before disk sync. |
+| Start a trade consumer | [Cold and warm start](#cold-and-warm-start) | Buffer live first, read the open window, then match retained and historical data by stream and trade identity. |
 | Build history | [Snapshot list and downloads](#snapshot-contract-for-consumers) | Copy each closed window before expiry. Store the stream ID, window start, digest and coverage metadata. |
+| Retrieve historical data | [History](#download-historical-data) | Export normalized exchange data or previously recorded windows. |
 | Reconcile a gap | [Trade recovery](#automatic-trade-recovery) and [L2 replay](#replay-l2-in-a-consumer) | Recheck revised windows even when the digest is unchanged. After an L2 interruption, wait for a fresh book snapshot. |
 
 For a **15-minute SOLUSDT stream**, a record received at 12:14:59.999 UTC belongs to the 12:00–12:15 window. At 12:15:00 the next window starts. The writer finishes and syncs the previous archive before publishing it. With 48-hour retention, clients can retrieve up to 192 closed windows.
@@ -40,7 +49,7 @@ In **Streams → New stream**, choose **Binance**, **USD-M Futures**, **SOLUSDT*
 
 ![Supported spot and futures feeds, including trade recovery by exchange and market](docs/exchange-coverage.drawio.png)
 
-Open [exchange-coverage.drawio.png](docs/exchange-coverage.drawio.png) in draw.io to edit the matrix. Keep **Include a copy of my diagram** enabled on export.
+This matrix describes **live recording**. See [History sources](docs/history-coverage.drawio.png) for existing files and public REST endpoints.
 
 Every adapter lists active Spot pairs and perpetual contracts. Set `market` to `spot` or `futures`. Each exchange has a separate symbol catalog and separate streams, so a pair on two exchanges produces two independent caches. Use `market_feeds[exchange][market]` from `GET /api/v1/exchanges` for the allowed choices. The older `feeds` field lists the union across both markets. Unsupported combinations are rejected before market discovery.
 
@@ -97,7 +106,7 @@ Order books cover both Spot and Futures. Liquidations, open interest and mark pr
 
 The table shows the default five-level snapshot channels. [Select a different depth or record changes](#order-book-depth-and-replay) in the stream form. Bybit and Hyperliquid polling is paced across streams. The Hyperliquid adapter issues at most eight book requests per second in total. The service caps concurrent open interest streams at 12 for Binance, 5 for BingX and 16 for KuCoin. BingX shares one open interest request per second across streams.
 
-Liquidations appear only when the exchange reports an event. Empty windows produce no archive. Binance reports at most the largest liquidation order per symbol per second. Bitget reports at most one event per symbol and position side per second. OKX publishes a subset of reports. This data cannot establish a complete count. The dashboard shows **Waiting** during quiet periods. Order books, liquidations, mark prices and open interest are observations. The service never invents historical observations between samples.
+Liquidations appear only when the exchange reports an event. Empty windows produce no archive. On live WebSockets, Binance reports at most the largest liquidation order per symbol per second and Bitget reports at most one event per symbol and position side per second. OKX publishes a subset of reports. These feeds cannot establish a complete count. The dashboard shows **Waiting** during quiet periods. Order books, liquidations, mark prices and open interest are observations. The service never invents historical observations between samples.
 
 For source details see [Binance liquidation snapshots](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/market), [Bybit liquidations](https://bybit-exchange.github.io/docs/v5/websocket/public/all-liquidation), [Bybit books](https://bybit-exchange.github.io/docs/v5/market/orderbook), [OKX liquidation orders](https://www.okx.com/docs-v5/en/#public-data-websocket-liquidation-orders-channel) and [Hyperliquid book snapshots](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint).
 
@@ -150,7 +159,20 @@ Use `book_sync.sync_state`, `sequence_gaps`, `resync_count` and `checksum_errors
 
 Open [Data schemas](https://apex.tickache.defencore.com/#schemas) or the [local reference](http://127.0.0.1:8787/#schemas) without signing in. The same tab is available after connecting. Choose a stream type, exchange and market. The exchange message and unified record appear side by side on a wide screen and stack on a phone. In **Field mapping**, search for a source key, stored field or conversion rule. **Captured value** shows the value in this example. An absent field is distinct from an explicit `null`. **View JSON Schema** shows a copyable schema for one stored row of the selected type across all exchanges.
 
-The [reference captures](web/schemas.json) cover all 110 supported combinations. They were recorded from public production feeds on 2026-12-19 UTC. Each example shows its actual receipt time. Sampled L2 and derived quote examples use recorded snapshots. Native L2 delta examples show the resulting quotes after applying the message to a synchronized book. The recorder writes one JSON object per line, using schema v1 for trades and aggregates and v2 for other observations. The viewer adds indentation for readability. It keeps original timestamp precision on the exchange side and shows normalized UTC milliseconds on the stored side.
+Choose **Live streams** to inspect a live adapter. Choose **History** or open the [local History schema reference](http://127.0.0.1:8787/#schemas/history) to browse historical formats without connecting. From the **History** export form, select **Data schemas** to carry over the exchange, market, data type and source. Selecting **History** in the top navigation returns to the export form. The example pair and time identify a public capture. Changing the trading pair in the form does not fetch another example.
+
+The [History reference](web/history-schemas.json) covers 85 exchange options across 10 venues. The 91 examples pair an original CSV row, archived JSON line or REST item with a normalized export record and field mapping. **Source** distinguishes 43 archive options, 23 recent trade options and 19 exchange sample options. **Recorder** uses the live schema for the selected closed windows. The 6 archived L2 feeds include an **Initial snapshot** and its **Next delta**. The first selected event can be an exchange update because the decoder replays earlier messages before producing the initial snapshot.
+
+Historical trade IDs can be null, including Bybit Spot archive trades and MEXC Spot REST results. Historical observations require an exchange `source_ms`. `received_ms` records retrieval time and stays unchanged on cache hits. **View JSON Schema** describes one normalized record across exchanges. The original item retains its exchange format and precision. All reference examples are static and need no API token or new subscription.
+
+For programmatic validation, use the [OpenAPI components](docs/openapi.yaml) below for each decoded line. Read the feed and schema version from the source option or the snapshot manifest.
+
+| Row | Exchange export | Recorder window | Exchange time |
+| --- | --- | --- | --- |
+| v1 trades and aggregates | `HistoricalTrade` | `Trade` | `trade_ms` |
+| v2 observations | `HistoricalMarketRecord` | `MarketRecord` | `source_ms`, which can be null for a recording |
+
+The [live reference captures](web/schemas.json) cover all 110 supported combinations. They were recorded from public production feeds on 2026-12-19 UTC. Each example shows its actual receipt time. Sampled L2 and derived quote examples use recorded snapshots. Native L2 delta examples show the resulting quotes after applying the message to a synchronized book. The recorder writes one JSON object per line, using schema v1 for trades and aggregates and v2 for other observations. The viewer adds indentation for readability. It keeps original timestamp precision on the exchange side and shows normalized UTC milliseconds on the stored side.
 
 For **Binance combined WebSockets**, `stream` names the channel and `data` contains the exchange payload. **Original payload** shows that inner object. The mapping uses `$` for the payload root. For example, a liquidation’s `$.E` reads `data.E`, while `p` under `o` reads `data.o.p`. This applies to Spot and Futures aggregate trades and partial books, plus Futures liquidations and mark prices. Tickache’s [live event envelope](#follow-live-records) carries a unified record in its own `data` field.
 
@@ -233,6 +255,18 @@ tickache_api --output SOLUSDT.ndjson.gz "$API/subscriptions/$ID/download" &&
 | --- | --- |
 | `GET /exchanges` | List registered adapters, feeds, book sources, depths and cadences |
 | `GET /pairs?exchange=binance&market=spot` | List tradable pairs for Spot or Futures |
+| `GET /history/sources` | Discover supported historical markets, feeds, file calendars and limits |
+| `GET /history/archives` | Check archive availability and get public links to the original files |
+| `GET /history/download` | Export [historical data](#download-historical-data) by exchange time as NDJSON.gz |
+| `GET /history/jobs` | Inspect the [export queue](#queue-historical-exports), progress and resource limits |
+| `POST /history/jobs` | Submit a background export or reuse a matching archive job |
+| `GET /history/jobs/{id}` | Check a job's state and result expiry |
+| `POST /history/jobs/{id}/priority` | Change a queued or paused job's priority |
+| `POST /history/jobs/{id}/pause` | Pause a queued or running background job |
+| `POST /history/jobs/{id}/resume` | Return a paused job to the queue |
+| `POST /history/jobs/{id}/retry` | Retry a failed job |
+| `GET /history/jobs/{id}/download` | Download a ready NDJSON.gz result |
+| `DELETE /history/jobs/{id}` | Cancel an export or remove a retained job and its files |
 | `GET /status` | Read CPU, RAM, disk space, [storage limits](#storage-limits), latency and per-stream state |
 | `GET /readiness` | Check [stream readiness](#stream-readiness) by ID. Paused streams are excluded. |
 | `GET /subscriptions` | List all streams, including paused and suspended ones, with timing and write metrics |
@@ -267,7 +301,7 @@ tickache_read "$API/status"
 tickache_read --no-buffer "$API/subscriptions/$ID/live?limit=5"
 ```
 
-Use `tickache_read` for the data retrieval examples below. A reader can use GET and HEAD across all streams, including service metrics, live data and downloads. Writes return HTTP 403. Missing, invalid or revoked credentials return HTTP 401. Check `role` and `reader_token_enabled` in `GET /status`.
+Use `tickache_read` for the data retrieval examples below. A reader can read all streams, service metrics and live data, inspect the export queue and download prepared files. For direct exports, readers can select low or normal priority. High priority and all changes to the queue require an administrator token. Insufficient permissions return HTTP 403. Missing, invalid or revoked credentials return HTTP 401. Check `role` and `reader_token_enabled` in `GET /status`.
 
 The reader credential is optional and disabled on first start. A second POST replaces it for **every** reader. To revoke it, use `tickache_api --request DELETE "$API/reader-token"`. Rotating either credential closes live connections authenticated with that credential. The other role keeps its current token. Keep both files private and send the reader credential to consumers through a secret manager.
 
@@ -276,6 +310,154 @@ The reader credential is optional and disabled on first start. A second POST rep
 All stored timestamps and API time bounds are **integer Unix milliseconds in UTC**, across Spot, Futures, WebSocket messages, REST responses and recovered data. The adapters convert seconds, milliseconds, microseconds and nanoseconds before sorting, filtering or comparing timestamps. Conversion truncates sub-millisecond fractions. Invalid timestamp scales and dates outside 2009–2099 are rejected. Missing source timestamps remain null. Execution, publication and local receipt times describe different events and can differ after normalization.
 
 Local latency is a duration in milliseconds with up to three decimal places. API clients should read `receive_p999_ms`, `quality.local_queue_ms`, `quality.thresholds.local_queue_p999_ms`, `quality.window_ms` and `uptime_ms`. These replace the earlier microsecond latency and second duration fields. The subscription settings `interval_minutes` and `retention_hours` retain their existing units.
+
+### Download historical data
+
+Open **History** and choose an exchange, market, pair, data type, source and UTC interval. Type a delisted pair directly if it is missing from the suggestions. The choices come from the connected server. Each source explains its limits. Both reader and administrator tokens work. Public exports run independently of the rolling cache. They do not start subscriptions or feed historical rows into live latency statistics. For large downloads, [queue an export](#queue-historical-exports) and collect the result later.
+
+![Exchange exports filter records by exchange time and use the export queue. Recorder downloads include overlapping closed windows without converting them again. Both produce NDJSON.gz.](docs/history-flow.drawio.png)
+
+**Choose the interval carefully.** Exchange exports include the start and exclude the end. Recorder downloads keep each matching window intact. When combining them, trim individual trades downstream by exchange time. For L2, replay the checkpoint and all earlier deltas in order before reading the book at the requested start.
+
+| Source | How to download | Coverage |
+| --- | --- | --- |
+| Exchange archive | **Check availability** and then **Download NDJSON.gz**. Select an individual period if some files are missing. **Original** opens the exchange file in its native format. | Published hours, days or months, depending on the feed |
+| Recent trades | **Download NDJSON.gz** | A bounded set of public trades filtered to the requested interval. Some venues only return the latest page. |
+| Exchange samples | **Download NDJSON.gz** | Futures observations at the exchange's available frequency, including individual liquidation reports where supported |
+| Recorder | **Find recordings** and then **Download NDJSON.gz** | [Whole closed windows](#snapshot-contract-for-consumers) that overlap the requested exchange times. Select the recording by depth and cadence when several exist. Includes L2 checkpoints. |
+
+![Public History coverage for Spot and Futures. File means a published archive, API means recent trades or samples, and Both means both sources are integrated.](docs/history-coverage.drawio.png)
+
+The matrix shows integrated public sources. Availability still depends on the pair and date. A dash means you need a saved recording for that feed if live capture is supported. All ten exchanges support recent Spot and Futures trades. Binance also supports recent aggregates on both markets and MEXC on Spot.
+
+| Exchange | Published files on Spot and Futures | Extra Futures files | Futures API samples |
+| --- | --- | --- | --- |
+| Binance | Daily trades and aggregate trades | Open interest, mark price, best quotes on selected dates | Mark price, open interest |
+| Bybit | Daily trades, books, L2 and best quotes | — | Mark price, open interest |
+| OKX | Daily trades, books, L2 and best quotes | — | Mark price, open interest |
+| Hyperliquid | — | — | — |
+| Bitget | Daily trades, including multipart files | — | Mark price, open interest, liquidations |
+| BingX | — | — | Mark price |
+| Gate.io | Monthly trades, hourly sampled books and best quotes | Monthly mark prices | Mark price, open interest, liquidations |
+| HTX | Daily trades, books, L2 and best quotes | Daily mark prices | Mark price, open interest, liquidations |
+| KuCoin | Daily trades | — | Mark price, open interest |
+| MEXC | — | — | Mark price |
+
+Use **Copy curl** for a terminal command. Browsers without streaming file saves limit downloads to 128 MiB. Send your Tickache token only to the recorder. The **API → History** group builds the same public-source requests. For example, download Binance USD-M SOLUSDT aggregate trades on 5 May 2025 UTC with the [reader helper](#read-only-access).
+
+```sh
+QUERY='exchange=binance&market=futures&symbol=SOLUSDT&feed=agg_trades&source=archive&from_ms=1746403200000&to_ms=1746489600000'
+FILE=binance-futures-SOLUSDT-agg_trades-2025-05-05.ndjson.gz
+tickache_read "$API/history/sources"
+tickache_read "$API/history/archives?$QUERY"
+tickache_read --remove-on-error --output "$FILE.part" "$API/history/download?$QUERY&priority=low&conversion=sequential" &&
+  gzip -t "$FILE.part" &&
+  mv "$FILE.part" "$FILE"
+```
+
+- **Discover sources.** Read `sources[].options[]` for each market, including the supported feed, source, schema, quote restrictions, period and calendar offset. Supply `exchange`, `market`, `symbol`, `feed`, `from_ms` and `to_ms` for an exact interval. Set `source` explicitly to `archive`, `recent` or `samples`. Omitting it selects the first matching option, preferring files. A missing file never triggers a fallback to shorter public history. Recorder downloads use the existing snapshot routes with `time_basis=source_ms`.
+- **Time range.** Supply UTC milliseconds from 1 January 2017 onward with `from_ms < to_ms <= now`. The upper bound is exclusive. Only `source=recent` with `feed=trades` allows you to leave **To** blank or omit `to_ms` for trades through retrieval time. This keeps a short latest page usable while you choose a file location. One archive request can touch up to 24 hourly, 31 daily or 3 monthly periods. Split longer requests at file boundaries. Bitget, HTX and OKX trade files use UTC+8. HTX books and mark files also use UTC+8. OKX books and the other integrated file series use UTC. Older OKX trades may cross a nominal boundary. Include adjacent files and filter again when reconciling those dates.
+- **Archive availability.** Only `archive` supports `/history/archives`. Each entry lists a nominal interval, public URL, checksum URL and byte count when known. `available` means the file answered a metadata request, `missing` can mean unpublished or still open, and `unknown` means the check was inconclusive. Bitget links and sizes describe the first part. The normalized download follows subsequent parts. The availability list checks every period. An export can stop checking as soon as a required file is known to be missing or too large.
+- **Public API limits.** Use `recent` or `samples` for at most 24 hours per request. These exports return at most 4,000 trades or 10,000 observations, often much less. On direct downloads the headers `X-History-Rows`, `X-History-First-Ms` and `X-History-Last-Ms` describe the actual result. Even a successful response can contain gaps. Check the source notes and timestamps before merging.
+- **Normalized records.** NDJSON.gz uses the same [trade fields](#trade-format-and-deduplication) (v1, filtered by `trade_ms`) and observations (v2, filtered by `source_ms`) as the recorder. Preserve decimal strings and quantity units. For public downloads `received_ms` records the original retrieval time. Reusing a cached source file preserves that timestamp. File exports preserve native row order except for sorting unordered Binance open interest and HTX mark samples. Sort independent events downstream if required. Keep L2 records in replay order.
+- **Merging with live data.** A missing native ID remains null, including Bybit Spot archive IDs and some MEXC Spot REST trades. HTX archive IDs may repeat. BingX REST trades can differ from live trades in Spot quantity or Futures timestamps. Use non-overlapping imports when reliable execution IDs are unavailable. Check [quantity units](#market-record-format) before combining Bitget liquidation reports.
+- **Books and samples.** For Bybit, OKX and HTX the decoder applies earlier changes before emitting the first selected L2 update as a complete checkpoint. A new source file starts a fresh replay. Snapshots contain up to 200 levels per side. Best quotes come from the reconstructed book. Gate.io uses independently sampled books. Mark candles contribute only their completed close at the last millisecond of the minute. Open interest samples are five minutes apart where available. No fills, deltas or reports are interpolated.
+- **Archive limits.** Two archive lists can run concurrently. Even a short interval can require reading a whole file. Each file can be up to 512 MiB compressed and 4 GiB expanded. Tickache checks ZIP or gzip integrity and verifies the published SHA-256 for Binance and HTX.
+- **Failed transfers.** For direct exports, HTTP 404 indicates an unavailable file or no matching rows, 413 an oversized file, 429 a full queue or busy slots, 502 a source or conversion failure, 504 a public API timeout and 507 insufficient temporary space. A later failure can interrupt an HTTP 200 response. Discard the partial download on any transfer or gzip error and retry smaller periods separately.
+
+### Queue historical exports
+
+On a small VPS, start with **Low** priority and **One file at a time**. Use **Add to queue** as an administrator to let the server finish the export after you close the browser. **Download NDJSON.gz** keeps the request open while it waits and streams the result directly. Direct requests can reuse a matching single-member ready archive. A sequential request for one period can also stream a matching member of a larger ready result. Otherwise, direct requests appear in **Export queue** with `direct: true` and disappear when finished. Saved recorder windows and original exchange links bypass conversion.
+
+The queue has one execution slot and 12 waiting slots. Paused jobs and direct requests count toward this limit. Tickache chooses the highest effective priority, breaking ties by submission order. Priority defaults to `normal`. Each minute since submission raises a waiting job’s effective priority by one level up to `high`. All priorities share the same resource limits.
+
+For a multi-day import, queue a single export in `sequential` mode. Tickache saves a checkpoint after each complete archive period, including every part of a multipart file. At a checkpoint the job can yield to a higher-priority request. If interrupted, it resumes at the first unfinished period. Other conversion modes start over when resumed.
+
+| Archive conversion | API value | When conversion starts | Temporary input space |
+| --- | --- | --- | --- |
+| One file at a time | `sequential` (default) | Convert each file before fetching the next. | One file |
+| After all downloads | `after_download` | Download all parts before converting the first file. | All compressed files |
+| While downloading | `parallel` | Overlap conversion with the download of the next file. Output stays in file order. | Up to two files |
+
+`after_download` accepts up to 64 physical files per export. Every Bitget part counts separately. If you hit this limit (HTTP 413 on a direct request), split the range or use `sequential`. For `recent` and `samples`, leave `conversion` at its default. For recent data the exchange can replace its latest page before the request runs. If you omit `to_ms`, keep `from_ms` within 24 hours of execution, including when resuming or retrying.
+
+Use the [administrator helper](#use-the-api) and `jq` to queue two days of Binance open interest. HTTP 202 returns the job ID. Poll the job until `state` is `ready` before downloading.
+
+```sh
+JOB=$(tickache_api --json '{
+  "exchange": "binance", "market": "futures", "symbol": "SOLUSDT",
+  "feed": "open_interest", "source": "archive",
+  "from_ms": 1746403200000, "to_ms": 1746576000000,
+  "priority": "low", "conversion": "sequential"
+}' "$API/history/jobs" | jq -er '.id')
+tickache_api "$API/history/jobs"
+tickache_api "$API/history/jobs/$JOB"
+```
+
+Tickache can reuse a queued, running or ready background archive export with the same exchange, market, pair, feed, interval and conversion mode. A matching submission returns `reused: true` and the existing job ID, even if the requested priority differs. Changes to this job affect every client sharing it. For `recent` and `samples`, each submission queries the exchange again.
+
+| Job state | Action | Administrator command |
+| --- | --- | --- |
+| `queued` or `paused` | Raise priority | `tickache_api --json '{"priority":"high"}' "$API/history/jobs/$JOB/priority"` |
+| `queued` or `running` | Pause a background export | `tickache_api --request POST "$API/history/jobs/$JOB/pause"` |
+| `paused` | Rejoin the queue | `tickache_api --request POST "$API/history/jobs/$JOB/resume"` |
+| `failed` | Inspect `error`, fix the cause and retry | `tickache_api --request POST "$API/history/jobs/$JOB/retry"` |
+| Any | Cancel work or remove a retained result | `tickache_api --request DELETE "$API/history/jobs/$JOB"` |
+
+In **Export queue**, a job at position 1 runs next. The dashboard estimates the remaining transfer time from recent download speed when the input size is known. Conversion can continue after the download finishes.
+
+- Compare `downloaded` and `converted` with `files_total`. The total can grow as the worker discovers more parts. `checkpoint_files` counts complete periods saved for restart.
+- `downloaded_bytes` counts network input and `cached_bytes` counts compressed **source** bytes reused from disk. `input_bytes_total` can be null if a file size is unknown.
+- `reused_periods`, `reused_files` and `reused_bytes` count periods, physical source files and compressed **output** bytes reused from ready exports. The files already count toward both progress counters. Copying a ready member requires no source download or conversion.
+
+When a job is `ready`, either role can download the file. Multi-period sequential exports can contain several gzip members. Use `gzip -dc` or a decoder that reads every member. Two prepared downloads can run concurrently. If a third returns HTTP 429, retry later.
+
+```sh
+FILE=binance-futures-SOLUSDT-open_interest-2025-05-05-06.ndjson.gz
+tickache_api --remove-on-error --output "$FILE.part" "$API/history/jobs/$JOB/download" &&
+  gzip -t "$FILE.part" &&
+  mv "$FILE.part" "$FILE"
+```
+
+On restart, Tickache restores background jobs and ready results from the `history/` directory under `TICKACHE_DATA_DIR`. If the queue index is malformed, the recorder preserves the history directory under `history.quarantine-*` and starts an empty queue. Inspect quarantined files separately. The server keeps up to 16 finished jobs for 30 minutes, evicting the oldest first. Save results before `expires_ms`. Direct exports last only for the original HTTP request and do not support pause or resume. HTTP 409 means the action is unavailable in the current state. A running job may still be winding down immediately after you pause it. Refresh the job before retrying.
+
+#### Protect live recording during exports
+
+On a small host, start with **Low** priority and **One file at a time**. Compare live admission latency and writer backlog with and without conversion. See the [measured example](docs/performance.md#history-exports-during-live-recording) and the [mixed workload checklist](docs/soak.md#include-history-in-a-mixed-workload).
+
+Read `limits` from `GET /history/jobs`. When `limits.throttled` is true, the service has reduced History work to protect live recording. The table shows default rates at each pressure level. `effective_download_bps`, `effective_cpu_percent` and `output_bps` report the current values for your [configuration](#deploy-on-linux).
+
+| `pressure` | Archive input | Conversion target, one core | Shared output for direct and prepared downloads |
+| --- | ---: | ---: | ---: |
+| `normal` | 4 MiB/s | 40% | 8 MiB/s |
+| `moderate` | 2 MiB/s | 20% | 4 MiB/s |
+| `high` | 512 KiB/s | 10% | 2 MiB/s |
+| `critical` | Paused | Paused | 256 KiB/s |
+
+A single busy stream can raise the pressure level. Tickache uses the worst signal across enabled writers, the host and available Linux cgroup v2 quotas. The local p99.9 check uses new arrivals between probes roughly 500 ms apart. Host samples refresh every two seconds.
+
+| Signal | Moderate | High | Critical |
+| --- | ---: | ---: | ---: |
+| Local p99.9 admission delay | 0.5 ms | 1 ms | 1.5 ms |
+| Writer queue usage | 25% | 50% | 75% |
+| Writer tick duration | 25 ms | 100 ms | 500 ms |
+| Time since writer heartbeat | 1.25 s | 1.5 s | 2 s |
+| CPU usage | 75% | 90% | 98% |
+| Memory usage | 85% | 93% | 98% |
+
+Tickache raises pressure immediately on detection and steps down one level after two seconds of relief. New archive input and conversion wait during critical pressure and continue automatically. Only a manually paused job requires **Resume**. Conversion CPU percentages are pacing targets. Check [live latency](#interpreting-live-delay) and [writer metrics](#interpreting-write-metrics) on the intended host.
+
+**Disk budget.** The default 1 GiB limit includes compressed source files, checkpoints and ready results. Compare `used_bytes` with `scratch_bytes` and allow another 64 MiB above the [disk reserve](#storage-limits). If space runs low, remove unneeded jobs, shorten the range or use a direct sequential download.
+
+**Source reuse.** Tickache caches up to 16 verified source files on disk for 15 minutes from retrieval or until restart. It evicts the least recently used files first. `raw_cache_bytes` is part of `used_bytes`. Check `raw_cache_limit` for the budget and `raw_cache_hits` for the number of files reused since startup. Requests for different intervals in the same file can avoid another transfer but still require decoding. To process many slices of one day, download the full day once and filter downstream.
+
+**Normalized output reuse.** Sequential background exports index the gzip members in the finished file. For example, after exporting May 5–6 UTC, a May 5–7 export can copy the first two days and convert only May 7. The source job must still be ready. Members are eligible for 30 minutes from original conversion, including after a restart. No second cache file is needed. Copies into a new result use the normal scratch budget and share the paced output bandwidth. Critical pressure pauses these copies.
+
+Matching requires the same venue, market, symbol, feed, schema version, archive dates and effective time filter. A partial day with different boundaries is decoded again. For books and records crossing a nominal file boundary, the comparison includes the accepted one-hour margin on both sides. Reused members retain their original `received_ms`. Tickache checks each copied member against its SHA-256 digest before committing the checkpoint. Older jobs without this index are still downloadable.
+
+**Worker isolation.** With `TICKACHE_HISTORY_WORKER=process` on Unix, the child decodes and compresses each exchange file and performs any Bitget part scans. The recorder joins compressed blocks and checksums into a single gzip member for each direct export or queued sequential period. It handles network transfers, source checksums, result writes and delivery. The [optional Linux cgroup v2 profile](docs/history-limits.md) places hard CPU, memory and optional block I/O limits on archive workers. Public API samples and recent trades run in the recorder.
+
+**Interrupted input.** The worker can make up to two attempts to resume a partial source transfer with HTTP Range. It requires a known length and a strong ETag, then checks for HTTP 206, the matching ETag and the exact remaining range. If a download from Tickache to your computer fails, fetch the ready result again in full. Range recovery only applies to transfers from the exchange to Tickache.
 
 ### Follow live records
 
@@ -307,12 +489,43 @@ Replay starts with the first live reader and holds up to 512 events or 256 KiB p
 
 HTTP 409 means the writer is unavailable or the cursor is outside the replay buffer, ahead of the stream or from a different generation. A restart or cache clear changes the generation. Once the writer is available, recover as for `reset`. HTTP 400 indicates an invalid cursor or a `limit` outside 1–1,000. At most 32 readers can follow live streams concurrently. Back off on HTTP 429.
 
+### Cold and warm start
+
+For a 30-day trade analysis with a 48-hour cache, use History for older exchange data, sealed windows for recorded trades and the open window for the most recent trades. The live connection covers new arrivals during the import. Use the same exchange, market, symbol and feed throughout. A plan describes possible sources and cannot guarantee a complete 30 days.
+
+Choose **API → Cold / warm start** in the dashboard or use the [read-only helper](#read-only-access) with the ID of a saved `trades` or `agg_trades` subscription. All four requests are read-only. They leave the recorder and the History queue unchanged.
+
+1. Open `/live` **first**. Wait for `ready`, then keep draining events into a durable buffer while preparing the initial dataset. A busy stream can outrun the live replay buffer quickly.
+2. Fetch `/open`. HTTP 200 returns a fixed prefix of the active window as uncompressed NDJSON, one trade per line without live envelopes. Save `X-Window-Start-Ms` and check the line count against `X-Window-Rows`. Discard a failed or truncated response. HTTP 204 means no active rows. Treat this copy as provisional.
+3. Request `/bootstrap` and follow its `snapshots_path` relative to the API base. Fetch closed files **after** reading the open window to include any rotation during that read. A sealed window supersedes every provisional copy for the same stream and start. Reconcile buffered events, including late `revised` notifications.
+4. Review `coverage.missing_ranges` and `coverage.warning_ranges`. Inspect each proposed `history[]` request, check archive availability and submit the desired requests to [History](#queue-historical-exports). A recent page can cover only part of the missing tail. Track unresolved periods and retry unpublished files later.
+5. Filter by `trade_ms` and [deduplicate](#trade-format-and-deduplication) the overlap with live and archived trades. Persist the cursor only with the processed events. Keep reading live during every retry.
+
+In a separate terminal from the live reader, use the same API base and stream ID. The default interval is the last 30 days. Both planning endpoints accept optional UTC milliseconds `from_ms` and `to_ms` for up to 30 days, ending no later than now.
+
+```sh
+STREAM="$API/subscriptions/$ID"
+tickache_read --dump-header - --output "$ID-open.ndjson" "$STREAM/open"
+tickache_read "$STREAM/coverage"
+tickache_read "$STREAM/bootstrap" | jq '{coverage, snapshots_path, history, note}'
+```
+
+Coverage measures the presence of **sealed receipt windows**. Missing ranges can include empty, open or expired intervals. Warning ranges overlap covered ranges and can include incomplete, repaired or unindexed windows. Counts include whole intersecting windows. Exchange timestamps can fall outside receipt windows, especially after recovery. Check source-time boundaries and overlaps independently.
+
+For a **warm start**, try the last committed live cursor first. After a reset or cursor expiry, reconnect at the live edge and buffer new arrivals. For Binance trades and aggregate trades, set `LAST_ID` to the last durably processed numeric `id` in that exact stream. For aggregate trades this is the aggregate ID, separate from the underlying `first_id` and `last_id`.
+
+```sh
+tickache_read "$STREAM/replay?after_id=$LAST_ID&limit=1000"
+```
+
+Each record contains `window_start_ms`, `provisional` and `data`. The first ID is strictly greater than the checkpoint by one. Commit a page before passing `next_after_id` as `after_id`. Continue while `has_more` is true. At the latest known ID the result is empty. The default limit is 1,000 and the maximum is 4,000. HTTP 409 indicates an unverifiable sequence, stale or future checkpoint, empty cache or unavailable writer. Refresh the manifest on 410. Use History and sealed files for bulk catch-up or unresolved gaps. Exchanges with opaque IDs require overlap reconciliation. The open and replay endpoints share two read slots, so back off on 429.
+
 ### Build longer histories
 
-1. Open the live connection first and start processing or buffering events. Then list retained snapshots. The first open window may contain earlier rows that you will see only when it seals.
-2. Store each downloaded window by stream ID and `start_ms`. Check the byte count and available SHA-256 digest before committing a version. When a window seals, replace its provisional rows with the downloaded rows. Repeated book observations can have identical IDs and values.
-3. Re-list periodically and after reconnecting. Replace changed files, update coverage metadata even if the bytes stayed the same, and rebuild affected historical periods. Fetch copies before expiry. An outage longer than retention may require an external source.
-4. Group records by `trade_ms` for trades or `source_ms` for timestamped observations. Report missing timestamps separately. [Deduplicate trades](#trade-format-and-deduplication) within each exchange, market, symbol and feed. Individual and aggregate trade IDs belong to separate streams.
+1. Store each downloaded window by stream ID and `start_ms`. Check the byte count and available SHA-256 digest before committing. For non-trade feeds keep buffering live until the first window seals. Repeated observations can have identical IDs and values.
+2. Re-list periodically and after reconnecting. Compare `revision` for the same window. This opaque field covers the archive digest and coverage metadata. Refresh metadata even if the bytes stayed the same. Use `sha256` for file verification and `If-Match`. Copy windows before expiry.
+3. Group records by `trade_ms` for trades or `source_ms` for timestamped observations. Report missing timestamps separately. Individual and aggregate trade IDs belong to separate streams.
+4. For candles, order by exchange time with a reliable native sequence as the tie breaker. Recompute affected buckets after repairs. For dollar volume bars, checkpoint the unfinished bar and cumulative notional with the input position. A revised trade can shift **all subsequent bar boundaries**. Replay from a checkpoint before that trade. Preserve exact decimal amounts, account for quantity units and contract multipliers, and convert the quote currency to USD when required.
 
 For example, list candidate files for the last hour of exchange time. This includes newly published windows that contain older fills. Repeat the query after open windows close and after repairs.
 
@@ -362,7 +575,7 @@ Trade manifests retain `schema_version: 1` with a `trades` preview array. Other 
 - `open_interest` contains the exchange's decimal-string position size. Gate.io preserves the ticker's `total_size` across both sides. BingX supplies no unit, so the record carries `quantity_unit: "unspecified"`.
 - `mark_price` can include `index_price`, `funding_rate` as a decimal fraction and the future `next_funding_ms` where supplied. Hyperliquid uses its oracle price for `index_price`.
 
-Read `quantity_unit` before comparing books, liquidation reports or open interest. Spot books use `base`. OKX, Gate.io, HTX, KuCoin and MEXC Futures use `contracts`, which can be fractional on Gate.io. Bitget liquidation amounts use `quote` (USDT). Other sizes use `base` unless marked `unspecified`. Use the instrument's contract multiplier for conversions.
+Read `quantity_unit` before comparing books, liquidation reports or open interest. Spot books use `base`. OKX, Gate.io, HTX, KuCoin and MEXC Futures use `contracts`, which can be fractional on Gate.io. Bitget liquidation amounts use `quote` (USDT) on the live WebSocket and `base` in historical REST reports. Other sizes use `base` unless marked `unspecified`. Use the instrument's contract multiplier for conversions.
 
 ### Automatic trade recovery
 
@@ -395,7 +608,7 @@ To inspect real records, choose **Snapshots → Preview** on any closed window. 
 
 Prices and quantities retain decimal strings. OKX, Gate.io, HTX, KuCoin and MEXC Futures trades include `quantity_unit: "contracts"`. Trade quantities without a unit are in the base asset. The optional `quote_quantity` and `is_rpi_trade` fields reflect upstream data. `trade_ms` is the exchange execution time, `event_ms` the publication time when available, and `received_ms` the local capture time. The aggregate fields `first_id` and `last_id` identify the underlying fill range when available. OKX aggregates include `trade_count` and identify the last fill in `id`. Binance uses a separate aggregate ID.
 
-- Trade `id` is a JSON integer for Binance and Hyperliquid and a string for every other exchange. Preserve strings exactly, including numeric-looking IDs, and use a 64-bit integer decoder for numeric IDs. HTX Spot uses `tradeId` and Bitget uses the execution ID `i`.
+- In live streams and cached snapshots, trade `id` is a JSON integer for Binance and Hyperliquid and a string for every other exchange. Preserve strings exactly, including numeric-looking IDs, and use a 64-bit integer decoder for numeric IDs. HTX Spot uses `tradeId` and Bitget uses the execution ID `i`. Bybit Spot archive exports and some MEXC Spot REST exports use null.
 - For Binance, the service tracks increasing IDs. For the other exchanges the writer checks a bounded history of up to 4,096 recent keys per stream using the pair `(trade_ms, id)`. It rebuilds that history from the open journal after a restart. Long replays or a restart after sealing can exceed this protection. Deduplicate across downloads using the stream identity, timestamp and native ID. Hyperliquid IDs are hashes and can decrease from one trade to the next.
 - Snapshot metadata includes the UTC boundaries, compressed bytes, row count, IDs of the first and last stored rows, remaining gaps, recovered row count and partial flag.
 
@@ -404,11 +617,20 @@ Prices and quantities retain decimal strings. OKX, Gate.io, HTX, KuCoin and MEXC
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `TICKACHE_BIND` | `127.0.0.1:8787` | HTTP listener |
-| `TICKACHE_DATA_DIR` | `./data` | Token, subscriptions, process lock, journals and snapshots |
+| `TICKACHE_DATA_DIR` | `./data` | Token, subscriptions, process lock, journals, snapshots and export queue |
 | `TICKACHE_WRITER_THREADS` | `0` | One dedicated disk thread per subscription. Set to `1`–`32` to share a fixed number of writer threads across subscriptions. |
 | `TICKACHE_ORIGINS` | Empty for the standalone binary | Additional exact browser origins separated by commas, without paths or trailing slashes. The supplied systemd unit includes `https://apex.tickache.defencore.com`. |
 | `TICKACHE_MAX_CACHE_BYTES` | `4294967296` (4 GiB) | Suspend capture when the combined cache reaches this many bytes. Set to `0` to disable. |
 | `TICKACHE_MIN_FREE_BYTES` | `1073741824` (1 GiB) | Suspend capture when free bytes on the data volume reach or fall below this reserve, or cannot be measured. Set to `0` to disable. |
+| `TICKACHE_HISTORY_SCRATCH_BYTES` | `1073741824` (1 GiB) | Positive byte limit shared by staged files, cached inputs, checkpoints and [history results](#queue-historical-exports). |
+| `TICKACHE_HISTORY_RAW_CACHE_BYTES` | `268435456` (256 MiB) | Cached source file budget, capped at one quarter of the scratch limit. Set to `0` to disable source caching. |
+| `TICKACHE_HISTORY_DOWNLOAD_BPS` | `4194304` (4 MiB/s) | Positive archive input rate in bytes per second. |
+| `TICKACHE_HISTORY_OUTPUT_BPS` | `8388608` (8 MiB/s) | Shared output rate for direct exports, prepared downloads and normalized copies in bytes per second. Minimum `16384`. |
+| `TICKACHE_HISTORY_CPU_PERCENT` | `40` | Target conversion duty cycle as a percentage of one core, from 1 to 100. |
+| `TICKACHE_HISTORY_WORKER` | `thread` | Set to `process` on Unix to decode and compress each archive in a separate child process. |
+| `TICKACHE_HISTORY_CGROUP` | `0` | Enable only with [Linux delegation and worker limits](docs/history-limits.md). |
+
+In `process` mode a short-lived worker decodes and validates one physical archive at a time. The recorder manages the network, disk budget, CPU pacing and gzip output. The child runs under the same user account and uses a lower scheduling priority when `/usr/bin/nice` is available. Allow for its memory and CPU in host sizing. The process figures in `GET /status` cover the recorder itself.
 
 Use an executable built for the VPS operating system and architecture. The included unit gives the process a private state directory, automatic recovery on failures and a 30-second systemd watchdog. It enables compact snapshots, indexed gzip journals and two shared writer threads. Override these choices in `/etc/apex-tickache.env` if your disk or CPU requires a different profile. Review [storage limits](#storage-limits) before upgrading an existing recorder. A cache already over either threshold can start suspended.
 
@@ -433,7 +655,7 @@ GitHub Pages hosts the static dashboard at [apex.tickache.defencore.com](https:/
 
 1. In [repository Pages settings](https://github.com/defencore/apex-tickache/settings/pages), select **GitHub Actions** under **Build and deployment**. Set **Custom domain** to `apex.tickache.defencore.com` and save. The workflow checks this setting against [web/CNAME](web/CNAME). GitHub Actions deployments require the domain to be configured in Pages settings.
 2. Verify the [custom domain](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site) and its DNS record. In the `defencore.com` zone the CNAME named `apex.tickache` should point directly to `defencore.github.io`. Enable **Enforce HTTPS** when the certificate is ready.
-3. Push to `main` or use **Actions → Deploy dashboard → Run workflow**. The [workflow](.github/workflows/pages.yml) runs on changes to `web/`, either diagram, the [packaging script](deploy/prepare-pages.sh) or the workflow itself. It publishes the dashboard, public schema reference, both editable diagrams and the domain file. Publishing requires no application token or exchange credentials. The local dashboard is embedded in the Rust binary. Rebuild and restart the recorder to update that copy.
+3. Push to `main` or use **Actions → Deploy dashboard → Run workflow**. The [workflow](.github/workflows/pages.yml) runs on changes to `web/`, `docs/*.drawio.png`, the [packaging script](deploy/prepare-pages.sh) or the workflow itself. It publishes the dashboard, both schema catalogs, four editable diagrams and the domain file. Publishing requires no application token or exchange credentials. The local dashboard is embedded in the Rust binary. Rebuild and restart the recorder to update that copy.
 4. Check the deployment in **Actions**, then open the HTTPS dashboard. To inspect the same package locally, run the following commands from the repository root.
 
 ```sh
@@ -441,6 +663,8 @@ preview="$(mktemp -d)/dashboard"
 bash deploy/prepare-pages.sh "$preview"
 ls -l "$preview"
 ```
+
+The embedded dashboard loads diagram images on demand. Its public assets use content-based ETags. On a reload the browser can revalidate an unchanged file with HTTP 304 and reuse its local copy. Authenticated API responses keep `Cache-Control: no-store`. Static hosting controls its own cache policy.
 
 #### Connect the API
 
@@ -553,7 +777,7 @@ The supplied systemd unit allows 120 seconds for startup. While restoration adva
 
 The default limits are 4 GiB for the combined logical cache and a 1 GiB free-space reserve on the data volume. Set each limit as whole bytes in the [service environment](#deploy-on-linux). Zero disables that limit independently. The service checks before starting capture and roughly every two seconds afterward. Allow room for rebuilding open archives at startup, queued writes, temporary files and repairs. Usage can exceed the thresholds between checks.
 
-When a limit trips, enabled streams enter `suspended`. The service drains their queues and syncs their journals. Downloads and normal retention continue. New and resumed subscriptions return HTTP 409. Existing enabled streams resume automatically once cache usage is at most 95% of the configured maximum and free space is at least 105% of the configured reserve, considering only enabled limits. Manually paused streams stay paused. A suspension can leave gaps beyond the available [trade recovery](#automatic-trade-recovery).
+When a limit trips, enabled streams enter `suspended`. The service drains their queues and syncs their journals. Snapshot downloads and normal retention continue. New history exports can fail if temporary space is insufficient. New and resumed subscriptions return HTTP 409. Existing enabled streams resume automatically once cache usage is at most 95% of the configured maximum and free space is at least 105% of the configured reserve, considering only enabled limits. Manually paused streams stay paused. A suspension can leave gaps beyond the available [trade recovery](#automatic-trade-recovery).
 
 Check **Service → Storage** or `GET /api/v1/status`. The `storage_pressure.reason` field distinguishes a full cache (`cache_limit`), low free space (`disk_reserve`) and an unavailable disk reading (`disk_unavailable`). For a full cache, wait for expiry or download needed snapshots before clearing data. For low free space, check `disk_free_bytes` on the data volume.
 
@@ -623,7 +847,9 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 node --check web/app.js
 node --check web/api.js
+node --check web/history.js
 node --check web/schemas.js
+python3 tests/check_diagrams.py
 
 # Live integration checks for Bitget, BingX, Gate.io, HTX, KuCoin and MEXC
 cargo test --release --locked --test service live_public_ -- --ignored --test-threads=6
@@ -634,6 +860,12 @@ cargo test --release --locked --test service live_depth_ -- --ignored --test-thr
 # Live exchange checks, including UTC rotation, previews and gzip downloads
 cargo test --release --locked --test service -- --include-ignored --test-threads=3
 
+# History checks against real trades, derivative samples, L2 and file exports
+cargo test --locked --bin apex-tickache -- --ignored --test-threads=1 live_recent_exports live_observation_history live_htx_l2_replays live_historical_export
+
+# Verify the export queue across midnight and download a sample of each public History option
+cargo test --release --locked --bin apex-tickache api::tests::history_ -- --ignored --nocapture --test-threads=1
+
 # Live API lifecycle checks and venue-specific history checks
 cargo test --release --locked --bin apex-tickache live_ -- --ignored --test-threads=1
 
@@ -642,6 +874,8 @@ cargo test --release --locked --bin apex-tickache simultaneous_window_seals -- -
 ```
 
 Offline tests use [recorded production data](tests/data/README.md). Network tests use temporary data directories and need access to the public endpoints. The service tests also bind private loopback listeners. The `live_public_` checks exercise standard feeds on both markets. The `live_depth_` checks cover selectable snapshots, L2 and best quotes, including a private recorder restart. Liquidation archives are checked only when events arrive. Replace `live_public_` with a single test name such as `live_public_gate` to isolate one exchange.
+
+`live_history_matrix` reads the server's source catalog and requests a real sample for each exchange, market, source and feed. It checks decoded records, timestamps, quantity units and L2 replay. It can download large exchange files even for a short sample. Run it separately from production capture. Passing this check confirms only the sampled pairs and intervals.
 
 A separate 78-second macOS arm64 check used a single release process with Zstd, compact snapshots and the default disk limits. The 12 subscriptions covered Binance, Bybit, Gate.io, HTX, KuCoin and MEXC, including L2 projections up to 500 levels. Across 43,315 records, local p99.9 was 0.330 ms overall and up to 1.257 ms per stream. Peak sampled process memory was 33.8 MiB and CPU was 4.03% of one logical core. All 39 readiness checks passed. Twelve closed downloads passed SHA-256 and row-count checks. This short run does not establish sustained VPS performance or exchange delivery latency.
 
@@ -657,4 +891,6 @@ Implement `model::Exchange` in `src/exchange/` and register it in `exchange::ada
 
 Declare feed capabilities with `feeds`. Implement `polls` for REST sources. The default `supports` method applies the market restrictions in `Feed::available_on`. Use `exchange_limit` for shared connection budgets and `stream_limit` for per-market, per-feed limits. The default ID policy treats IDs as opaque. Opt into `IdPolicy::Sequential` only for contiguous, increasing numeric IDs. For opaque IDs, implement `history_mode(market, feed)` and `history` only where the venue can return the same native trades in newest-first order.
 
-Use `common::Pairs` to exclude ambiguous names, `common::decimal` to expand scientific notation losslessly and `common::epoch_ms` or `common::deserialize_ms` on every exchange timestamp. Add exchange labels and market-specific notes in `web/app.js`, then add a production feed check in `tests/service.rs`. Update the coverage diagram and provide a field mapping and a matching pair of real public data examples for each new market feed in `web/schemas.json`. Remove participant identifiers and credentials. The schema reference test compares the examples against the active adapter catalog and the Rust archive types.
+Use `common::Pairs` to exclude ambiguous names, `common::decimal` to expand scientific notation losslessly and `common::epoch_ms` or `common::deserialize_ms` on every exchange timestamp. Add exchange labels and market-specific notes in `web/app.js`, then add a production feed check in `tests/service.rs`. Update the live coverage diagram and provide a field mapping and a matching pair of real public data examples for each new market feed in `web/schemas.json`. Remove participant identifiers and credentials. For each new History source, add a matching capture and mapping to `web/history-schemas.json` keyed by `exchange.market.feed.source`. The schema reference tests compare the examples against the active adapter catalogs and the Rust record types.
+
+Keep the draw.io cell IDs when editing the matrices. In [History sources](docs/history-coverage.drawio.png), each cell uses `exchange.market.feed` and displays `File`, `API`, `Both` or `–`. Run [the diagram check](tests/check_diagrams.py) with Python 3 to verify the embedded diagrams and compare their coverage with both catalogs. Reopen the PNGs in draw.io and check the rendered labels at dashboard width.

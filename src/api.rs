@@ -1,4 +1,10 @@
+mod assets;
+mod bootstrap;
+mod history;
+pub(crate) use history::queue::Queue as HistoryQueue;
+pub(crate) use history::worker_main;
 mod live;
+mod trades;
 
 use crate::{
     download,
@@ -34,6 +40,7 @@ pub enum Action {
 
 #[derive(Clone)]
 pub struct App {
+    pub(crate) history: Arc<HistoryQueue>,
     pub engine: Arc<Engine>,
     pub tokens: Arc<Tokens>,
     pub host: watch::Receiver<Host>,
@@ -112,6 +119,7 @@ async fn authenticate(State(app): State<App>, mut request: Request, next: Next) 
 }
 
 pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
+    app.history.start_cleanup(&app);
     let cors = CorsLayer::new()
         .allow_origin(origins)
         .allow_methods([Method::GET, Method::HEAD, Method::POST, Method::DELETE])
@@ -120,7 +128,15 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
             header::CONTENT_TYPE,
             header::IF_MATCH,
         ])
-        .expose_headers([header::CONTENT_DISPOSITION, header::ETAG])
+        .expose_headers([
+            header::CONTENT_DISPOSITION,
+            header::ETAG,
+            header::HeaderName::from_static("x-history-rows"),
+            header::HeaderName::from_static("x-history-first-ms"),
+            header::HeaderName::from_static("x-history-last-ms"),
+            header::HeaderName::from_static("x-window-start-ms"),
+            header::HeaderName::from_static("x-window-rows"),
+        ])
         .allow_private_network(true)
         .max_age(Duration::from_secs(300));
     let protected = Router::new()
@@ -131,10 +147,24 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
             }),
         )
         .route("/pairs", get(pairs))
+        .route("/history/sources", get(history::sources))
+        .route("/history/archives", get(history::archives))
+        .route("/history/download", get(history::download))
+        .route("/history/jobs", get(history::jobs::list).post(history::jobs::submit))
+        .route("/history/jobs/{id}", get(history::jobs::detail).delete(history::jobs::remove))
+        .route("/history/jobs/{id}/priority", post(history::jobs::priority))
+        .route("/history/jobs/{id}/download", get(history::delivery::download))
+        .route("/history/jobs/{id}/pause", post(history::jobs::pause))
+        .route("/history/jobs/{id}/resume", post(history::jobs::resume))
+        .route("/history/jobs/{id}/retry", post(history::jobs::retry))
         .route("/status", get(status))
         .route("/readiness", get(readiness))
         .route("/subscriptions", get(subscriptions).post(subscribe))
         .route("/subscriptions/{id}", delete(pause))
+        .route("/subscriptions/{id}/coverage", get(bootstrap::coverage))
+        .route("/subscriptions/{id}/bootstrap", get(bootstrap::bootstrap))
+        .route("/subscriptions/{id}/open", get(trades::open).head(trades::no_head))
+        .route("/subscriptions/{id}/replay", get(trades::replay).head(trades::no_head))
         .route("/subscriptions/{id}/live", get(live::connect))
         .route("/subscriptions/{id}/snapshots", get(list))
         .route("/subscriptions/{id}/snapshots/{start}", get(single))
@@ -161,18 +191,12 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn_with_state(app.clone(), authenticate));
     macro_rules! asset {
-        ($name:literal,$mime:literal) => {
-            get(|| async {
-                (
-                    [
-                        (header::CONTENT_TYPE, $mime),
-                        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-                        (header::X_FRAME_OPTIONS, "DENY"),
-                    ],
-                    include_bytes!(concat!("../", $name)).as_slice(),
-                )
-            })
-        };
+        ($name:literal,$mime:literal) => {{
+            static FILE: std::sync::LazyLock<assets::Asset> = std::sync::LazyLock::new(|| {
+                assets::Asset::new(include_bytes!(concat!("../", $name)), $mime)
+            });
+            FILE.route()
+        }};
     }
     Router::new()
         .nest("/api/v1", protected)
@@ -188,6 +212,10 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
             asset!("web/api.js", "text/javascript; charset=utf-8"),
         )
         .route(
+            "/history.js",
+            asset!("web/history.js", "text/javascript; charset=utf-8"),
+        )
+        .route(
             "/schemas.js",
             asset!("web/schemas.js", "text/javascript; charset=utf-8"),
         )
@@ -196,12 +224,24 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
             asset!("web/schemas.json", "application/json"),
         )
         .route(
+            "/history-schemas.json",
+            asset!("web/history-schemas.json", "application/json"),
+        )
+        .route(
             "/exchange-coverage.drawio.png",
             asset!("docs/exchange-coverage.drawio.png", "image/png"),
         )
         .route(
             "/service-flow.drawio.png",
             asset!("docs/service-flow.drawio.png", "image/png"),
+        )
+        .route(
+            "/history-coverage.drawio.png",
+            asset!("docs/history-coverage.drawio.png", "image/png"),
+        )
+        .route(
+            "/history-flow.drawio.png",
+            asset!("docs/history-flow.drawio.png", "image/png"),
         )
         .route(
             "/styles.css",
@@ -349,14 +389,22 @@ async fn selected<T>(
 struct SnapshotInfo {
     #[serde(flatten)]
     snapshot: Snapshot,
+    revision: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pending_checks: Option<usize>,
 }
 impl From<Snapshot> for SnapshotInfo {
     fn from(mut snapshot: Snapshot) -> Self {
+        use sha2::{Digest, Sha256};
+        // Hash the persisted metadata, including the gzip digest and any
+        // pending checks. Reconciliation can change only the metadata.
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, &snapshot).expect("serializable snapshot metadata");
+        let revision = format!("{:x}", hash.finalize());
         let count = std::mem::take(&mut snapshot.interruptions).len();
         Self {
             snapshot,
+            revision,
             pending_checks: (count > 0).then_some(count),
         }
     }

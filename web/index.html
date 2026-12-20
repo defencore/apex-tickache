@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="./styles.css">
   <script src="./app.js" defer></script>
   <script src="./api.js" defer></script>
+  <script src="./history.js" defer></script>
   <script src="./schemas.js" defer></script>
 </head>
 <body>
@@ -19,6 +20,7 @@
       <nav hidden aria-label="Main">
         <button data-view="streams" aria-current="page">Streams</button>
         <button data-view="snapshots">Snapshots</button>
+        <button data-view="history">History</button>
         <button data-view="service">Service</button>
         <button data-view="api">API</button>
         <button data-view="schemas">Data schemas</button>
@@ -84,6 +86,81 @@
           <div class="row"><button id="newer">Newer</button><button id="older">Older</button></div>
         </div>
       </section>
+      <section id="history" aria-label="History" hidden>
+        <div class="between toolbar">
+          <p>Export exchange history or saved recordings as NDJSON.gz.</p>
+          <div class="row">
+            <a class="schema-link" data-diagram href="./history-flow.drawio.png">Export flow</a>
+            <button class="link" id="history-schema">Data schemas</button>
+            <button class="link" id="history-cache">View cached snapshots</button>
+          </div>
+        </div>
+        <form class="panel" id="history-search" autocomplete="off" hidden>
+          <fieldset id="history-fields" aria-label="Historical data">
+            <div><label for="history-exchange">Exchange</label><select id="history-exchange" required></select></div>
+            <div><label for="history-market">Market</label><select id="history-market" required></select></div>
+            <div><label for="history-symbol">Trading pair</label>
+              <input id="history-symbol" required type="text" maxlength="80" spellcheck="false" list="history-pairs" placeholder="SOLUSDT">
+              <datalist id="history-pairs"></datalist>
+            </div>
+            <div><label for="history-feed">Data type</label><select id="history-feed" required></select></div>
+            <div><label for="history-source">Source</label><select id="history-source" required></select></div>
+            <div class="history-dates">
+              <div><label for="history-from">From (UTC)</label><input type="datetime-local" id="history-from" required step="0.001" min="2017-01-01T00:00"></div>
+              <div><label for="history-to">To (UTC, exclusive)</label><input type="datetime-local" id="history-to" required step="0.001" min="2017-01-01T00:00"></div>
+            </div>
+            <button id="history-submit" class="primary">Check availability</button>
+          </fieldset>
+          <div id="history-options" hidden>
+            <div><label for="history-priority">Priority</label><select id="history-priority"></select></div>
+            <div><label for="history-conversion">Archive conversion</label><select id="history-conversion"></select></div>
+            <p class="sub" id="history-mode"></p>
+            <button type="button" id="history-enqueue" hidden>Add to queue</button>
+          </div>
+          <p class="hint" id="history-note"></p>
+          <div class="row" id="history-direct" hidden>
+            <button type="button" class="link" id="history-direct-copy">Copy curl</button>
+            <span class="hint" id="history-direct-privacy"></span>
+          </div>
+        </form>
+        <div class="row" id="history-progress">
+          <p id="history-status" role="status"></p>
+          <button class="link" id="history-cancel" hidden>Cancel</button>
+        </div>
+        <section id="history-results" class="panel" aria-label="Available history" hidden>
+          <div class="between">
+            <div>
+              <h2 id="history-title"></h2>
+              <p id="history-summary" class="hint"></p>
+            </div>
+            <div class="row">
+              <button id="history-copy">Copy curl</button>
+              <button id="history-download" class="primary">Download NDJSON.gz</button>
+            </div>
+          </div>
+          <p id="history-info" class="hint"></p>
+          <p class="hint" id="history-privacy"></p>
+          <div id="history-files"></div>
+        </section>
+        <section id="history-queue" class="panel" aria-labelledby="history-queue-title">
+          <div class="history-queue-heading">
+            <div class="between">
+              <h2 id="history-queue-title">Export queue</h2>
+              <button class="link" id="history-refresh">Refresh</button>
+            </div>
+            <p class="hint" id="history-limits"></p>
+            <p class="caution" id="history-pressure" role="status" hidden></p>
+            <details>
+              <summary>Archive cache and retention</summary>
+              <p id="history-archive-cache" hidden></p>
+              <p id="history-retention"></p>
+            </details>
+            <p class="hint" id="history-queue-privacy" hidden></p>
+            <p class="failed" id="history-queue-error" role="alert"></p>
+          </div>
+          <div id="history-jobs"></div>
+        </section>
+      </section>
       <section id="service" aria-label="Service" hidden>
         <div class="panel monitoring">
           <h2>Resource usage</h2>
@@ -113,20 +190,37 @@
         </div>
       </section>
       <section id="schemas" aria-label="Data schemas" hidden>
-        <div class="panel schema-pickers">
-          <div><label for="schema-feed">Stream type</label><select id="schema-feed"></select></div>
-          <div><label for="schema-exchange">Exchange</label><select id="schema-exchange"></select></div>
-          <div><label for="schema-market">Market</label><select id="schema-market"></select></div>
-          <div class="schema-diagrams">
+        <div class="between schema-toolbar">
+          <div class="schema-modes" role="group" aria-label="Data source">
+            <button id="schema-live" aria-pressed="true">Live streams</button>
+            <button id="schema-history" aria-pressed="false">History</button>
+          </div>
+          <div class="row schema-diagrams" data-schema-diagrams="live">
             <a class="schema-link" data-diagram href="./service-flow.drawio.png">Data flow</a>
             <a class="schema-link" data-diagram href="./exchange-coverage.drawio.png">Exchange coverage</a>
           </div>
+          <div class="row schema-diagrams" data-schema-diagrams="history" hidden>
+            <a class="schema-link" data-diagram href="./history-flow.drawio.png">Export flow</a>
+            <a class="schema-link" data-diagram href="./history-coverage.drawio.png">History sources</a>
+          </div>
+        </div>
+        <div class="panel schema-pickers" hidden>
+          <div><label for="schema-feed">Stream type</label><select id="schema-feed"></select></div>
+          <div><label for="schema-exchange">Exchange</label><select id="schema-exchange"></select></div>
+          <div><label for="schema-market">Market</label><select id="schema-market"></select></div>
+          <div hidden><label for="schema-provider">Source</label><select id="schema-provider"></select></div>
         </div>
         <p id="schema-status" role="status" hidden></p>
         <div id="schema-content" hidden>
           <div class="between schema-caption">
             <p id="schema-capture" aria-live="polite"></p>
-            <button class="link" id="schema-definition" aria-expanded="false" aria-controls="schema-definition-panel">View JSON Schema</button>
+            <div class="row">
+              <select id="schema-example" aria-label="L2 example" hidden>
+                <option value="example">Initial snapshot</option>
+                <option value="delta">Next delta</option>
+              </select>
+              <button class="link" id="schema-definition" aria-expanded="false" aria-controls="schema-definition-panel">View JSON Schema</button>
+            </div>
           </div>
           <div class="panel schema-code" id="schema-definition-panel" hidden>
             <div class="between"><h2>Unified JSON Schema</h2><button data-copy="schema-spec">Copy schema</button></div>
@@ -139,7 +233,7 @@
               <pre id="schema-raw" tabindex="0" aria-labelledby="schema-source"></pre>
             </section>
             <section class="panel schema-code">
-              <div class="between"><h2>Unified record</h2><button data-copy="schema-row">Copy JSON</button></div>
+              <div class="between"><h2 id="schema-unified">Unified record</h2><button data-copy="schema-row">Copy JSON</button></div>
               <p id="schema-storage"></p>
               <pre id="schema-row" tabindex="0" aria-label="Stored JSON record"></pre>
             </section>
@@ -172,7 +266,9 @@
               <li>Send a token in the <code>Authorization: Bearer</code> header. Use <code>data/reader-token</code> for live data, downloads and monitoring. Admins use <code>data/token</code> and can issue a reader token in <strong>Service → Access tokens</strong>. Keep tokens out of URLs.</li>
               <li>Choose a request below. Use <strong>Send request</strong> to test a read here, or <strong>Copy curl</strong> and paste the command into Bash or zsh. The dashboard uses your connected session automatically.</li>
               <li>Choose <strong>Live records</strong> to follow new events. Supply the last processed cursor to resume. Use the snapshot list to check for closed or revised windows.</li>
+              <li>For trades, use <strong>Cold / warm start</strong> to inspect coverage, plan a backfill and read the open window. Binance streams also support replay after a trade ID.</li>
               <li>For a snapshot, start with <strong>List streams</strong>, select a stream in <strong>List snapshots</strong>, then use the window’s <code>start_ms</code> to preview or download it. Only closed windows are available.</li>
+              <li>For <strong>History</strong>, check <a data-diagram href="./history-coverage.drawio.png">History sources</a> and follow the <a data-diagram href="./history-flow.drawio.png">Export flow</a> for exchange data or saved recordings.</li>
             </ol>
             <p>For browser clients on another origin, add that origin to <code>TICKACHE_ORIGINS</code>. A 401 means the token is missing or invalid. Reconnect with the current token after a rotation. A 403 means the action requires admin access.</p>
           </details>
@@ -279,8 +375,10 @@
     <form id="period">
       <div class="between"><h2 id="range-title">Download snapshots</h2><button class="icon" type="button" data-close aria-label="Close">×</button></div>
       <p id="range-name"></p>
+      <label for="time-basis">Choose windows by</label>
+      <select id="time-basis"><option value="received_ms">Recorder window time</option><option value="source_ms">Exchange source time</option></select>
       <label for="from">From (UTC)</label><input id="from" type="datetime-local" required>
-      <label for="to">To (UTC)</label><input id="to" type="datetime-local" required>
+      <label for="to">To (UTC, exclusive)</label><input id="to" type="datetime-local" required>
       <p class="hint" id="size"></p>
       <div class="end"><button data-close type="button">Cancel</button><button class="primary">Download</button></div>
     </form>

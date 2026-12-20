@@ -89,7 +89,29 @@ pub(super) fn restore(
     }
     let result = (|| {
         let mut writer = Writer::from_file(File::create_new(&temp)?, dir, JOURNAL, true)?;
-        decode(dir, index, &mut writer, accept)?;
+        let len = index.get_ref().metadata()?.len();
+        let mut pending = Vec::with_capacity(MAX_BATCH);
+        decode(index, len, payload(dir)?, |batch| {
+            for line in batch.split_inclusive(|&b| b == b'\n') {
+                check_row(line)?;
+                accept(line)?;
+            }
+            // Small checkpoints share a Zstd block. Never split a row or
+            // copy a large book checkpoint into a second batch buffer.
+            if !pending.is_empty() && pending.len() + batch.len() > MAX_BATCH {
+                writer.append(&pending)?;
+                pending.clear();
+            }
+            if batch.len() >= MAX_BATCH {
+                writer.append(batch)?;
+            } else {
+                pending.extend_from_slice(batch);
+            }
+            Ok(())
+        })?;
+        if !pending.is_empty() {
+            writer.append(&pending)?;
+        }
         writer.sync()?;
         fs::rename(&temp, dir.join(JOURNAL))?;
         File::open(dir)?.sync_all()?;
@@ -121,19 +143,16 @@ fn payload(dir: &Path) -> Result<BufReader<File>> {
     found.context(Corrupt("Missing gzip payload"))
 }
 
-fn decode(
-    dir: &Path,
-    mut index: BufReader<File>,
-    writer: &mut Writer,
-    accept: &mut impl FnMut(&[u8]) -> Result<()>,
-) -> Result<()> {
-    let mut remaining = index.get_ref().metadata()?.len();
-    let mut archive = payload(dir)?;
+pub(super) fn decode(
+    mut index: impl Read,
+    mut remaining: u64,
+    mut archive: impl Read,
+    mut accept_batch: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<u64> {
     let mut deflate = Decompress::new(false);
     let mut compressed = Vec::new();
     let mut decoded = Vec::new();
     let mut key = Vec::new();
-    let mut pending = Vec::with_capacity(MAX_BATCH);
     let mut wrapped = Vec::new();
     let mut header = [0; HEADER];
     while remaining >= HEADER as u64 {
@@ -152,6 +171,7 @@ fn decode(
             Corrupt("Invalid gzip index lengths")
         );
         if remaining < extra as u64 {
+            remaining += HEADER as u64;
             break;
         }
         remaining -= extra as u64;
@@ -217,26 +237,9 @@ fn decode(
             );
             wrapped.as_slice()
         };
-        for line in batch.split_inclusive(|&b| b == b'\n') {
-            check_row(line)?;
-            accept(line)?;
-        }
-        // Small checkpoints share a Zstd block. Never split a row or
-        // copy a large book checkpoint into a second batch buffer.
-        if !pending.is_empty() && pending.len() + batch.len() > MAX_BATCH {
-            writer.append(&pending)?;
-            pending.clear();
-        }
-        if batch.len() >= MAX_BATCH {
-            writer.append(batch)?;
-        } else {
-            pending.extend_from_slice(batch);
-        }
-    }
-    if !pending.is_empty() {
-        writer.append(&pending)?;
+        accept_batch(batch)?;
     }
     // A short final index entry or gzip data without a corresponding entry
     // belongs to a batch whose append never completed.
-    Ok(())
+    Ok(remaining)
 }

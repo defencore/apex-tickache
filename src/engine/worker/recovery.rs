@@ -496,7 +496,7 @@ mod tests {
         assert_eq!(progress.next, fills[3].id.number().unwrap());
         service
             .tx
-            .send(Command::Tick(start + cfg.interval_ms()))
+            .send(Command::Tick(start + cfg.interval_ms(), Instant::now()))
             .await
             .unwrap();
         drop(service);

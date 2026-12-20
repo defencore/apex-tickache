@@ -17,16 +17,17 @@ function button(label, click, style = "") {
   node.onclick = click;
   return node;
 }
+function tableRow(columns, row) {
+  return element("tr", "", ...row.map((value, index) => {
+    const cell = element("td", "", value);
+    cell.dataset.label = columns[index];
+    return cell;
+  }));
+}
 function table(columns, rows, responsive = true) {
   const head = element("tr", "", ...columns.map(text => element("th", "", text)));
   const body = element("tbody");
-  for (const row of rows) {
-    body.append(element("tr", "", ...row.map((value, index) => {
-      const cell = element("td", "", value);
-      cell.dataset.label = columns[index];
-      return cell;
-    })));
-  }
+  for (const row of rows) body.append(tableRow(columns, row));
   return element("div", "scroll", element("table", responsive ? "responsive" : "", element("thead", "", head), body));
 }
 function empty(title, description) {
@@ -214,7 +215,7 @@ async function apiResponse(path, method = "GET", data, download = false, cancel)
   const headers = path === "/healthz" ? {} : { Authorization: "Bearer " + current.token };
   if (data) headers["Content-Type"] = "application/json";
   const discovery = path.startsWith("/pairs?") || (path === "/subscriptions" && method === "POST");
-  const timeoutMs = download ? 3600000 : discovery ? 65000 : 20000;
+  const timeoutMs = download ? 3600000 : path.startsWith("/history/archives?") ? 120000 : discovery ? 65000 : 20000;
   const signal = AbortSignal.any([current.abort.signal, AbortSignal.timeout(timeoutMs), cancel].filter(Boolean));
   try {
     return await fetch(apiUrl(path), {
@@ -287,6 +288,7 @@ $("#connect").onsubmit = async event => {
 function disconnect() {
   session?.abort.abort();
   apiGuide.reset();
+  historyGuide.reset();
   schemaGuide.reset();
   session = null;
   view = "streams";
@@ -316,8 +318,10 @@ function disconnect() {
   $("#token").focus();
 }
 $("#disconnect").onclick = disconnect;
-function switchView(next) {
+function switchView(next, schemaSelection) {
+  const historySchema = view === "history" && next === "schemas" ? historyGuide.schemaSelection() : null;
   if (view === "api" && next !== view) apiGuide.cancel();
+  if (view === "history" && next !== view) historyGuide.leave();
   view = next;
   for (const item of all("nav button")) {
     const active = next === item.dataset.view;
@@ -331,8 +335,9 @@ function switchView(next) {
   $("#page-title").textContent = $("nav button[aria-current]").textContent;
   $("#page-title").focus({preventScroll: true});
   if (view === "snapshots" && $("#problem").hidden) loadSnapshots();
+  if (view === "history") historyGuide.open();
   if (view === "api") apiGuide.open();
-  if (view === "schemas") schemaGuide.open();
+  if (view === "schemas") schemaGuide.open(schemaSelection ?? historySchema);
 }
 for (const node of all("nav button")) node.onclick = () => switchView(node.dataset.view);
 function showProblem(message) {
@@ -509,6 +514,7 @@ function render(status) {
   $("#source").value = selected;
   $("#source").disabled = !selected;
   if (view === "api") apiGuide.sync();
+  if (view === "history") historyGuide.sync();
 }
 
 function renderStreams() {
@@ -1305,11 +1311,16 @@ async function preview(s, file) {
   }
 }
 const iso = ms => new Date(ms).toISOString().slice(0, 16);
-const utc = field => Date.parse($(field).value + ":00Z");
+const utc = field => $(field).valueAsNumber;
 function updateRange() {
   const from = utc("#from");
   const to = utc("#to");
-  const files = snapshots.filter(f => f.end_ms > from && f.start_ms < to);
+  const bySource = $("#time-basis").value === "source_ms";
+  // Mirror Snapshot::source_overlap. Unknown times cannot exclude a window.
+  const indexed = f => f.source_rows === f.rows && f.source_min_ms != null && f.source_max_ms != null;
+  const files = snapshots.filter(f => bySource
+    ? !indexed(f) || (f.source_max_ms >= from && f.source_min_ms < to)
+    : f.end_ms > from && f.start_ms < to);
   const valid = from < to && files.length > 0;
   const size = files.reduce((total, item) => total + item.bytes, 0);
   const s = source();
@@ -1320,27 +1331,45 @@ function updateRange() {
   const pending = sum("pending_checks");
   if (pending) notes.push(counted(pending, "pending check"));
   $("#size").textContent = valid
-    ? [counted(files.length, "overlapping window"), bytes(size), "NDJSON.gz", ...notes].join(" · ") +
-      (files.some(f => f.partial) ? ". Includes partial windows." : "") +
+    ? [counted(files.length, "whole window"), bytes(size), "NDJSON.gz", ...notes].join(" · ") +
+      ". Filter individual rows after download." +
+      (bySource && files.some(f => !indexed(f)) ? " Includes windows with unknown source times." : "") +
+      (files.some(f => f.partial) ? " Includes partial windows." : "") +
       (!window.showSaveFilePicker ? " Your browser buffers the file in memory." : "")
     : "Select a time range that includes at least one closed snapshot.";
   $("#range .primary").disabled = !valid;
 }
 $("#download").onclick = () => {
   $("#range-name").textContent = streamName(source());
+  $("#time-basis").value = "received_ms";
   $("#from").value = iso(snapshots.at(-1).start_ms);
   $("#to").value = iso(snapshots[0].end_ms);
   updateRange();
   $("#range").showModal();
 };
-$("#from").oninput = $("#to").oninput = updateRange;
+$("#from").oninput = $("#to").oninput = $("#time-basis").oninput = updateRange;
 $("#period").onsubmit = event => {
   event.preventDefault();
-  download(source(), utc("#from"), utc("#to"), false);
+  download(source(), utc("#from"), utc("#to"), false, $("#time-basis").value);
 };
-async function download(s, from, to, single) {
-  const path = streamPath(s) + (single ? "/snapshots/" + from : "/download?from_ms=" + from + "&to_ms=" + to);
-  const name = [s.id, from, to].join("-") + ".ndjson.gz";
+async function saveBody(body, target, name, signal) {
+  if (target) {
+    await body.pipeTo(await target.createWritable(), {signal});
+  } else {
+    const link = document.createElement("a");
+    const blob = await new Response(body).blob();
+    signal.throwIfAborted();
+    link.href = URL.createObjectURL(blob);
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  }
+}
+async function download(s, from, to, single, basis = "received_ms") {
+  const bySource = basis === "source_ms";
+  const suffix = bySource ? "&time_basis=source_ms" : "";
+  const path = streamPath(s) + (single ? "/snapshots/" + from : "/download?from_ms=" + from + "&to_ms=" + to + suffix);
+  const name = [s.id + (bySource ? "-source" : ""), from, to].join("-") + ".ndjson.gz";
   const current = session;
   try {
     const target = window.showSaveFilePicker && await window.showSaveFilePicker({suggestedName: name});
@@ -1348,15 +1377,7 @@ async function download(s, from, to, single) {
     dismiss($("#range"));
     showNotice("Downloading " + s.symbol + "…");
     const body = await request(path, "GET", undefined, true);
-    if (target) {
-      await body.pipeTo(await target.createWritable());
-    } else {
-      const link = document.createElement("a");
-      link.href = URL.createObjectURL(await new Response(body).blob());
-      link.download = name;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
-    }
+    await saveBody(body, target, name, current.abort.signal);
     showNotice("Download ready · " + name);
   } catch (e) {
     if (e.name === "AbortError" || current !== session) return;

@@ -1,7 +1,8 @@
 mod allocation;
 mod book;
-mod depth;
+pub(crate) mod depth;
 pub(crate) use book::BookFault;
+mod history;
 pub(crate) mod live;
 mod pressure;
 mod worker;
@@ -66,6 +67,7 @@ pub struct Engine {
     workers: Mutex<Workers>,
     writers: Writers,
     pressure: Pressure,
+    history_governor: std::sync::Mutex<history::Governor>,
     busy_since: std::sync::Mutex<Option<Instant>>,
     pub latency: Arc<Latency>,
 }
@@ -89,6 +91,7 @@ impl Engine {
             workers: Mutex::new(Workers::new()),
             writers: Writers::configured()?,
             pressure,
+            history_governor: std::sync::Mutex::default(),
             busy_since: std::sync::Mutex::new(None),
             latency: Arc::new(Latency::default()),
         };
@@ -143,6 +146,10 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn history_adapter(&self, exchange: &str) -> Option<&dyn Exchange> {
+        self.adapters.get(exchange).map(Arc::as_ref)
     }
 
     pub fn exchanges(&self) -> Vec<&str> {
@@ -293,6 +300,45 @@ impl Engine {
         let workers = self.workers.lock().await;
         let worker = workers.get(id).ok_or(Error::Missing)?;
         Ok((worker.config.feed, worker.reader(after)?))
+    }
+
+    pub(crate) async fn stream_config(&self, id: &str) -> Result<Subscription, Error> {
+        let workers = self.workers.lock().await;
+        Ok(workers.get(id).ok_or(Error::Missing)?.config.clone())
+    }
+
+    pub(crate) async fn open_trades(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::storage::OpenTrades>, Error> {
+        let reply = {
+            let workers = self.workers.lock().await;
+            workers.get(id).ok_or(Error::Missing)?.open_trades()?
+        };
+        reply
+            .await
+            .map_err(|_| Error::Conflict("Writer unavailable"))?
+            .map_err(Error::from)
+    }
+
+    pub(crate) async fn replay_snapshots(
+        &self,
+        id: &str,
+        to: u64,
+        after_id: u64,
+        limit: usize,
+    ) -> Result<(PathBuf, Vec<Snapshot>), Error> {
+        let workers = self.workers.lock().await;
+        let worker = workers.get(id).ok_or(Error::Missing)?;
+        if worker.config.exchange != "binance" || !worker.config.feed.is_trade() {
+            return Err(Error::Invalid(
+                "ID replay requires Binance trades or agg_trades".into(),
+            ));
+        }
+        Ok((
+            self.root.join("streams").join(id),
+            worker.replay_snapshots(to, after_id, limit),
+        ))
     }
 
     pub async fn snapshots<T>(

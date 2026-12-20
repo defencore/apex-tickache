@@ -10,12 +10,52 @@ const schemaGuide = (() => {
   const content = $("#schema-content");
   const definition = $("#schema-definition");
   const panel = $("#schema-definition-panel");
+  const spec = $("#schema-spec");
   const filter = $("#schema-filter");
   const types = ["trades", "agg_trades", "order_book", "order_book_l2", "book_ticker", "liquidations", "open_interest", "mark_price"];
-  let catalog;
-  let pending;
-  let initialized = false;
+  const provider = $("#schema-provider");
+  const examplePicker = $("#schema-example");
+  const pickers = $(".schema-pickers");
+  const catalogs = new Map();
+  const modes = {live: $("#schema-live"), history: $("#schema-history")};
+  let mode = "live";
+  let entries = [];
   let saved = {};
+  let revision = 0;
+
+  function reference(file, recorded) {
+    if (!catalogs.has(file)) {
+      const load = fetch("./" + file, {credentials: "omit"}).then(response => {
+        if (!response.ok) throw new Error("Schema file unavailable");
+        return response.json();
+      }).then(catalog => {
+        if (!recorded) return Object.entries(catalog).map(([key, data]) => {
+          const [exchange, market, feed, source] = key.split(".");
+          return {exchange, market, feed, source, data};
+        });
+        // Recorder downloads contain the same rows as closed live windows.
+        return Object.entries(catalog).flatMap(([exchange, streams]) =>
+          Object.entries(streams).map(([key, data]) => {
+            const [market, feed] = key.split(".");
+            return {exchange, market, feed, source: "recorded", data};
+          }));
+      }).catch(error => {
+        catalogs.delete(file);
+        throw error;
+      });
+      catalogs.set(file, load);
+    }
+    return catalogs.get(file);
+  }
+
+  async function sources(scope) {
+    const recorded = reference("schemas.json", true);
+    if (scope === "live") return recorded;
+    const [live, historical] = await Promise.all([
+      recorded, reference("history-schemas.json", false),
+    ]);
+    return historical.concat(live);
+  }
 
   const timestamp = {type: "integer", minimum: 0};
   const nullableInteger = {...timestamp, type: ["integer", "null"]};
@@ -30,34 +70,41 @@ const schemaGuide = (() => {
   const choices = (...values) => ({type: "string", enum: values});
 
   // Each entry defines both the field reference and the copyable JSON Schema.
-  function fields(type) {
+  function fields(type, historical) {
     const trade = isTradeFeed(type);
     const aggregate = type === "agg_trades";
     const times = {
       event_ms: [nullableInteger, "Publication time when separately reported."],
-      received_ms: [timestamp, "Local receipt time. For restored trades this is the history fetch or replay time."],
+      received_ms: [timestamp, historical
+        ? "UTC time when Tickache obtained the source data. Cached exports keep the original retrieval time."
+        : "Local receipt time. For restored trades this is the history fetch or replay time."],
     };
     if (trade) return {
-      id: [tradeId, aggregate ? "Aggregate ID or last fill ID. Preserve the original type." : "Exchange trade ID. Identify a fill by stream, trade_ms and id."],
+      id: historical
+        ? [{...tradeId, type: ["integer", "string", "null"]}, "Native trade or aggregate ID. Some historical sources provide no ID. Preserve strings and large integers exactly."]
+        : [tradeId, aggregate ? "Aggregate ID or last fill ID. Preserve the original type." : "Exchange trade ID. Identify a fill by stream, trade_ms and id."],
       price: [decimal, "Execution price."],
       quantity: [decimal, "Executed size in the base asset unless a unit is specified."],
       quantity_unit: [choices("contracts"), "Contract count when present."],
       ...(aggregate ? {
         trade_count: [{type: "integer", minimum: 1}, "Number of fills reported in the aggregate."],
-      } : {
+      } : {}),
+      ...(!aggregate || historical ? {
         quote_quantity: [decimal, "Exchange-reported value in the quote asset."],
         is_rpi_trade: [{type: "boolean"}, "Retail Price Improvement flag."],
-      }),
+      } : {}),
       buyer_maker: [{type: "boolean"}, "True when the buyer supplied liquidity."],
       trade_ms: [timestamp, "Execution time at the exchange."],
       ...times,
       first_id: [nullableInteger, "First underlying fill ID, or null."],
       last_id: [nullableInteger, "Last underlying fill ID, or null."],
-      recovered: [{type: "boolean", const: true}, "Present only on restored trades."],
+      ...(!historical ? {recovered: [{type: "boolean", const: true}, "Present only on restored trades."]} : {}),
     };
     const observation = {
       id: [{...tradeId, type: ["integer", "string", "null"]}, "Native update ID or sequence when available."],
-      source_ms: [nullableInteger, "Source time for this observation, or null when unavailable."],
+      source_ms: historical
+        ? [timestamp, "Exchange time used to select this observation in the export interval."]
+        : [nullableInteger, "Source time for this observation, or null when unavailable."],
       ...times,
       feed: [{type: "string", const: type}, "Observation type stored in each row."],
     };
@@ -120,7 +167,7 @@ const schemaGuide = (() => {
     }
     tokens.append(text.slice(start));
     target.replaceChildren(tokens);
-    target.scrollTop = 0;
+    target.scrollTo(0, 0);
   }
 
   function capturedValue(value) {
@@ -134,28 +181,25 @@ const schemaGuide = (() => {
     const query = filter.value.trim().toLowerCase();
     let visible = 0;
     for (const row of all("#schema-table tbody tr")) {
-      row.hidden = !Array.from(row.cells).some(cell => cell.textContent.toLowerCase().includes(query));
+      row.hidden = !!query && !Array.from(row.cells).some(cell => cell.textContent.toLowerCase().includes(query));
       if (!row.hidden) visible++;
     }
     $("#schema-empty").hidden = visible > 0;
   }
   filter.oninput = filterFields;
 
-  function renderFields(source) {
+  // Changing venues or moving from a snapshot to a delta only changes the
+  // mapping and values. Keep one schema for the current feed and export type.
+  let currentSchema;
+  function schemaFor(historical) {
+    if (currentSchema?.feed === feed.value && currentSchema.historical === historical) return currentSchema;
     const schema = {
       $schema: "https://json-schema.org/draft/2020-12/schema",
-      title: "APEX Tickache · " + feedName(feed.value),
+      title: "APEX Tickache · " + (historical ? "History · " : "") + feedName(feed.value),
       type: "object",
       additionalProperties: false,
       properties: {},
       required: [],
-    };
-    const mappings = {
-      ...source.fields,
-      received_ms: "Recorder clock",
-      feed: JSON.stringify(feed.value),
-      recovered: exchange.value === "bingx" || (exchange.value === "mexc" && market.value === "spot") ||
-        (exchange.value === "okx" && feed.value === "agg_trades") ? "Omitted" : "Recorder recovery status",
     };
     if (feed.value === "order_book_l2") {
       const side = {minItems: 1, maxItems: 500};
@@ -166,34 +210,66 @@ const schemaGuide = (() => {
         {properties: {kind: {const: "delta"}, book_mode: false, reason: false, gap: false}},
       ];
     }
-    const rows = [];
-    const captured = source.example ? JSON.parse(source.example.row) : {};
-    for (const [key, [rule, description]] of Object.entries(fields(feed.value))) {
+    for (const [key, [rule, description]] of Object.entries(fields(feed.value, historical))) {
       const required = !optional.has(key) && !(key === "quantity_unit" && isTradeFeed(feed.value));
       if (required) schema.required.push(key);
       schema.properties[key] = {...rule, description};
+    }
+    const text = JSON.stringify(schema, null, 2);
+    if (panel.hidden) spec.textContent = text;
+    else renderJSON(spec, text);
+    currentSchema = {feed: feed.value, historical, schema};
+    return currentSchema;
+  }
+
+  function renderFields(source, historical, captured) {
+    const {schema} = schemaFor(historical);
+    const mappings = {
+      ...source.fields,
+      received_ms: source.fields.received_ms ?? (historical ? "Local retrieval time" : "Recorder clock"),
+      feed: JSON.stringify(feed.value),
+      recovered: exchange.value === "bingx" || (exchange.value === "mexc" && market.value === "spot") ||
+        (exchange.value === "okx" && feed.value === "agg_trades") ? "Omitted" : "Recorder recovery status",
+    };
+    const rows = [];
+    for (const [key, rule] of Object.entries(schema.properties)) {
+      const required = schema.required.includes(key);
       const type = Array.isArray(rule.type) ? rule.type.join(" | ") : rule.type;
       const field = element("div", "", element("code", "", key));
       field.append(element("span", "sub", type + (required ? "" : " · Optional")));
-      rows.push([element("code", "", mappings[key] ?? "Omitted"), field, capturedValue(captured[key]), description]);
+      rows.push([element("code", "", mappings[key] ?? "Omitted"), field, capturedValue(captured[key]), rule.description]);
     }
-    renderJSON($("#schema-spec"), JSON.stringify(schema, null, 2));
-    $("#schema-table").replaceChildren(table(["Exchange field or rule", "Stored field", "Captured value", "Meaning"], rows));
+    $("#schema-table").replaceChildren(table(["Exchange field or rule", historical ? "Export field" : "Stored field", "Captured value", "Meaning"], rows));
     filterFields();
   }
 
-  function render() {
-    const source = catalog[exchange.value][market.value + "." + feed.value];
-    const example = source.example;
+  function render(event) {
+    const selected = entries.find(entry => entry.exchange === exchange.value && entry.market === market.value
+      && entry.feed === feed.value && entry.source === provider.value);
+    const source = selected.data;
+    examplePicker.hidden = !source.delta;
+    if (event?.target !== examplePicker) examplePicker.value = "example";
+    const example = source[examplePicker.value];
+    const captured = example ? JSON.parse(example.row) : {};
+    const historical = selected.source !== "recorded";
+    const archived = selected.source === "archive";
+    const csv = source.transport === "CSV";
     const type = isTradeFeed(feed.value) ? "Trade" : "Observation";
     $("#schema-storage").textContent = type + " · Schema v" + (isTradeFeed(feed.value) ? 1 : 2) + " · One line per record in NDJSON.gz";
     const combined = source.envelope === "combined";
-    $("#schema-source").textContent = combined ? "Original payload" : "Original message";
+    $("#schema-source").textContent = archived ? "Original archive row" : historical ? "Original REST item"
+      : combined ? "Original payload" : "Original message";
+    $("#schema-unified").textContent = mode === "history" ? "Unified export record" : "Unified record";
+    $('[data-copy="schema-raw"]').textContent = csv ? "Copy CSV" : "Copy JSON";
     $("#schema-channel").textContent = (combined ? "Combined WebSocket" : source.transport) + " · " + source.channel;
     const item = $("#schema-item");
     const code = text => element("code", "", text);
     item.replaceChildren();
-    if (combined) {
+    if (archived) {
+      item.textContent = source.item;
+    } else if (historical) {
+      item.append("The original item comes from ", code(source.item), " in the REST response. Field paths are relative to the displayed item.");
+    } else if (combined) {
       item.append("In a combined Binance message, ", code("stream"), " identifies the channel and ",
         code("data"), " holds the payload shown above. The mapping starts at ", code("$"), " = ", code("data"), ".");
       if (source.item !== "$") item.append(" Unprefixed fields are relative to ", code("data." + source.item), ".");
@@ -203,15 +279,23 @@ const schemaGuide = (() => {
       item.append("Fields are relative to ", code(source.item), ". ", code("$"), " is the message root and ",
         code("[]"), " marks an array element.");
     }
-    $("#schema-note").textContent = [source.note, example?.note].filter(Boolean).join(" ");
+    const recording = mode === "history" && !historical
+      ? "Recorder exports contain whole closed windows. The original message and recorded row follow the live stream schema." : "";
+    $("#schema-note").textContent = [recording, source.note, example?.note].filter(Boolean).join(" ");
+    const time = historical ? "Exchange time " + preciseStamp(captured.trade_ms ?? captured.source_ms)
+      : "Captured " + preciseStamp(example?.received_ms);
     $("#schema-capture").textContent = example
-      ? exchangeName(exchange.value) + " · " + example.symbol + " · Captured " + preciseStamp(example.received_ms) + " UTC"
+      ? exchangeName(exchange.value) + " · " + example.symbol + " · " + time + " UTC"
       : "No matching event was captured. The field mapping below describes this feed.";
     $(".schema-samples").hidden = !example;
     renderJSON($("#schema-row"), example?.row ?? "");
-    renderJSON($("#schema-raw"), example?.original ?? "");
-    renderFields(source);
-    saved = {exchange: exchange.value, feed: feed.value, market: market.value};
+    if (csv) {
+      $("#schema-raw").textContent = example.original;
+      $("#schema-raw").scrollTo(0, 0);
+    }
+    else renderJSON($("#schema-raw"), example?.original ?? "");
+    renderFields(source, historical, captured);
+    saved = {exchange: exchange.value, feed: feed.value, market: market.value, source: provider.value};
   }
 
   function select(picker, keys, label, preferred) {
@@ -220,60 +304,80 @@ const schemaGuide = (() => {
     picker.disabled = keys.length < 2;
   }
 
-  function changeMarketOptions() {
-    const markets = ["spot", "futures"].filter(name => catalog[exchange.value][name + "." + feed.value]);
-    select(market, markets, name => name === "spot" ? "Spot" : "Futures · " + marketName(exchange.value, name).replace(/ Futures$/, ""), saved.market);
+  function changeSourceOptions() {
+    const options = entries.filter(s => s.exchange === exchange.value && s.market === market.value && s.feed === feed.value);
+    select(provider, options.map(s => s.source), source => historyGuide.sourceName({source}), saved.source);
     render();
   }
 
+  function changeMarketOptions() {
+    const markets = ["spot", "futures"].filter(name =>
+      entries.some(s => s.market === name && s.exchange === exchange.value && s.feed === feed.value));
+    select(market, markets, name => name === "spot" ? "Spot" : "Futures · " + marketName(exchange.value, name).replace(/ Futures$/, ""), saved.market);
+    changeSourceOptions();
+  }
+
   function changeExchangeOptions() {
-    const venues = Object.keys(catalog).filter(name => Object.keys(catalog[name]).some(key => key.endsWith("." + feed.value)));
-    select(exchange, venues, exchangeName, saved.exchange);
+    const venues = new Set(entries.filter(s => s.feed === feed.value).map(s => s.exchange));
+    select(exchange, Array.from(venues).sort(), exchangeName, saved.exchange);
     changeMarketOptions();
   }
 
-  async function open() {
-    if (initialized) return;
+  async function open(selection) {
+    if (!selection && !content.hidden) return;
+    const version = ++revision;
+    mode = selection?.mode ?? mode;
+    for (const node of all("[data-schema-diagrams]")) node.hidden = node.dataset.schemaDiagrams !== mode;
+    for (const [key, node] of Object.entries(modes)) node.setAttribute("aria-pressed", String(mode === key));
+    pickers.hidden = content.hidden = true;
     status.hidden = false;
     status.textContent = "Loading schemas…";
+    filter.value = "";
+    toggle(false);
     try {
-      if (!catalog) {
-        pending ??= fetch("./schemas.json", {credentials: "omit"}).then(response => {
-          if (!response.ok) throw new Error("Schema file unavailable");
-          return response.json();
-        });
-        catalog = await pending;
-      }
-      if (view !== "schemas") return;
+      const options = await sources(mode);
+      if (version !== revision || view !== "schemas") return;
+      entries = options;
       const active = streams.find(stream => stream.id === selected);
-      saved = active ?? {exchange: "binance", market: "spot", feed: "trades"};
-      const present = new Set(Object.values(catalog).flatMap(sources => Object.keys(sources).map(key => key.split(".")[1])));
+      saved = selection ?? (saved.feed ? saved : active ?? {});
+      const present = new Set(entries.map(s => s.feed));
       select(feed, types.filter(type => present.has(type)), feedName, saved.feed);
+      provider.parentElement.hidden = mode !== "history";
       changeExchangeOptions();
-      initialized = true;
-      content.hidden = false;
+      pickers.hidden = content.hidden = false;
       status.hidden = true;
     } catch {
-      pending = null;
-      status.replaceChildren("Could not load the schema reference. ", button("Retry", open, "link"));
+      if (version !== revision || view !== "schemas") return;
+      status.replaceChildren("Could not load the schema reference. ", button("Retry", () => open(selection), "link"));
     }
   }
 
-  function toggle(spec) {
-    panel.hidden = !spec;
-    definition.textContent = spec ? "Hide JSON Schema" : "View JSON Schema";
-    definition.setAttribute("aria-expanded", String(spec));
+  for (const [scope, node] of Object.entries(modes)) {
+    node.onclick = () => {
+      if (mode === scope) return;
+      if (!session) window.history.replaceState(null, "", scope === "history" ? "#schemas/history" : "#schemas");
+      open({...saved, mode: scope, source: undefined});
+    };
+  }
+
+  function toggle(show) {
+    panel.hidden = !show;
+    if (show && !spec.childElementCount) renderJSON(spec, spec.textContent);
+    definition.textContent = show ? "Hide JSON Schema" : "View JSON Schema";
+    definition.setAttribute("aria-expanded", String(show));
   }
   definition.onclick = () => toggle(panel.hidden);
   feed.onchange = changeExchangeOptions;
   exchange.onchange = changeMarketOptions;
-  market.onchange = render;
+  market.onchange = changeSourceOptions;
+  provider.onchange = render;
+  examplePicker.onchange = render;
   for (const control of all("#schemas [data-copy]")) {
     control.onclick = async () => {
       const target = document.getElementById(control.dataset.copy);
       try {
         await navigator.clipboard.writeText(target.textContent);
-        showNotice(target.id === "schema-spec" ? "JSON Schema copied." : "JSON copied.");
+        showNotice(target.id === "schema-spec" ? "JSON Schema copied." : target.id === "schema-raw" && control.textContent === "Copy CSV" ? "CSV copied." : "JSON copied.");
       } catch {
         window.getSelection().selectAllChildren(target);
         showNotice("Text selected. Use your browser’s Copy command.");
@@ -282,9 +386,11 @@ const schemaGuide = (() => {
   }
 
   function reset() {
-    initialized = false;
+    ++revision;
+    mode = "live";
+    saved = {};
     filter.value = "";
-    content.hidden = true;
+    pickers.hidden = content.hidden = true;
     toggle(false);
   }
   return {open, reset};
@@ -318,10 +424,10 @@ for (const link of all("[data-diagram]")) {
 // The same reference works on Pages and on the local service before sign-in.
 function schemaRoute() {
   if (session) return;
-  if (location.hash === "#schemas") {
+  if (["#schemas", "#schemas/history"].includes(location.hash)) {
     $("#gateway").hidden = true;
     $("#dashboard").hidden = false;
-    switchView("schemas");
+    switchView("schemas", {mode: location.hash === "#schemas/history" ? "history" : "live"});
   } else if (view === "schemas") {
     disconnect();
   }

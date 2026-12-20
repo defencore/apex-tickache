@@ -63,3 +63,15 @@ fn if_match_requires_an_exact_strong_tag_or_wildcard() -> anyhow::Result<()> {
     assert!(!matches_revision(&headers, None));
     Ok(())
 }
+
+#[test]
+fn revision_tracks_metadata_without_changing_the_archive_etag() -> anyhow::Result<()> {
+    let mut window = sealed_windows()?.remove(0);
+    let first = SnapshotInfo::from(window.clone());
+    assert_eq!(first.revision, SnapshotInfo::from(window.clone()).revision);
+    window.partial = !window.partial;
+    let changed = SnapshotInfo::from(window);
+    assert_ne!(first.revision, changed.revision);
+    assert_eq!(first.snapshot.sha256, changed.snapshot.sha256);
+    Ok(())
+}

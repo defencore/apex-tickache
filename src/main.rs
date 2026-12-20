@@ -62,6 +62,7 @@ async fn run(root: PathBuf, bind: SocketAddr, restarting: bool) -> Result<Action
         .context("Cannot bind API listener")?;
     let bound = listener.local_addr()?;
     let origins = origins(bound)?;
+    let history = api::HistoryQueue::open(&root)?;
     let tokens = Arc::new(files::Tokens::load(&root)?);
     let adapters = exchange::adapters()?;
     let stop = tokio_util::sync::CancellationToken::new();
@@ -71,6 +72,7 @@ async fn run(root: PathBuf, bind: SocketAddr, restarting: bool) -> Result<Action
     let jobs = TaskTracker::new();
     let router = api::router(
         App {
+            history,
             engine: engine.clone(),
             tokens,
             control,
@@ -111,6 +113,9 @@ async fn run(root: PathBuf, bind: SocketAddr, restarting: bool) -> Result<Action
 }
 
 fn main() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--history-worker")) {
+        return api::worker_main();
+    }
     tracing_subscriber::fmt()
         .with_target(false)
         .with_ansi(false)

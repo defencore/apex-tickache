@@ -32,6 +32,61 @@ impl Record {
         }
     }
 
+    pub(crate) fn source_ms(&self) -> Option<u64> {
+        match self {
+            Self::Trade(t) => Some(t.trade_ms),
+            Self::Observation(o) => o.source_ms,
+        }
+    }
+
+    /// Reject incompatible history rows before they enter a public export.
+    /// Some exchanges have no usable execution ID in their historical files.
+    pub(crate) fn validate_history(&self, feed: Feed) -> Result<()> {
+        let millis = |ms: u64| (1_230_768_000_000..4_102_444_800_000).contains(&ms);
+        ensure!(
+            self.source_ms().is_some_and(millis) && millis(self.received_ms()),
+            "Invalid historical timestamp"
+        );
+        match self {
+            Self::Observation(o) => {
+                ensure!(
+                    o.event_ms.is_none_or(millis),
+                    "Invalid publication timestamp"
+                );
+                o.validate(feed)
+            }
+            Self::Trade(t) => {
+                ensure!(
+                    feed.is_trade() && !t.recovered && t.event_ms.is_none_or(millis),
+                    "Invalid historical trade"
+                );
+                if let TradeId::Text(id) = &t.id {
+                    ensure!(!id.is_empty() && id.len() <= 128, "Invalid execution ID");
+                }
+                ensure!(
+                    matches!(t.quantity_unit.as_deref(), None | Some("contracts")),
+                    "Invalid trade quantity unit"
+                );
+                ensure!(
+                    t.trade_count
+                        .is_none_or(|n| feed == Feed::AggTrades && n > 0),
+                    "Invalid trade count"
+                );
+                match (t.first_id, t.last_id) {
+                    (None, None) => (),
+                    (Some(first), Some(last)) if feed == Feed::AggTrades && first <= last => (),
+                    _ => anyhow::bail!("Invalid aggregate ID range"),
+                }
+                check_amount(&t.price)?;
+                check_amount(&t.quantity)?;
+                if let Some(quote) = &t.quote_quantity {
+                    check_amount(quote)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub fn received_ms(&self) -> u64 {
         match self {
             Self::Trade(t) => t.received_ms,

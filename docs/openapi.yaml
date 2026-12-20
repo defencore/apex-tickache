@@ -1,13 +1,14 @@
 openapi: 3.1.0
 info:
   title: APEX Tickache
-  version: 1.7.0
+  version: 1.9.0
   description: |
     The service generates the admin bearer token in the token file on first
     start. An admin can issue a separate reader token in the reader-token file.
     Both files live in the data directory. Send one token in the Authorization
-    header for all /api/v1 operations. A reader can use GET and HEAD, including
-    the live endpoint, across all streams. Only an admin can use POST or DELETE.
+    header for all /api/v1 operations. A reader can use GET across all streams
+    and history routes. Only an admin can use POST, DELETE or high priority
+    for a direct history export.
     Rotating or revoking a token disconnects live readers using that token.
     GET /api/v1/status reports the authenticated role. Use HTTPS
     outside loopback. Authenticated responses carry Cache-Control no-store.
@@ -18,10 +19,18 @@ info:
     (received_ms). Trade recovery can add fills to a closed window while
     preserving their actual history receipt time. Only closed,
     non-empty windows are published. Retention preserves whole windows
-    overlapping the cutoff. For an exact time range, filter downloaded rows
-    by the timestamp you need. The live endpoint streams provisional records
-    and snapshot notices as newline-delimited JSON. Downstream consumers
-    must copy retained windows to their own storage before expiration.
+    overlapping the cutoff. For an exact time range, filter snapshot rows
+    by the timestamp you need. History exports filter trades by trade_ms
+    and other observations by source_ms on the server. Query /api/v1/history/sources
+    for the supported combinations of exchange, market, feed and data source.
+    Open /#schemas/history on the dashboard without a token to compare a
+    public exchange row with its normalized export and copy the JSON Schema.
+    For a cold start, buffer /live events before calling /bootstrap on the
+    trade subscription. Merge history, sealed snapshots and /open rows
+    with those events. Deduplicate overlaps and apply the requested interval
+    to trade_ms. For a warm start on Binance, /replay resumes after the
+    last committed trade or aggregate ID. A /live cursor is a separate,
+    short-lived event position. Copy retained windows before expiration.
 servers:
   - url: http://127.0.0.1:8787
     description: Default local listener
@@ -132,6 +141,406 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '502': {$ref: '#/components/responses/DiscoveryFailed'}
+  /api/v1/history/sources:
+    get:
+      operationId: listHistorySources
+      summary: Discover public history by exchange, market and feed
+      description: |
+        Each exchange and market lists its historical feeds and the available
+        source options for each feed. Read the selected option for the file
+        calendar, symbol rules, coverage limits and normalized row schema.
+        All ten exchanges offer public trade history. Binance, Bitget,
+        Bybit, Gate.io, HTX, KuCoin and OKX also publish trade files.
+        Bybit, HTX and OKX offer historical L2 updates with a replay checkpoint
+        at the first selected update in each file. Gate.io offers sampled
+        book snapshots. All four provide quotes derived from those books.
+        No subscription is required. The dashboard's Recorder option uses
+        listSnapshots and downloadPeriod with time_basis=source_ms. These
+        return whole retained windows and use the live record schemas.
+      responses:
+        '200':
+          description: Supported exchange and market combinations
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sources, max_days, max_archive_bytes]
+                properties:
+                  sources: {type: array, items: {$ref: '#/components/schemas/HistorySource'}}
+                  max_days: {type: integer, minimum: 1, example: 31, description: Maximum daily archive dates per request.}
+                  max_archive_bytes: {type: integer, minimum: 1, example: 536870912}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/history/archives:
+    get:
+      operationId: listHistoryArchives
+      summary: Check availability and get public links to original exchange files
+      description: |
+        This operation accepts only archive sources. Each closed file period
+        overlapping the UTC interval is probed for availability. Use max_files
+        on the selected option to limit the number of calendar periods.
+        The current limits are 24 hours, 31 days or 3 months for hourly,
+        daily or monthly archives respectively. Count file periods in the
+        exchange calendar, including both partially selected endpoints.
+        An available result cannot guarantee complete coverage or valid
+        contents. For multipart Bitget files the link and size describe
+        the first part. Fetch originals directly from the exchange without
+        sending your Tickache bearer token. Two lists can run concurrently.
+      parameters:
+        - {$ref: '#/components/parameters/HistoryExchange'}
+        - {$ref: '#/components/parameters/HistoryMarket'}
+        - {$ref: '#/components/parameters/HistorySymbol'}
+        - {$ref: '#/components/parameters/HistoryFeed'}
+        - {$ref: '#/components/parameters/HistoryFrom'}
+        - {$ref: '#/components/parameters/HistoryTo'}
+        - in: query
+          name: source
+          description: Only archived files have public download links.
+          required: false
+          schema: {type: string, const: archive, default: archive}
+      responses:
+        '200':
+          description: Canonical request, normalized schema version and files in chronological order
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [exchange, market, symbol, feed, from_ms, to_ms, source, schema_version, archives]
+                properties:
+                  exchange: {$ref: '#/components/schemas/Exchange'}
+                  market: {$ref: '#/components/schemas/Market'}
+                  symbol: {$ref: '#/components/schemas/Symbol'}
+                  feed: {$ref: '#/components/schemas/Feed'}
+                  source: {type: string, const: archive}
+                  schema_version: {$ref: '#/components/schemas/HistorySchemaVersion'}
+                  from_ms: {$ref: '#/components/schemas/UInt'}
+                  to_ms: {$ref: '#/components/schemas/UInt'}
+                  archives:
+                    type: array
+                    minItems: 1
+                    maxItems: 31
+                    items: {$ref: '#/components/schemas/HistoryArchive'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/HistoryBusy'}
+        '500': {$ref: '#/components/responses/Failure'}
+        '503': {$ref: '#/components/responses/HistoryStopping'}
+  /api/v1/history/download:
+    get:
+      operationId: downloadHistory
+      summary: Export normalized market history as NDJSON.gz
+      description: |
+        GET only. A matching ready archive can bypass the queue. In sequential
+        mode this requires a single period, which can also come from a larger
+        ready sequential export. Otherwise the request waits for the worker used by
+        createHistoryJob and appears in listHistoryJobs until it finishes.
+        Disconnecting ends a direct request. To retain
+        progress across a restart, use createHistoryJob with sequential
+        archive conversion. Exports require no subscription and leave the
+        rolling cache unchanged. Use listHistorySources to choose a feed
+        and a source.
+
+        The archive source uses the calendar and max_files of the selected
+        option. Tickache processes source files in order and retrieves the
+        required parts of multipart files. Each file is limited to 512 MiB
+        compressed and 4 GiB expanded. Tickache checks ZIP or gzip integrity
+        and verifies published digests when checksum_url is present.
+        The worker can reuse a validated archive for a different interval.
+        It can resume a partial transfer from the exchange if the source
+        supports byte ranges with a matching strong ETag and known length.
+        Direct exports and ready results share the History output limit.
+        An error after headers interrupts the transfer. Discard the file on
+        any transfer or gzip error.
+
+        The recent and samples sources query public exchange APIs. These
+        requests can span up to 24 hours and return at most 4,000 trades
+        or 10,000 observations.
+        A venue may return only the latest page or a much smaller number
+        of observations. The response headers report the rows actually
+        returned. A successful response or a range covering both endpoints
+        cannot prove continuous coverage.
+      parameters:
+        - {$ref: '#/components/parameters/HistoryExchange'}
+        - {$ref: '#/components/parameters/HistoryMarket'}
+        - {$ref: '#/components/parameters/HistorySymbol'}
+        - {$ref: '#/components/parameters/HistoryFeed'}
+        - {$ref: '#/components/parameters/HistoryFrom'}
+        - in: query
+          name: to_ms
+          required: false
+          description: |
+            Exclusive UTC upper bound in Unix milliseconds, later than from_ms
+            and no later than now. Required except for explicit source=recent
+            with feed=trades. Omit for the latest trades through retrieval time,
+            still within 24 hours of from_ms.
+          schema: {type: integer, minimum: 1483228800001}
+          example: 1746489600000
+        - in: query
+          name: source
+          required: false
+          description: |
+            Omit to select the first compatible option for the requested
+            exchange, market and feed. Archives take priority when offered.
+            An unavailable file does not trigger a switch to another source.
+          schema: {$ref: '#/components/schemas/HistoryKind'}
+        - in: query
+          name: priority
+          description: Only an administrator may request high priority.
+          schema: {$ref: '#/components/schemas/HistoryPriority', default: normal}
+        - in: query
+          name: conversion
+          schema: {$ref: '#/components/schemas/HistoryConversion'}
+      responses:
+        '200':
+          description: |
+            A gzip attachment with one normalized JSON object per line.
+            Schema 1 uses HistoricalTrade and filters by trade_ms. Schema 2
+            uses HistoricalMarketRecord and filters by source_ms. Both include from_ms
+            and exclude to_ms. The received_ms field records the original
+            retrieval time even when the worker reuses a cached archive.
+          headers:
+            Content-Disposition: {schema: {type: string}}
+            X-History-Rows:
+              description: Number of rows returned by recent or samples.
+              schema: {$ref: '#/components/schemas/UInt'}
+            X-History-First-Ms:
+              description: First returned exchange timestamp for recent or samples in UTC milliseconds.
+              schema: {$ref: '#/components/schemas/UInt'}
+            X-History-Last-Ms:
+              description: Last returned exchange timestamp for recent or samples in UTC milliseconds.
+              schema: {$ref: '#/components/schemas/UInt'}
+          content:
+            application/gzip: {schema: {type: string, format: binary}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404':
+          description: An archive is unavailable or no returned rows matched the requested interval.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '409':
+          description: An administrator cancelled this direct export.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '413':
+          description: A source file exceeds the conversion limit or after_download requires more than 64 files, counting multipart archives by part.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '429': {$ref: '#/components/responses/HistoryBusy'}
+        '500': {$ref: '#/components/responses/Failure'}
+        '502':
+          description: The exchange request or archive validation failed.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '503': {$ref: '#/components/responses/HistoryStopping'}
+        '504':
+          description: The public exchange API timed out. Retry with a shorter interval.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '507':
+          description: Temporary files would exceed the history budget or leave too little free disk space.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+  /api/v1/history/jobs:
+    get:
+      operationId: listHistoryJobs
+      summary: Inspect the shared export queue, finished jobs and resource limits
+      description: |
+        Both roles see all jobs. The queue has one execution slot and 12
+        waiting slots. Paused jobs and direct downloads count toward this limit.
+        The worker takes the highest priority first, in submission order at
+        equal priority. Each minute since submission raises a waiting job's
+        effective priority one level up to high. Sequential
+        background archive jobs can yield at complete period boundaries.
+        Background jobs and ready files survive a restart. The service retains
+        up to 16 finished jobs for 30 minutes and evicts the oldest first.
+        Check limits.pressure for automatic throttling during live recording.
+      responses:
+        '200':
+          description: Current queue, retained results and temporary space usage.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [jobs, limits]
+                properties:
+                  jobs: {type: array, items: {$ref: '#/components/schemas/HistoryJob'}}
+                  limits: {$ref: '#/components/schemas/HistoryLimits'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+    post:
+      operationId: createHistoryJob
+      summary: Queue a background export or reuse a matching archive job
+      description: |
+        Admin only. Use the same source, interval and conversion rules as
+        downloadHistory. The server continues the job after the client
+        disconnects. An archive request can reuse an existing queued,
+        running or ready background job for the same exchange, market, pair,
+        feed, interval and conversion mode. Priority does not affect this
+        match. A reused ID is shared by all callers, including for cancellation.
+
+        A new sequential archive job can copy compressed, normalized periods
+        from ready sequential exports without downloading or converting those
+        files again. Reuse requires a matching source, instrument, feed,
+        schema and effective time filter for each period. Matching accounts
+        for records outside the nominal archive boundaries. This preserves
+        the original received_ms. Check reused_periods for partial reuse.
+
+        Recent and samples requests query the exchange separately.
+        Poll getHistoryJob for state. Source, conversion and storage failures
+        after acceptance appear in the job's error field.
+        Download a ready result with downloadHistoryJob before it expires.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/HistoryJobRequest'}
+            example:
+              exchange: binance
+              market: futures
+              symbol: SOLUSDT
+              feed: open_interest
+              source: archive
+              from_ms: 1746403200000
+              to_ms: 1746576000000
+              priority: low
+              conversion: sequential
+      responses:
+        '202':
+          description: Accepted. A reused job returns the existing ID with reused set to true.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/HistoryJob'}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '429': {$ref: '#/components/responses/HistoryBusy'}
+        '500': {$ref: '#/components/responses/Failure'}
+  /api/v1/history/jobs/{id}:
+    get:
+      operationId: getHistoryJob
+      summary: Inspect one history job and its progress
+      parameters:
+        - {$ref: '#/components/parameters/HistoryJobId'}
+      responses:
+        '200': {$ref: '#/components/responses/HistoryJobDetails'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/HistoryJobMissing'}
+    delete:
+      operationId: deleteHistoryJob
+      summary: Cancel an export or remove a retained job and its files
+      description: Admin only. Cancelling a direct export interrupts the original request.
+      parameters:
+        - {$ref: '#/components/parameters/HistoryJobId'}
+      responses:
+        '204': {description: Cancellation requested or result removed.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/HistoryJobMissing'}
+        '500': {$ref: '#/components/responses/Failure'}
+  /api/v1/history/jobs/{id}/priority:
+    post:
+      operationId: changeHistoryJobPriority
+      summary: Change a queued or paused export's priority
+      description: Admin only. Applies to queued direct requests and queued or paused background jobs.
+      parameters:
+        - {$ref: '#/components/parameters/HistoryJobId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [priority]
+              properties:
+                priority: {$ref: '#/components/schemas/HistoryPriority'}
+            example: {priority: high}
+      responses:
+        '200': {$ref: '#/components/responses/HistoryJobDetails'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/HistoryJobMissing'}
+        '409':
+          description: Only queued or paused jobs can change priority.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '500': {$ref: '#/components/responses/Failure'}
+  /api/v1/history/jobs/{id}/pause:
+    post:
+      operationId: pauseHistoryJob
+      summary: Pause a queued or running background export
+      description: Admin only. The job keeps a queue slot. Direct downloads cannot pause.
+      parameters:
+        - {$ref: '#/components/parameters/HistoryJobId'}
+      responses:
+        '200': {$ref: '#/components/responses/HistoryJobDetails'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/HistoryJobMissing'}
+        '409': {$ref: '#/components/responses/HistoryJobConflict'}
+        '500': {$ref: '#/components/responses/Failure'}
+  /api/v1/history/jobs/{id}/resume:
+    post:
+      operationId: resumeHistoryJob
+      summary: Requeue a paused background export
+      description: Admin only. A pause may still be draining the previous worker. If so, retry shortly.
+      parameters:
+        - {$ref: '#/components/parameters/HistoryJobId'}
+      responses:
+        '200': {$ref: '#/components/responses/HistoryJobDetails'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/HistoryJobMissing'}
+        '409': {$ref: '#/components/responses/HistoryJobConflict'}
+        '500': {$ref: '#/components/responses/Failure'}
+  /api/v1/history/jobs/{id}/retry:
+    post:
+      operationId: retryHistoryJob
+      summary: Requeue a failed background export
+      description: Admin only. Inspect the error and resolve its cause before retrying.
+      parameters:
+        - {$ref: '#/components/parameters/HistoryJobId'}
+      responses:
+        '200': {$ref: '#/components/responses/HistoryJobDetails'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/HistoryJobMissing'}
+        '409': {$ref: '#/components/responses/HistoryJobConflict'}
+        '429': {$ref: '#/components/responses/HistoryBusy'}
+        '500': {$ref: '#/components/responses/Failure'}
+  /api/v1/history/jobs/{id}/download:
+    get:
+      operationId: downloadHistoryJob
+      summary: Download a ready background export as NDJSON.gz
+      description: |
+        Both roles can retrieve any retained result. This route shares the
+        History output limit with direct exports. If a transfer fails, fetch
+        the file again in full. HTTP Range recovery applies only to transfers
+        from the exchange to Tickache.
+      parameters:
+        - {$ref: '#/components/parameters/HistoryJobId'}
+      responses:
+        '200':
+          description: |
+            A gzip attachment using the same normalized HistoricalTrade or
+            HistoricalMarketRecord rows and exchange time filters as downloadHistory.
+            Read every concatenated gzip member. A sequential archive job
+            can emit a separate member for each completed period.
+          headers:
+            Content-Length: {schema: {$ref: '#/components/schemas/UInt'}}
+            Content-Disposition: {schema: {type: string}}
+          content:
+            application/gzip: {schema: {type: string, format: binary}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/HistoryJobMissing'}
+        '409':
+          description: This job has no ready result.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '429':
+          description: Both prepared download slots are busy. Retry later.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '500': {$ref: '#/components/responses/Failure'}
   /api/v1/status:
     get:
       operationId: getStatus
@@ -256,8 +665,9 @@ paths:
       description: |
         Start at the live edge or resume strictly after a saved cursor.
         The first event is ready. A record is provisional until its window
-        seals. Recovered fills appear only in published snapshots. On a
-        snapshot notice, refresh the manifest and check its coverage metadata.
+        seals. Recovery updates published snapshots without emitting new
+        live record events. On a snapshot notice, refresh the manifest and
+        check each window's revision and coverage metadata.
         Replay begins with the first live reader and retains up to 512 events
         or 256 KiB per stream, whichever fills first. A slow client can fall
         behind without blocking the writer. On reset or HTTP 409, reconnect
@@ -300,6 +710,149 @@ paths:
           description: All 32 live reader slots are occupied. Back off before reconnecting.
           content:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
+  /api/v1/subscriptions/{id}/coverage:
+    get:
+      operationId: getTradeCoverage
+      summary: Inspect retained trade windows for up to 30 days
+      description: |
+        Available for trades and agg_trades. Coverage uses the local receipt
+        windows of published snapshots. A warning can overlap a covered
+        range. Missing time includes open and empty windows. Neither the
+        presence nor the absence of a window proves which trades occurred
+        on the exchange. Use trade_ms to filter individual fills.
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+        - {$ref: '#/components/parameters/CoverageFrom'}
+        - {$ref: '#/components/parameters/CoverageTo'}
+      responses:
+        '200':
+          description: Coverage and recovery counts for overlapping sealed windows
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/TradeCoverage'}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/subscriptions/{id}/bootstrap:
+    get:
+      operationId: planTradeBootstrap
+      summary: Plan a trade history import and handoff to the live stream
+      description: |
+        Returns local coverage and candidate history requests for trades
+        or agg_trades over at most 30 days. The service makes no exchange
+        requests and queues no jobs. Check archive availability with
+        listHistoryArchives before submitting an archive request. Recent
+        results depend on exchange limits and can cover only part of a gap.
+
+        Keep buffering live events while reading the open window and sealed
+        files. Select files by source time, filter rows by trade_ms and
+        deduplicate overlapping fills within the same stream. Use trade_ms
+        with the native ID where available. If historical IDs are missing
+        or ambiguous, choose one source for the overlap and flag any
+        uncertainty. Reconcile provisional rows when their window seals
+        or its revision changes.
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+        - {$ref: '#/components/parameters/CoverageFrom'}
+        - {$ref: '#/components/parameters/CoverageTo'}
+      responses:
+        '200':
+          description: Suggested history requests and local read paths
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/TradeBootstrap'}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/subscriptions/{id}/open:
+    get:
+      operationId: readOpenTrades
+      summary: Read the current trade window without waiting for it to seal
+      description: |
+        Returns a finite set of rows accepted by the writer for trades or
+        agg_trades. Later arrivals do not extend the response. All rows are
+        provisional. Read /live first to capture ongoing arrivals and compare
+        the completed line count with X-Window-Rows before using the result.
+        Discard an interrupted response even if some lines decoded. Reconcile
+        against the published snapshot after sealing.
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+      responses:
+        '200':
+          description: UTF-8 NDJSON. Each complete line is a Trade object without a LiveEvent envelope.
+          headers:
+            X-Window-Start-Ms:
+              required: true
+              description: Inclusive start of the open receipt window in UTC Unix milliseconds.
+              schema: {$ref: '#/components/schemas/UInt'}
+            X-Window-Rows:
+              required: true
+              description: Number of rows included in this response.
+              schema: {type: integer, minimum: 1}
+          content:
+            application/x-ndjson: {schema: {$ref: '#/components/schemas/Trade'}}
+        '204': {description: No rows in the current window}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/WriterUnavailable'}
+        '429': {$ref: '#/components/responses/TradeReadBusy'}
+        '500': {$ref: '#/components/responses/Failure'}
+    head:
+      operationId: headOpenTrades
+      summary: HEAD is unsupported for open trades
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+      responses:
+        '401': {description: Missing or invalid bearer token}
+        '405': {description: Use GET to read the open window}
+  /api/v1/subscriptions/{id}/replay:
+    get:
+      operationId: replayTrades
+      summary: Resume consecutive Binance trades after a saved exchange ID
+      description: |
+        Available for Binance trades and agg_trades. Reads retained sealed
+        windows and the provisional tail of the current window. Save
+        next_after_id after processing each successful page and supply it
+        as after_id on the next request. Keep trade IDs and aggregate IDs
+        separate and preserve their unsigned 64-bit precision.
+
+        A gap in the requested page fails the request. On a conflict,
+        keep the last committed ID and check coverage and recovery before
+        retrying or fetching history. A successful page establishes ID
+        continuity only over the returned range.
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+        - name: after_id
+          in: query
+          required: true
+          description: Exclusive trade or aggregate ID in this stream. The ID immediately before the first retained row is also valid.
+          schema: {$ref: '#/components/schemas/UInt'}
+        - name: limit
+          in: query
+          description: Maximum number of trades in this page.
+          schema: {type: integer, minimum: 1, maximum: 4000, default: 1000}
+      responses:
+        '200':
+          description: Consecutive exchange IDs beginning at after_id + 1 or an empty page at the current edge
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/TradeReplay'}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: Writer unavailable, no retained rows, unavailable or out-of-range ID, or a gap in this page.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '410': {$ref: '#/components/responses/Gone'}
+        '429': {$ref: '#/components/responses/TradeReadBusy'}
+        '500': {$ref: '#/components/responses/Failure'}
+    head:
+      operationId: headTradeReplay
+      summary: HEAD is unsupported for trade replay
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+      responses:
+        '401': {description: Missing or invalid bearer token}
+        '405': {description: Use GET to replay trades}
   /api/v1/subscriptions/{id}/snapshots:
     get:
       operationId: listSnapshots
@@ -310,8 +863,10 @@ paths:
         window's metadata and archive bytes. List snapshots again after recovery.
         Check stream integrity in GET /api/v1/status for quarantined windows.
         These windows are omitted from the manifest and downloads.
-        Download a window again when its recovered count increases. A completed
-        reconnect check can also change metadata without changing the archive.
+        Compare revision for the same subscription and start_ms. If it
+        changes, refresh coverage and download the window again unless its
+        sha256 still matches your verified gzip file. A reconnect check can
+        change metadata without changing the file.
       parameters:
         - {$ref: '#/components/parameters/Id'}
         - {$ref: '#/components/parameters/From'}
@@ -493,6 +1048,58 @@ components:
   securitySchemes:
     bearer: {type: http, scheme: bearer, bearerFormat: 64 hexadecimal characters}
   parameters:
+    HistoryJobId:
+      name: id
+      in: path
+      required: true
+      description: Opaque ID returned by createHistoryJob or listHistoryJobs.
+      schema: {type: string}
+    HistoryExchange:
+      in: query
+      name: exchange
+      required: true
+      schema: {$ref: '#/components/schemas/ExchangeInput'}
+      example: binance
+    HistoryMarket:
+      in: query
+      name: market
+      required: true
+      schema: {$ref: '#/components/schemas/Market'}
+      example: futures
+    HistorySymbol:
+      in: query
+      name: symbol
+      required: true
+      description: |
+        Use the canonical trading pair. The service uppercases ASCII
+        letters and removes spaces, hyphens, slashes and underscores.
+        The normalized symbol must contain 2 to 40 ASCII letters or digits.
+        Check quotes on the selected history option. Historical files
+        can remain available after delisting. REST sources may require
+        an active instrument.
+      schema: {type: string, minLength: 2}
+      example: SOLUSDT
+    HistoryFeed:
+      in: query
+      name: feed
+      required: true
+      description: Choose a feed offered for the selected market and source by listHistorySources.
+      schema: {$ref: '#/components/schemas/Feed'}
+      example: agg_trades
+    HistoryFrom:
+      in: query
+      name: from_ms
+      required: true
+      description: Inclusive UTC exchange time in Unix milliseconds from 1 January 2017 onward.
+      schema: {type: integer, minimum: 1483228800000}
+      example: 1746403200000
+    HistoryTo:
+      in: query
+      name: to_ms
+      required: true
+      description: Exclusive UTC exchange time in Unix milliseconds, greater than from_ms and no later than now.
+      schema: {type: integer, minimum: 1483228800001}
+      example: 1746489600000
     Id:
       name: id
       in: path
@@ -519,6 +1126,18 @@ components:
       in: query
       description: Exclusive upper bound in Unix milliseconds, greater than from_ms. Omit for no upper bound.
       schema: {type: integer, minimum: 1}
+    CoverageFrom:
+      name: from_ms
+      in: query
+      description: |
+        Inclusive UTC Unix millisecond start, at most 30 days before to_ms.
+        Defaults to 30 days before to_ms or 2017-01-01 UTC, whichever is later.
+      schema: {type: integer, minimum: 1483228800000}
+    CoverageTo:
+      name: to_ms
+      in: query
+      description: Exclusive UTC Unix millisecond end, later than from_ms and no later than now. Defaults to now.
+      schema: {type: integer, minimum: 1483228800001}
     TimeBasis:
       name: time_basis
       in: query
@@ -531,6 +1150,26 @@ components:
         when filtering decoded rows.
       schema: {type: string, enum: [received_ms, source_ms], default: received_ms}
   responses:
+    HistoryJobDetails:
+      description: Current state and progress of one export.
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/HistoryJob'}}
+    HistoryJobConflict:
+      description: This action is unavailable for a direct request or the job's current state. Check getHistoryJob before retrying.
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    HistoryJobMissing:
+      description: Unknown, expired, evicted or removed job. Completed direct exports also disappear from the queue.
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    HistoryBusy:
+      description: The export queue is full or the two slots for archive checks or prepared downloads are busy. Retry later.
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    HistoryStopping:
+      description: The service is stopping.
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
     Archive:
       description: |
         Gzip attachment with one member per window and one JSON object per line.
@@ -585,6 +1224,14 @@ components:
       description: All eight shared preview and download slots are in use
       content:
         application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    TradeReadBusy:
+      description: Both slots shared by open-window reads and trade replay are in use. Back off before retrying.
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    WriterUnavailable:
+      description: The subscription writer is unavailable.
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
     Failure:
       description: Internal or storage failure
       content:
@@ -594,6 +1241,240 @@ components:
       content:
         application/json: {schema: {$ref: '#/components/schemas/Error'}}
   schemas:
+    HistoryPriority:
+      type: string
+      enum: [low, normal, high]
+      description: Requested priority before promotion for job age. Resource limits apply to every priority.
+    HistoryConversion:
+      type: string
+      enum: [sequential, after_download, parallel]
+      default: sequential
+      description: |
+        In sequential mode the worker downloads and converts one file at a
+        time. Sequential background archive jobs save progress after each
+        complete period, including all its parts, and resume at the first
+        unfinished period. For archive sources, after_download stages all
+        files first, up to 64 physical files including individual Bitget
+        parts. The parallel mode also requires archive and downloads the next
+        file while converting the current one, preserving output order.
+        Both after_download and parallel start over after an interruption.
+    HistoryJobRequest:
+      type: object
+      additionalProperties: false
+      required: [exchange, market, symbol, feed, from_ms]
+      description: |
+        Choose a combination from listHistorySources. Omit source to select
+        the first compatible option, preferring archives when available.
+        Use an inclusive start and exclusive end in UTC Unix milliseconds
+        with from_ms < to_ms <= now. Only explicit recent trades can omit
+        to_ms. Public API sources accept up to 24 hours per request.
+        For open-ended recent trades this limit applies at execution, so
+        keep the queue short and check from_ms before retrying.
+      allOf:
+        - if: {required: [source, feed], properties: {source: {const: recent}, feed: {const: trades}}}
+          else: {required: [to_ms]}
+        - if: {required: [source], properties: {source: {const: recent}}}
+          then:
+            properties:
+              feed: {enum: [trades, agg_trades]}
+              conversion: {const: sequential}
+        - if: {required: [source], properties: {source: {const: samples}}}
+          then:
+            properties:
+              market: {const: futures}
+              feed: {enum: [open_interest, mark_price, liquidations]}
+              conversion: {const: sequential}
+      properties:
+        exchange: {$ref: '#/components/schemas/ExchangeInput'}
+        market: {$ref: '#/components/schemas/Market'}
+        symbol: {type: string, minLength: 2, description: Use 2 to 40 ASCII letters or digits after removing pair separators.}
+        feed: {$ref: '#/components/schemas/Feed'}
+        source: {$ref: '#/components/schemas/HistoryKind'}
+        from_ms: {type: integer, minimum: 1483228800000}
+        to_ms: {type: integer, minimum: 1483228800001}
+        priority: {$ref: '#/components/schemas/HistoryPriority', default: normal}
+        conversion: {$ref: '#/components/schemas/HistoryConversion'}
+    HistoryJob:
+      type: object
+      required:
+        - id
+        - exchange
+        - market
+        - symbol
+        - feed
+        - source
+        - schema_version
+        - from_ms
+        - to_ms
+        - priority
+        - conversion
+        - state
+        - position
+        - files_total
+        - downloaded
+        - converted
+        - downloaded_bytes
+        - cached_bytes
+        - reused_periods
+        - reused_files
+        - reused_bytes
+        - input_bytes_total
+        - checkpoint_files
+        - rows
+        - bytes
+        - created_ms
+        - expires_ms
+        - error
+        - filename
+        - direct
+      properties:
+        id: {type: string}
+        exchange: {$ref: '#/components/schemas/Exchange'}
+        market: {$ref: '#/components/schemas/Market'}
+        symbol: {$ref: '#/components/schemas/Symbol'}
+        feed: {$ref: '#/components/schemas/Feed'}
+        source: {$ref: '#/components/schemas/HistoryKind'}
+        schema_version: {$ref: '#/components/schemas/HistorySchemaVersion'}
+        from_ms: {$ref: '#/components/schemas/UInt'}
+        to_ms: {$ref: '#/components/schemas/NullableUInt'}
+        priority: {$ref: '#/components/schemas/HistoryPriority'}
+        conversion: {$ref: '#/components/schemas/HistoryConversion'}
+        state:
+          type: string
+          enum: [queued, running, paused, ready, failed]
+          description: A paused background job needs explicit resume. Automatic load protection is reported separately in limits.pressure.
+        position: {type: [integer, 'null'], minimum: 1, description: Current waiting rank with 1 next to run. Null outside the queue.}
+        files_total: {$ref: '#/components/schemas/UInt', description: Source file count. This can increase as the worker discovers additional parts.}
+        downloaded: {$ref: '#/components/schemas/UInt', description: "Source files accounted for through downloads, raw cache hits or normalized reuse. Includes reused_files."}
+        converted: {$ref: '#/components/schemas/UInt', description: Source files processed. Includes reused_files.}
+        downloaded_bytes: {$ref: '#/components/schemas/UInt', description: Compressed archive input bytes received over the network.}
+        cached_bytes: {$ref: '#/components/schemas/UInt', description: Compressed source bytes read from the raw archive cache. Excludes normalized output.}
+        reused_periods: {$ref: '#/components/schemas/UInt', description: Archive periods copied from ready sequential exports. Independent of whole-job ID reuse.}
+        reused_files: {$ref: '#/components/schemas/UInt', description: Physical source files covered by reused_periods. One period may include several files.}
+        reused_bytes: {$ref: '#/components/schemas/UInt', description: Compressed normalized output bytes copied from ready exports. Included in bytes.}
+        input_bytes_total: {$ref: '#/components/schemas/NullableUInt', description: Total compressed input size when known.}
+        checkpoint_files: {$ref: '#/components/schemas/UInt', description: Complete source periods saved for a sequential background archive export.}
+        rows: {$ref: '#/components/schemas/UInt', description: Normalized records produced.}
+        bytes: {$ref: '#/components/schemas/UInt', description: Compressed output bytes.}
+        created_ms: {$ref: '#/components/schemas/UInt'}
+        expires_ms: {$ref: '#/components/schemas/NullableUInt', description: Scheduled expiry for finished background jobs. Older results may be evicted earlier.}
+        error: {type: [string, 'null'], description: Failure reason when the job has failed.}
+        filename: {type: string}
+        direct: {type: boolean, description: True for a downloadHistory request without a retained result.}
+        reused: {type: boolean, description: True when createHistoryJob returns a matching existing background archive job.}
+    HistoryLimits:
+      type: object
+      description: |
+        These limits protect live capture. The effective rates reflect the
+        current pressure level. Rates are bytes per second and conversion
+        targets are percentages of one CPU core. In process mode the isolated
+        worker decodes and compresses archives. Optional Linux cgroup limits
+        apply separately to that worker.
+      required:
+        - max_waiting
+        - scratch_bytes
+        - used_bytes
+        - download_bytes_per_second
+        - cpu_percent
+        - ttl_ms
+        - throttled
+        - pressure
+        - effective_download_bps
+        - effective_cpu_percent
+        - output_bps
+        - raw_cache_bytes
+        - raw_cache_limit
+        - raw_cache_hits
+      properties:
+        max_waiting: {type: integer, const: 12}
+        scratch_bytes: {type: integer, minimum: 1, default: 1073741824, description: "Shared budget for staged files, cached inputs, checkpoints and results."}
+        used_bytes: {$ref: '#/components/schemas/UInt', description: Current reservations against scratch_bytes including raw_cache_bytes.}
+        download_bytes_per_second: {type: integer, minimum: 1, default: 4194304, description: Configured archive input rate.}
+        cpu_percent: {type: integer, minimum: 1, maximum: 100, default: 40, description: Configured conversion duty cycle target.}
+        ttl_ms: {type: integer, const: 1800000, description: Maximum time to retain a job after completion.}
+        throttled: {type: boolean, description: True when live recording or host load restricts History.}
+        pressure:
+          type: string
+          enum: [normal, moderate, high, critical]
+          description: |
+            The service monitors live admission delay, writer load and
+            available host and Linux cgroup measurements. At critical pressure
+            new archive input and conversion wait for load to subside.
+        effective_download_bps: {$ref: '#/components/schemas/UInt', description: Current archive input rate. Zero during an automatic hold.}
+        effective_cpu_percent: {type: integer, minimum: 0, maximum: 100, description: Current conversion target. Zero during an automatic hold.}
+        output_bps: {type: integer, minimum: 16384, description: "Current rate shared across prepared downloads, direct exports and copies of normalized periods."}
+        raw_cache_bytes: {$ref: '#/components/schemas/UInt', description: Verified compressed archive bytes currently cached for reuse.}
+        raw_cache_limit:
+          $ref: '#/components/schemas/UInt'
+          description: |
+            Source file reuse budget within scratch_bytes. Zero disables it.
+            The cache holds up to 16 files for 15 minutes from retrieval or
+            until restart. Its limit cannot exceed a quarter of scratch_bytes.
+        raw_cache_hits: {$ref: '#/components/schemas/UInt', description: Count of cached source file reads since startup.}
+    HistoryKind:
+      type: string
+      enum: [archive, recent, samples]
+      description: |
+        archive reads published exchange files. recent retrieves a bounded
+        history of trades. samples retrieves public liquidation reports
+        or sampled observations such as open interest and mark prices.
+    HistorySchemaVersion:
+      type: integer
+      enum: [1, 2]
+      description: Version 1 uses HistoricalTrade. Version 2 uses HistoricalMarketRecord.
+    HistorySource:
+      type: object
+      required: [exchange, market, feeds, options]
+      properties:
+        exchange: {$ref: '#/components/schemas/Exchange'}
+        market: {$ref: '#/components/schemas/Market'}
+        feeds: {$ref: '#/components/schemas/FeedList', description: Distinct feeds across the options below.}
+        options:
+          type: array
+          minItems: 1
+          items: {$ref: '#/components/schemas/HistoryOption'}
+    HistoryOption:
+      type: object
+      required: [source, feed, period, max_files, utc_offset_minutes, quotes, schema_version, note]
+      properties:
+        source: {$ref: '#/components/schemas/HistoryKind'}
+        feed: {$ref: '#/components/schemas/Feed'}
+        period:
+          type: string
+          enum: [hour, day, month, range]
+          description: The exchange file period. Range denotes a bounded public API request.
+        max_files:
+          type: integer
+          minimum: 0
+          description: Maximum file periods touched per request. Zero for range queries.
+        utc_offset_minutes:
+          type: integer
+          description: Minutes east of UTC for this feed's file calendar. Query bounds always use UTC.
+        quotes:
+          type: array
+          items: {type: string}
+          description: Accepted quote currencies. An empty list leaves the quote unspecified.
+        schema_version: {$ref: '#/components/schemas/HistorySchemaVersion'}
+        note: {type: string, description: "Source-specific sampling, coverage or interpretation guidance."}
+    HistoryArchive:
+      type: object
+      required: [date, start_ms, end_ms, url, checksum_url, bytes, status]
+      properties:
+        date:
+          type: string
+          description: Calendar label in YYYY-MM, YYYY-MM-DD or YYYY-MM-DDTHH:00Z format.
+        start_ms: {$ref: '#/components/schemas/UInt', description: Inclusive nominal file start in UTC milliseconds.}
+        end_ms: {$ref: '#/components/schemas/UInt', description: Exclusive nominal file end in UTC milliseconds.}
+        url: {type: string, format: uri, description: Public URL of the original archive or its first part.}
+        checksum_url: {type: [string, 'null'], format: uri, description: Published checksum URL for Binance or HTX files when available.}
+        bytes: {$ref: '#/components/schemas/NullableUInt', description: Compressed size of the linked file or first part when known.}
+        status:
+          type: string
+          enum: [available, missing, unknown]
+          description: |
+            Available means the metadata probe succeeded. Missing includes
+            open periods and files reported absent. Unknown means the probe
+            was inconclusive. Downloading can still succeed in that case.
     Error:
       type: object
       required: [error]
@@ -676,6 +1557,8 @@ components:
       type: string
       enum: [trades, agg_trades, order_book, order_book_l2, book_ticker, liquidations, open_interest, mark_price]
       description: |
+        These subscription capabilities apply to live streams. Check
+        listHistorySources for historical feeds and data sources.
         trades delivers individual fills on all exchanges. Binance USDⓈ-M
         polls recent trades about once a second with a maximum page of 1,000
         fills and may miss IDs during outages or bursts. Other individual
@@ -696,7 +1579,7 @@ components:
       type: integer
       minimum: 1
       maximum: 500
-      description: Maximum levels per side. Only values in the selected feed's depths list are valid.
+      description: Maximum levels per side. Live subscriptions use the selected feed's depths list. Historical L2 records use the source file depth.
     BookUpdateMs:
       type: integer
       minimum: 1
@@ -1350,6 +2233,102 @@ components:
           properties:
             type: {const: reset}
             reason: {type: string, enum: [lagged, cleared]}
+    CoverageRange:
+      type: object
+      required: [from_ms, to_ms]
+      properties:
+        from_ms: {$ref: '#/components/schemas/UInt', description: Inclusive receipt time in UTC Unix milliseconds.}
+        to_ms: {$ref: '#/components/schemas/UInt', description: Exclusive receipt time in UTC Unix milliseconds.}
+    TradeCoverage:
+      type: object
+      required: [id, from_ms, to_ms, time_basis, snapshot_count, partial_windows, gaps, pending_checks, recovered, covered_ranges, missing_ranges, warning_ranges, note]
+      description: |
+        Ranges are clipped to the requested interval. Counts describe entire
+        overlapping snapshots. A window can contain recovered trades with
+        received_ms later than its end. Check trade_ms for exchange time.
+      properties:
+        id: {type: string, description: Subscription ID.}
+        from_ms: {$ref: '#/components/schemas/UInt', description: Inclusive start.}
+        to_ms: {$ref: '#/components/schemas/UInt', description: Exclusive end.}
+        time_basis: {type: string, const: received_ms}
+        snapshot_count: {$ref: '#/components/schemas/UInt', description: Number of overlapping sealed windows.}
+        partial_windows: {$ref: '#/components/schemas/UInt', description: Number of overlapping windows marked partial.}
+        gaps: {$ref: '#/components/schemas/GapCount'}
+        pending_checks: {$ref: '#/components/schemas/UInt', description: Number of outstanding reconnect checks.}
+        recovered: {$ref: '#/components/schemas/RecoveredCount'}
+        covered_ranges:
+          type: array
+          description: All retained sealed intervals, including those with warnings.
+          items: {$ref: '#/components/schemas/CoverageRange'}
+        missing_ranges:
+          type: array
+          description: Intervals without published snapshots, including empty or open windows.
+          items: {$ref: '#/components/schemas/CoverageRange'}
+        warning_ranges:
+          type: array
+          description: Sealed intervals with partial coverage, missing metadata, pending checks, ID gaps or unresolved interruptions.
+          items: {$ref: '#/components/schemas/CoverageRange'}
+        note: {type: string}
+    TradeBootstrap:
+      type: object
+      required: [coverage, live_path, open_path, snapshots_path, archive_supported, recent_supported, history, note]
+      description: |
+        Append each returned path to /api/v1 on the configured service. Support
+        flags describe source capabilities for this subscription. They
+        do not establish availability for a particular symbol or date.
+      properties:
+        coverage: {$ref: '#/components/schemas/TradeCoverage'}
+        live_path: {type: string, description: Live event stream.}
+        open_path: {type: string, description: Provisional rows in the current window.}
+        snapshots_path: {type: string, description: Manifest selected using time_basis=source_ms.}
+        archive_supported: {type: boolean}
+        recent_supported: {type: boolean}
+        history:
+          type: array
+          description: |
+            Candidate createHistoryJob bodies for missing or suspect spans.
+            A recent trade request comes first when available, uses normal
+            priority and covers at most the last 24 hours. Closed archive
+            periods follow at low priority and can overlap sealed data. Some
+            spans may have no candidate. An empty list cannot prove completeness.
+          items:
+            $ref: '#/components/schemas/HistoryJobRequest'
+            required: [source, to_ms, priority, conversion]
+            properties:
+              exchange: {$ref: '#/components/schemas/Exchange'}
+              symbol: {$ref: '#/components/schemas/Symbol'}
+              feed: {enum: [trades, agg_trades]}
+              source: {enum: [archive, recent]}
+              priority: {enum: [low, normal]}
+              conversion: {const: sequential}
+            if: {properties: {source: {const: archive}}}
+            then: {properties: {priority: {const: low}}}
+            else: {properties: {priority: {const: normal}}}
+        note: {type: string}
+    TradeReplay:
+      type: object
+      required: [records, next_after_id, has_more]
+      properties:
+        records:
+          type: array
+          maxItems: 4000
+          description: Binance trades in consecutive ID order.
+          items:
+            type: object
+            required: [window_start_ms, provisional, data]
+            properties:
+              window_start_ms: {$ref: '#/components/schemas/UInt', description: Start of the assigned receipt window.}
+              provisional: {type: boolean, description: True for rows from the open window. Reconcile them after sealing.}
+              data:
+                $ref: '#/components/schemas/Trade'
+                properties:
+                  id: {$ref: '#/components/schemas/UInt'}
+        next_after_id:
+          $ref: '#/components/schemas/UInt'
+          description: Last returned ID, or the supplied after_id when records is empty.
+        has_more:
+          type: boolean
+          description: Additional rows were available when the page was read. More trades can arrive at any time.
     RowSchemaVersion:
       type: integer
       enum: [1, 2]
@@ -1389,12 +2368,20 @@ components:
     Snapshot:
       type: object
       description: A closed receipt window. Legacy entries can omit the digest and source-time metadata.
-      required: [start_ms, end_ms, rows, bytes, first_id, last_id, partial, gaps, recovered]
+      required: [start_ms, end_ms, rows, bytes, first_id, last_id, partial, gaps, recovered, revision]
       properties:
         start_ms: {$ref: '#/components/schemas/UInt'}
         end_ms: {$ref: '#/components/schemas/UInt'}
         rows: {$ref: '#/components/schemas/UInt'}
         bytes: {$ref: '#/components/schemas/UInt', description: Compressed file length.}
+        revision:
+          type: string
+          minLength: 1
+          description: |
+            Opaque version of this window's archive and coverage metadata.
+            Compare for equality within one stream and start_ms. The value
+            can change while sha256 stays the same. Use sha256 for gzip
+            integrity and If-Match requests.
         sha256:
           type: string
           pattern: '^[0-9a-f]{64}$'
@@ -1453,7 +2440,12 @@ components:
         leaves that side unchanged. Apply both arrays before reading the
         result. A price leaving the requested depth also generates a removal.
         The four best quote fields describe the book after this row.
-        The first real update in each nonempty UTC window is a snapshot.
+        For exchange history, the first selected update in each source
+        file is a snapshot after replaying any earlier updates. A new
+        checkpoint follows after at least 60 seconds of exchange time or
+        on a new source snapshot. A Bybit reset sets gap to true.
+        For recorder data, the first real update in
+        each nonempty UTC window is a snapshot.
         During continuous recording, a checkpoint is emitted on the next
         update after 60 seconds since the last snapshot. A live reader
         can trigger an earlier checkpoint.
@@ -1521,10 +2513,10 @@ components:
           description: Separate exchange event timestamp, or null when unavailable.
         received_ms:
           $ref: '#/components/schemas/UInt'
-          description: Local receipt time used to assign the record to a window.
+          description: Local receipt time for live data or retrieval time for exchange history.
       oneOf:
         - type: object
-          description: An independent snapshot with up to the configured depth on each side. Defaults to five.
+          description: Independent snapshot with up to 200 levels per side. Live subscriptions default to five. Historical depth depends on the source file.
           required: [bids, asks, quantity_unit]
           properties:
             feed: {const: order_book}
@@ -1540,9 +2532,10 @@ components:
             feed: {const: book_ticker}
         - type: object
           description: |
-            A liquidation reported by the exchange. Public feeds may omit orders
-            during bursts. Bitget reports at most one liquidation per instrument
-            and position side each second.
+            A liquidation reported by the exchange. Live WebSockets may omit
+            orders during bursts. Each second Binance reports at most the
+            largest liquidation per instrument and Bitget reports at most
+            one liquidation per instrument and position side.
           required: [side, price, price_type, quantity, quantity_unit]
           properties:
             feed: {const: liquidations}
@@ -1562,7 +2555,8 @@ components:
               $ref: '#/components/schemas/Decimal'
               description: |
                 Binance supplies the original order quantity and Bybit supplies
-                the executed quantity. Bitget supplies the amount in USDT.
+                the executed quantity. Bitget uses quote (USDT) in live
+                WebSocket reports and base in historical REST reports.
                 Gate.io, HTX and OKX report contract counts.
             quantity_unit: {$ref: '#/components/schemas/QuantityUnit', enum: [base, quote, contracts]}
             average_price: {$ref: '#/components/schemas/Decimal', description: Average execution price when supplied.}
@@ -1587,12 +2581,64 @@ components:
               description: Signed decimal funding rate when supplied by the exchange.
             next_funding_ms: {$ref: '#/components/schemas/UInt', description: Scheduled time of the next funding payment.}
     Trade:
+      allOf:
+        - {$ref: '#/components/schemas/TradeFields'}
+        - type: object
+          required: [id]
+          properties:
+            id:
+              $ref: '#/components/schemas/TradeId'
+              description: Native fill ID for individual trades. Binance aggregates carry an aggregate ID. OKX aggregates carry the last underlying trade ID.
+            recovered:
+              type: boolean
+              const: true
+              description: Present only for trades restored by automatic trade recovery.
+    HistoryTimestamp:
+      type: integer
+      minimum: 1230768000000
+      maximum: 4102444799999
+      description: Normalized UTC Unix milliseconds in 2009–2099. Requests start in 2017 or later.
+    HistoricalMarketRecord:
+      description: |
+        A version 2 exchange history row. The worker requires a known
+        source_ms to filter the observation to [from_ms, to_ms). The feed
+        determines which MarketRecord fields are present. Replay L2 in
+        file order, including checkpoints at source file boundaries.
+      allOf:
+        - {$ref: '#/components/schemas/MarketRecord'}
+        - type: object
+          properties:
+            source_ms: {$ref: '#/components/schemas/HistoryTimestamp'}
+            event_ms: {oneOf: [{$ref: '#/components/schemas/HistoryTimestamp'}, {type: 'null'}]}
+            received_ms: {$ref: '#/components/schemas/HistoryTimestamp'}
+    HistoricalTrade:
+      description: |
+        One decoded line from a normalized archive or recent trade export.
+        BingX REST quantities on Spot and trade timestamps on Futures can
+        differ from those in live reports. HTX archive IDs may repeat.
+      allOf:
+        - {$ref: '#/components/schemas/TradeFields'}
+        - type: object
+          required: [id, first_id, last_id]
+          properties:
+            id:
+              $ref: '#/components/schemas/NullableId'
+              description: |
+                Native fill or aggregate ID when available. Bybit Spot archive
+                row numbers restart each day, so the exported ID is null.
+                Some recent trades can also lack a usable execution ID.
+                Never deduplicate trades on a null ID.
+            trade_ms: {$ref: '#/components/schemas/HistoryTimestamp'}
+            event_ms: {oneOf: [{$ref: '#/components/schemas/HistoryTimestamp'}, {type: 'null'}]}
+            received_ms: {$ref: '#/components/schemas/HistoryTimestamp'}
+            recovered: false
+          oneOf:
+            - properties: {first_id: {type: 'null'}, last_id: {type: 'null'}}
+            - properties: {first_id: {type: integer}, last_id: {type: integer}}
+    TradeFields:
       type: object
-      required: [id, price, quantity, buyer_maker, trade_ms, event_ms, received_ms]
+      required: [price, quantity, buyer_maker, trade_ms, event_ms, received_ms]
       properties:
-        id:
-          $ref: '#/components/schemas/TradeId'
-          description: Native fill ID for individual trades. Binance aggregates carry an aggregate ID. OKX aggregates carry the last underlying trade ID.
         price: {$ref: '#/components/schemas/Decimal'}
         quantity: {$ref: '#/components/schemas/Decimal'}
         quantity_unit:
@@ -1617,9 +2663,7 @@ components:
             Local receipt timestamp shared by fills in the same WebSocket
             message or REST response. For recovered rows this records the
             history or replay receipt and can fall outside the snapshot interval.
-        recovered:
-          type: boolean
-          const: true
-          description: Present only for trades restored by automatic trade recovery.
+            For historical exports this records when the service fetched
+            the exchange file or public API response.
         first_id: {$ref: '#/components/schemas/NullableUInt', description: First underlying fill ID when an aggregate provides a range.}
         last_id: {$ref: '#/components/schemas/NullableUInt', description: Last underlying fill ID when an aggregate provides a range.}

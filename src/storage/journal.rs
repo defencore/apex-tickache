@@ -2,6 +2,9 @@
 //! so a damaged length cannot look like a short final write.
 
 mod index;
+mod open;
+
+pub(crate) use open::OpenTrades;
 
 use super::{JOURNAL, LEGACY_JOURNAL, MAX_ROW};
 use anyhow::{Context, Result, ensure};
@@ -276,6 +279,20 @@ pub(super) fn recover(dir: &Path, mut accept: impl FnMut(&[u8]) -> Result<()>) -
         return index::restore(dir, reader, &mut accept);
     }
     let len = reader.get_ref().metadata()?.len();
+    let valid = read_blocks(&mut reader, name, len, accept)?;
+    if valid < len {
+        // All validation and callback errors return before this point.
+        reader.get_ref().set_len(valid)?;
+    }
+    Ok(valid)
+}
+
+fn read_blocks(
+    mut reader: impl BufRead,
+    name: &str,
+    len: u64,
+    mut accept: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<u64> {
     let mut valid = 0;
     let mut payload = Vec::new();
     let mut decoded = Vec::new();
@@ -360,10 +377,6 @@ pub(super) fn recover(dir: &Path, mut accept: impl FnMut(&[u8]) -> Result<()>) -
             accept(line)?;
         }
         valid += size;
-    }
-    if valid < len {
-        // All validation and callback errors return before this point.
-        reader.get_ref().set_len(valid)?;
     }
     Ok(valid)
 }

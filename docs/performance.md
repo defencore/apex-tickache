@@ -1,8 +1,25 @@
 # Recorder performance on real market data
 
-These checks used real public feeds on Apple silicon running macOS on 2026-12-19 UTC. Use a [24–72 hour soak](soak.md) on the deployment host to set capacity limits.
+These checks used real public feeds on Apple silicon running macOS. Use a [24–72 hour soak](soak.md) on the deployment host to set capacity limits.
+
+## History exports during live recording
+
+On 2026-12-20 UTC an isolated release build recorded Binance USD-M SOLUSDT aggregate trades while preparing two low-priority [sequential exports](../README.md#queue-historical-exports) of Binance Spot BTCUSDT aggregate trades. The recorder used compact snapshots, indexed gzip and a separate archive worker process. The first result remained available when the second job started. Times run from submission until the job reached `ready` and exclude downloading the result to the client.
+
+| UTC dates in May 2025 | Rows | Network input | Reused gzip output | Time to ready | Peak sampled RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| May 5–6 | 1,611,053 | 24,062,857 B | 0 B | 20.58 s | 29.98 MiB |
+| May 5–7 | 2,483,264 | 13,044,544 B | 36,276,491 B | 12.31 s | 30.84 MiB |
+
+The second job copied two complete gzip members and fetched only May 7. Both downloads had contiguous aggregate IDs and underlying fill ranges. The overlapping rows matched after excluding retrieval time. Verify a repeat run with `reused_periods`, `reused_bytes` and `downloaded_bytes` on the job. Input and output use different formats, so their byte counts are not interchangeable.
+
+RSS sums the recorder and worker samples taken roughly every 200 ms. It can double-count shared pages or miss brief peaks. The live stream had 106 arrivals by the second completion, zero reported ID gaps and a local p99.9 of 0.113 ms. With this few arrivals that percentile is the maximum observation. The run tests reuse under light live load and cannot establish a sustained VPS latency bound.
+
+In a separate [History matrix test](../src/api/tests/history_matrix.rs), all 85 public source options returned usable data for the sampled symbols and dates. The test checked 25,420 rows across ten exchanges, including L2 replay, time bounds and schema round trips. Counts can change as recent API pages move. The [source matrix](history-coverage.drawio.png) describes integrated feeds. Always check availability for the desired pair and interval.
 
 ## 32 streams across ten exchanges
+
+This earlier live recording test ran on 2026-12-19 UTC without concurrent History conversion.
 
 **Local p99.9 was 0.555 ms overall and at most 0.940 ms per stream** during the two-writer run. Both were below the 2 ms target for this workload. The timer starts when the recorder has a complete message or REST body and ends when a decoded row enters the writer queue. This measurement excludes exchange delivery, disk sync and publication.
 

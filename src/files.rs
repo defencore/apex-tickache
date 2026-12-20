@@ -196,6 +196,10 @@ impl Tokens {
         sync_parent(&path)
     }
 
+    pub(crate) fn admin_session(&self) -> CancellationToken {
+        self.credentials.read().unwrap().admin.revoked.clone()
+    }
+
     pub fn reader_enabled(&self) -> bool {
         self.credentials.read().unwrap().reader.is_some()
     }
