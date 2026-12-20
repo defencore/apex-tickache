@@ -101,19 +101,33 @@ impl Reservation {
     }
 
     pub(crate) fn grow(&mut self, bytes: u64) -> Result<(), ApiError> {
-        let budget = &self.budget;
-        let free = budget.scratch.saturating_sub(budget.used.load(Relaxed));
-        if bytes > free
-            && let Some(raw) = self.raw.upgrade()
-        {
-            raw.evict(bytes - free);
+        if bytes == 0 {
+            return Ok(());
         }
-        budget
-            .used
-            .fetch_update(Relaxed, Relaxed, |used| {
-                used.checked_add(bytes).filter(|&n| n <= budget.scratch)
-            })
-            .map_err(|_| full())?;
+        let budget = &self.budget;
+        let mut used = budget.used.load(Relaxed);
+        let free = budget.scratch.saturating_sub(used);
+        if bytes > free {
+            if let Some(raw) = self.raw.upgrade() {
+                raw.evict(bytes - free);
+            }
+            used = budget.used.load(Relaxed);
+        }
+        // Reuse the first sample in the common case. Another downloader or
+        // converter can change the shared budget between the check and claim.
+        loop {
+            let next = used
+                .checked_add(bytes)
+                .filter(|&n| n <= budget.scratch)
+                .ok_or_else(full)?;
+            match budget
+                .used
+                .compare_exchange_weak(used, next, Relaxed, Relaxed)
+            {
+                Ok(_) => break,
+                Err(current) => used = current,
+            }
+        }
         self.bytes += bytes;
         Ok(())
     }

@@ -72,6 +72,37 @@ fn waiting_limit_and_promotion() {
 }
 
 #[test]
+fn concurrent_reservations_cannot_spend_the_same_free_space() {
+    let q = Queue::configured().unwrap();
+    let job = submit(&q, Priority::Normal, true).unwrap();
+    let mut reserved = job.job.reserve();
+    reserved.grow(q.resources.scratch - 1).unwrap();
+    let start = std::sync::Barrier::new(4);
+    let claims = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut claim = job.job.reserve();
+                    start.wait();
+                    claim.grow(1).map(|_| claim)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(claims.iter().filter(|c| c.is_ok()).count(), 1);
+    assert_eq!(q.resources.used.load(Relaxed), q.resources.scratch);
+    assert!(reserved.grow(u64::MAX).is_err());
+    drop(claims);
+    reserved.grow(1).unwrap();
+    drop(reserved);
+    assert_eq!(q.resources.used.load(Relaxed), 0);
+}
+
+#[test]
 fn bounded_results_and_disk_reservations_follow_the_last_reader() {
     let q = Queue::configured().unwrap();
     for _ in 0..FINISHED {
