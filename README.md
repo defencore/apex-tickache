@@ -410,7 +410,7 @@ Prices and quantities retain decimal strings. OKX, Gate.io, HTX, KuCoin and MEXC
 | `TICKACHE_MAX_CACHE_BYTES` | `4294967296` (4 GiB) | Suspend capture when the combined cache reaches this many bytes. Set to `0` to disable. |
 | `TICKACHE_MIN_FREE_BYTES` | `1073741824` (1 GiB) | Suspend capture when free bytes on the data volume reach or fall below this reserve, or cannot be measured. Set to `0` to disable. |
 
-Use an executable built for the VPS operating system and architecture. The included unit gives the process a private state directory, automatic recovery on failures and a 30-second systemd watchdog. It enables compact snapshots and Zstandard journals. Review [storage limits](#storage-limits) before upgrading an existing recorder. A cache already over either threshold can start suspended.
+Use an executable built for the VPS operating system and architecture. The included unit gives the process a private state directory, automatic recovery on failures and a 30-second systemd watchdog. It enables compact snapshots, indexed gzip journals and two shared writer threads. Override these choices in `/etc/apex-tickache.env` if your disk or CPU requires a different profile. Review [storage limits](#storage-limits) before upgrading an existing recorder. A cache already over either threshold can start suspended.
 
 ```sh
 sudo install -m 0755 target/release/apex-tickache /usr/local/bin/apex-tickache
@@ -470,7 +470,7 @@ Before sizing a VPS, follow the [soak test procedure](docs/soak.md). Compare the
 
 The network runtime uses two worker threads. Each saved subscription has a single writer and a bounded FIFO queue. It holds 2,048 messages by default, 128 at depths 20–99 and 32 at depths of 100 or more. Status exposes `queue_capacity` and `queue_depth`. A full queue slows the producer. Process CPU counts 100% per occupied logical core. Host CPU is measured across cores.
 
-Dedicated threads isolate writers from one another. On a small host with many streams, try `TICKACHE_WRITER_THREADS=2` to reduce the thread count. The pool runs separately from network and HTTP tasks. Each writer still processes one stream in order. A slow disk operation can delay other writers in the pool, especially when many windows close together. Compare peak queue depth and publication lag across several rotations before choosing a pool size.
+Dedicated threads isolate writers from one another. The systemd unit uses `TICKACHE_WRITER_THREADS=2` to reduce the thread count on small hosts. Set it to `0` for dedicated threads. The pool runs separately from network and HTTP tasks. Each writer still processes one stream in order. A slow disk operation can delay other writers in the pool, especially when many windows close together. Compare peak queue depth and publication lag across several rotations before choosing a pool size.
 
 Binance groups up to eight compatible aggregate trade, partial depth, mark price or liquidation streams on one WebSocket. Spot, USD-M public and USD-M market connections are separate. Native best quotes and individual Spot trades use dedicated sockets to absorb bursts independently. L2 also keeps a dedicated socket for its REST join and sequence checks. Local admission timing starts on the socket read and includes routing. Each combined reader buffers up to 32 partial books or 512 smaller frames. An overflowing reader reconnects independently. A socket failure interrupts the entire group. Normal [trade recovery](#automatic-trade-recovery) applies where available.
 
@@ -513,7 +513,7 @@ A graceful stop syncs the journal. A crash can lose queued or unsynced records. 
 | Environment variable | Standalone default | Effect |
 | --- | --- | --- |
 | `TICKACHE_JOURNAL_SYNC_MS` | `5000` | Sync dirty journals on writer ticks after this interval. Accepts 1000–3600000 ms, or 0 to disable periodic sync. Publication, staging and shutdown still force sync. |
-| `TICKACHE_JOURNAL_CODEC` | `lz4` | Choose `lz4`, `zstd` (level 1, used by the systemd unit) or `gzip` (single compression with binary checkpoints). |
+| `TICKACHE_JOURNAL_CODEC` | `lz4` | Choose `lz4`, `zstd` (level 1) or `gzip` (single compression with binary checkpoints, selected by the systemd unit). |
 | `TICKACHE_BATCH_BYTES` | `0` | Adaptive by default. Use `8192`, `16384`, `32768` or `65536` for a fixed target. |
 | `TICKACHE_COMPACT_SNAPSHOTS` | `0` | Set to `1` to pack eligible new windows into one file and save small-file allocation overhead. The systemd unit selects `1`. |
 
@@ -527,7 +527,7 @@ In one Mac comparison, the same 3,507 real SOLUSDT aggregate trades filled 30 on
 
 Set `TICKACHE_JOURNAL_CODEC=gzip` to compress each batch once and use its archive bytes for recovery. Each ATJ3 binary index entry stores the compressed and raw lengths, checksums and any trade resume key. The archive holds the original public rows. The writer can combine small batches until the next sync. It syncs the archive and its directory entries before writing the corresponding index entries. It also forces a sync when the index buffer reaches 8 KiB, including when periodic sync is off. On Linux, file data and lengths use `fdatasync` and directory changes use `fsync`.
 
-**Recovery trade-off.** A process crash can lose everything since the last committed checkpoint, including gzip bytes already visible on disk. Keep periodic sync enabled. For a shorter exposure try `TICKACHE_JOURNAL_SYNC_MS=1000` and measure disk latency. A bounded streaming pass checks the index and restores an independent Zstd journal before normal replay. Allow temporary disk space for the rebuilt journal and gzip archive. Any invalid complete checkpoint is quarantined. An incomplete last index entry and unreferenced archive tail are ignored.
+**Recovery trade-off.** A process crash can lose everything since the last committed checkpoint, including gzip bytes already visible on disk. Keep periodic sync enabled. For a shorter exposure try `TICKACHE_JOURNAL_SYNC_MS=1000` and measure disk latency. A single streaming pass validates each indexed range, replays its rows and rebuilds an independent Zstd journal. The recorder groups small checkpoints into blocks up to 64 KiB. It keeps a larger row intact. The original index remains authoritative until a synced replacement takes its place. Allow temporary disk space for the rebuilt journal and gzip archive. Any invalid complete checkpoint is quarantined. An incomplete last index entry and unreferenced archive tail are ignored.
 
 When switching codecs, an existing open window can continue with a standalone journal until rotation. Check `storage.journal_format` for the active format and `storage.journal_codec` for the configured preference. Closed archives retain their original format and digest.
 
@@ -543,6 +543,12 @@ During startup, a corrupt active journal is isolated in the same directory. The 
 
 **Quarantined files survive retention and cache clears.** Keep the evidence until you have inspected the damage and recovered any required copies. Monitor free disk space, especially on a small volume.
 
+### Startup and recovery
+
+Before replaying a stream, the recorder reclaims expired windows and keeps the latest published cursor until replay completes. It samples free space again after restoration, before starting feeds when disk protection is enabled. Recovery itself still needs working space. If the volume fills during replay, free space outside the data directory before restarting. Keep the active journal and its matching gzip file together.
+
+The supplied systemd unit allows 120 seconds for startup. While restoration advances, the service can request more time every ten seconds. Progress comes from processing stored windows or replaying data. A stalled restore stops requesting extensions. An in-process API restart uses watchdog heartbeats for progress because the unit is already running. Once startup completes, check `/api/v1/readiness` for actual feed freshness.
+
 ### Storage limits
 
 The default limits are 4 GiB for the combined logical cache and a 1 GiB free-space reserve on the data volume. Set each limit as whole bytes in the [service environment](#deploy-on-linux). Zero disables that limit independently. The service checks before starting capture and roughly every two seconds afterward. Allow room for rebuilding open archives at startup, queued writes, temporary files and repairs. Usage can exceed the thresholds between checks.
@@ -550,6 +556,19 @@ The default limits are 4 GiB for the combined logical cache and a 1 GiB free-spa
 When a limit trips, enabled streams enter `suspended`. The service drains their queues and syncs their journals. Downloads and normal retention continue. New and resumed subscriptions return HTTP 409. Existing enabled streams resume automatically once cache usage is at most 95% of the configured maximum and free space is at least 105% of the configured reserve, considering only enabled limits. Manually paused streams stay paused. A suspension can leave gaps beyond the available [trade recovery](#automatic-trade-recovery).
 
 Check **Service → Storage** or `GET /api/v1/status`. The `storage_pressure.reason` field distinguishes a full cache (`cache_limit`), low free space (`disk_reserve`) and an unavailable disk reading (`disk_unavailable`). For a full cache, wait for expiry or download needed snapshots before clearing data. For low free space, check `disk_free_bytes` on the data volume.
+
+### Estimate cache size
+
+Open **Service → Storage** or inspect `storage_forecast` in `GET /api/v1/status`. Use **Streams → Manage** for individual streams. The estimate is advisory. Only measured cache usage and disk availability can suspend recording.
+
+| Signal | Interpretation |
+| --- | --- |
+| `sampled_streams` / `enabled_streams` | A smaller numerator means the estimate is incomplete. Wait for a full window after starting or resuming a stream. |
+| `projected_cache_bytes` | Sum of the larger of current logical usage and estimated retained archive bytes for each stream. Paused and unsampled streams contribute their current usage. |
+| `cache_limit_exceeded` | The projection meets or exceeds the configured nonzero cache limit. |
+| `disk_reserve_at_risk` | Projected growth could use all free space above the reserve. A null value means the free-space reading is unavailable. |
+
+For each enabled stream, the recorder inspects at most the 60 most recent retained archives. It excludes partial windows, known gaps and pending history checks. It multiplies the mean compressed size by the number of whole intervals needed for retention. With 15-minute windows and 48-hour retention, that is 192 intervals. The estimate assumes activity in each interval and can overstate sparse feeds such as liquidations. Traffic spikes, in-progress journals, repair files, metadata and filesystem allocation can increase actual disk use. Leave room for replay before increasing the limit.
 
 ### Interpreting write metrics
 
@@ -570,6 +589,7 @@ Open **Streams → Manage → Performance and data quality** or inspect each str
 | `journal_format` | Active write format, one of `lz4`, `zstd`, `gzip`, `legacy` or null without an open window |
 | `journal_sync_ms`, `journal_codec`, `compact_snapshots` | Current writer settings |
 | `batch_bytes`, `adaptive_batching` | Current batch size target and whether it changes with the input rate |
+| `forecast_windows`, `projected_archive_bytes` | Eligible windows sampled and estimated gzip bytes at configured retention. Zero samples give a null estimate. |
 | `journal_synced_bytes` | Bytes written and synced in the active journal since opening it. Excludes replayed bytes and resets on rotation. With indexed gzip it counts checkpoint bytes in the index. |
 | `allocated_bytes`, `quarantine_bytes` | Filesystem allocation of stream files on Unix, including metadata and staging. The quarantine amount is part of the total. Directory blocks are excluded. |
 | `allocation_sample_ms` | UTC completion time of the last background size scan. Values can be null while unavailable. Scans run about once a minute. |

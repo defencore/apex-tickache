@@ -55,7 +55,8 @@ async fn termination() {
     let _ = signal::ctrl_c().await;
 }
 
-async fn run(root: PathBuf, bind: SocketAddr) -> Result<Action> {
+async fn run(root: PathBuf, bind: SocketAddr, restarting: bool) -> Result<Action> {
+    let notifier = watchdog::Notifier::connect()?;
     let listener = TcpListener::bind(bind)
         .await
         .context("Cannot bind API listener")?;
@@ -64,9 +65,8 @@ async fn run(root: PathBuf, bind: SocketAddr) -> Result<Action> {
     let tokens = Arc::new(files::Tokens::load(&root)?);
     let adapters = exchange::adapters()?;
     let stop = tokio_util::sync::CancellationToken::new();
-    let host = metrics::monitor(root.clone());
-    let engine =
-        engine::Engine::load_guarded(root.clone(), adapters, host.clone(), stop.clone()).await?;
+    let load = engine::Engine::load_guarded(root.clone(), adapters, stop.clone());
+    let (engine, host) = notifier.restore(load, restarting).await?;
     let (control, mut commands) = mpsc::channel(1);
     let jobs = TaskTracker::new();
     let router = api::router(
@@ -81,14 +81,14 @@ async fn run(root: PathBuf, bind: SocketAddr) -> Result<Action> {
         },
         origins,
     );
-    let check = engine.clone();
-    let _watchdog = watchdog::start(move || check.healthy())?;
-    tracing::info!(address=%bound,token_file=%root.join("token").display(),"APEX Tickache ready");
     let mut server = tokio::spawn(
         axum::serve(listener, router)
             .with_graceful_shutdown(stop.clone().cancelled_owned())
             .into_future(),
     );
+    let check = engine.clone();
+    let _watchdog = notifier.start(move || check.healthy())?;
+    tracing::info!(address=%bound,token_file=%root.join("token").display(),"APEX Tickache ready");
     let action = tokio::select! {
         _=termination()=>Action::Stop,
         cmd=commands.recv()=>cmd.unwrap_or(Action::Stop),
@@ -122,6 +122,7 @@ fn main() -> Result<()> {
         .unwrap_or_else(|_| "127.0.0.1:8787".into())
         .parse()?;
     let _lock = files::lock(&root)?;
+    let mut restarting = false;
     loop {
         // A restart creates a new runtime, including fresh listeners, adapters,
         // timers and tasks. The process and its exclusive directory lock stay.
@@ -129,8 +130,9 @@ fn main() -> Result<()> {
             .worker_threads(2)
             .enable_all()
             .build()?;
-        if runtime.block_on(run(root.clone(), bind))? == Action::Stop {
+        if runtime.block_on(run(root.clone(), bind, restarting))? == Action::Stop {
             return Ok(());
         }
+        restarting = true;
     }
 }

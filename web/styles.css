@@ -128,6 +128,13 @@ dt { color: var(--muted); }
 dd { text-align: right; overflow-wrap: anywhere; }
 .monitoring > div { padding: 0 22px 10px; }
 .monitoring .hint { margin: 0 22px 16px; }
+.forecast { border-top: 1px solid var(--line); padding-top: 12px; font-size: 14px; }
+.forecast .between { flex-wrap: wrap; gap: 4px 12px; }
+.forecast p { margin-top: 6px; }
+.forecast meter { display: block; width: 100%; height: 14px; margin-top: 5px; }
+.forecast meter.at-limit { --accent: #955400; }
+.forecast meter::-webkit-meter-optimum-value { background: var(--accent); }
+.forecast meter::-moz-meter-bar { background: var(--accent); }
 #notice { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); width: max-content; max-width: 92%; padding: 10px 16px; border-radius: 6px; background: var(--ink); color: white; overflow-wrap: anywhere; }
 .error { margin-block: 14px; font-size: 14px; color: var(--red); border-left: 3px solid var(--red); background: #fff2f0; padding: 10px 12px; }
 dialog { width: min(460px, 94%); padding: 24px; max-height: 92dvh; overflow-y: auto; color: var(--ink); box-shadow: 0 12px 40px #13294524; }

@@ -256,7 +256,8 @@ def capture(client, args):
                    uptime_s=status["uptime_ms"] / 1000, samples=status["samples"],
                    samples_after_ready=status["samples"] - initial["samples"], polls=len(samples),
                    ready=sum(s["ready"] for s in samples), p999_ms=status["receive_p999_ms"],
-                   streams={}, timeline=samples, storage_pressure=status["storage_pressure"])
+                   streams={}, timeline=samples, storage_pressure=status["storage_pressure"],
+                   storage_forecast=status.get("storage_forecast"))
     for field in ("cpu", "memory", "report_ms", "cache"):
         values = [s[field] for s in samples if s[field] is not None]
         results[field + "_avg"] = statistics.mean(values) if values else None

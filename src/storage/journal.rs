@@ -79,6 +79,19 @@ impl Writer {
         Self::from_file(file, dir, name, zstd)
     }
 
+    pub fn resume(&mut self, dir: &Path, valid: u64) -> Result<()> {
+        // The first replayed row opens a window while the old ATJ3 index
+        // still owns the journal path. Append only to the committed file.
+        let file = OpenOptions::new().append(true).open(dir.join(self.name))?;
+        ensure!(
+            file.metadata()?.len() == valid,
+            "Recovered journal size changed"
+        );
+        self.file = file;
+        self.recovered = valid;
+        Ok(())
+    }
+
     fn from_file(file: File, dir: &Path, name: &'static str, zstd: bool) -> Result<Self> {
         Ok(Self {
             file,
@@ -260,13 +273,7 @@ pub(super) fn recover(dir: &Path, mut accept: impl FnMut(&[u8]) -> Result<()>) -
     };
     let mut reader = BufReader::new(file);
     if name == JOURNAL && reader.fill_buf()?.starts_with(index::MAGIC) {
-        index::restore(dir, reader)?;
-        reader = BufReader::new(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(dir.join(name))?,
-        );
+        return index::restore(dir, reader, &mut accept);
     }
     let len = reader.get_ref().metadata()?.len();
     let mut valid = 0;

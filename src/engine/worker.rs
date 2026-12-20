@@ -101,11 +101,18 @@ impl Cache {
         self.integrity = store.integrity;
     }
     fn totals(&mut self) {
-        self.bytes = self.snapshots.iter().map(|s| s.bytes).sum();
-        self.gaps = self.snapshots.iter().map(|s| s.gaps).sum();
-        self.recovered = self.snapshots.iter().map(|s| s.recovered).sum();
-        self.pending_checks = self.snapshots.iter().map(|s| s.interruptions.len()).sum();
-        self.reconciliation = self.snapshots.iter().filter_map(|s| s.reconciliation).max();
+        self.bytes = 0;
+        self.gaps = 0;
+        self.recovered = 0;
+        self.pending_checks = 0;
+        self.reconciliation = None;
+        for s in &self.snapshots {
+            self.bytes = self.bytes.saturating_add(s.bytes);
+            self.gaps = self.gaps.saturating_add(s.gaps);
+            self.recovered = self.recovered.saturating_add(s.recovered);
+            self.pending_checks += s.interruptions.len();
+            self.reconciliation = self.reconciliation.max(s.reconciliation);
+        }
     }
 }
 
@@ -762,7 +769,7 @@ impl Worker {
     }
     pub(super) fn cache_bytes(&self) -> u64 {
         let cache = self.stats.cache.lock().unwrap();
-        cache.bytes + cache.current_bytes
+        cache.bytes.saturating_add(cache.current_bytes)
     }
     pub fn healthy(&self) -> bool {
         !self.tx.is_closed()
@@ -818,7 +825,11 @@ impl Worker {
         Ok(reader)
     }
 
-    pub fn status(&self, scratch: &mut crate::metrics::quality::Scratch) -> Value {
+    pub fn status(
+        &self,
+        scratch: &mut crate::metrics::quality::Scratch,
+        forecast: &mut super::pressure::Forecast,
+    ) -> Value {
         let (state, last_error) = {
             let h = self.stats.health.lock().unwrap();
             (h.state, h.error.clone())
@@ -833,17 +844,38 @@ impl Worker {
         let cache = self.stats.cache.lock().unwrap();
         let interval = self.config.interval_ms();
         let received = self.stats.last_received.load(Relaxed);
+        let used = cache.bytes.saturating_add(cache.current_bytes);
+        let (windows, projected) =
+            forecast.include(&self.config, self.enabled, used, &cache.snapshots);
+        let pending = cache.pending_checks
+            + cache
+                .active_checks
+                .as_ref()
+                .map_or(0, |(_, checks)| checks.len());
+        let snapshot_count = cache.snapshots.len();
+        let gaps = cache.gaps.saturating_add(cache.current_gaps);
+        let Cache {
+            storage,
+            integrity,
+            recovered,
+            current_rows,
+            reconciliation,
+            ..
+        } = *cache;
+        // Avoid holding the writer's manifest lock during JSON construction,
+        // histogram scans or book status reads.
+        drop(cache);
         let mut value = json!({
             "id":self.config.id(),"state":state,"last_error":last_error,
-            "storage":cache.storage,
-            "integrity":cache.integrity,
-            "freshness":freshness,"quality":quality,"recovery":recovery,"recovery_mode":self.recovery_mode,"recovered":cache.recovered,
+            "storage":storage,
+            "integrity":integrity,
+            "freshness":freshness,"quality":quality,"recovery":recovery,"recovery_mode":self.recovery_mode,"recovered":recovered,
             "last_received_ms":(received>0).then_some(received),
             "received":samples,"receive_p999_ms":receive_p999_ms,
             (if self.config.feed.is_trade() { "trade_age_p999_ms" } else { "source_age_p999_ms" }):self.stats.age.p999_ms().map(|n| n as u64),
-            "queue_depth":self.tx.max_capacity()-self.tx.capacity(),"queue_capacity":self.tx.max_capacity(),"current_rows":cache.current_rows,
-            "next_close_ms":(now_ms()/interval+1)*interval,"snapshot_count":cache.snapshots.len(),
-            "cache_bytes":cache.bytes+cache.current_bytes,"gaps":cache.gaps+cache.current_gaps,
+            "queue_depth":self.tx.max_capacity()-self.tx.capacity(),"queue_capacity":self.tx.max_capacity(),"current_rows":current_rows,
+            "next_close_ms":(now_ms()/interval+1)*interval,"snapshot_count":snapshot_count,
+            "cache_bytes":used,"gaps":gaps,
             "late_rows":self.stats.late.load(Relaxed),"reconnects":self.stats.retries.load(Relaxed),
         });
         if let Some(options) = self.config.book_options() {
@@ -858,18 +890,15 @@ impl Worker {
             value["book_sync"] = self.stats.sync.report(sync_state);
         }
         let allocation = *self.allocation.borrow();
+        value["storage"]["forecast_windows"] = json!(windows);
+        value["storage"]["projected_archive_bytes"] = json!(projected);
         value["storage"]["allocated_bytes"] = json!(allocation.allocated_bytes);
         value["storage"]["quarantine_bytes"] = json!(allocation.quarantine_bytes);
         value["storage"]["allocation_sample_ms"] = json!(allocation.allocation_sample_ms);
-        let pending = cache.pending_checks
-            + cache
-                .active_checks
-                .as_ref()
-                .map_or(0, |(_, checks)| checks.len());
         if pending > 0 {
             value["pending_checks"] = json!(pending);
         }
-        if let Some(outcome) = cache.reconciliation {
+        if let Some(outcome) = reconciliation {
             value["reconciliation"] = json!(outcome);
         }
         if let Value::Object(config) = json!(self.config) {

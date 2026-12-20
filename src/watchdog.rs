@@ -1,7 +1,16 @@
 //! systemd readiness and optional watchdog. No service manager is needed for local runs.
 
 use anyhow::Result;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use tokio::task::JoinHandle;
+
+static RESTORE_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+// Workers call this only after making progress through retained data. Coalesce
+// all updates between notifications without a timer or socket per writer.
+pub fn restore_progress() {
+    RESTORE_PROGRESS.store(true, Relaxed);
+}
 
 #[must_use = "hold the watchdog until the server shuts down"]
 pub struct Watchdog(Option<JoinHandle<()>>);
@@ -16,12 +25,25 @@ impl Drop for Watchdog {
 }
 
 #[cfg(not(unix))]
-pub fn start(_healthy: impl Fn() -> bool + Send + 'static) -> Result<Watchdog> {
-    Ok(Watchdog(None))
+pub struct Notifier;
+
+#[cfg(not(unix))]
+impl Notifier {
+    pub fn connect() -> Result<Self> {
+        Ok(Self)
+    }
+
+    pub async fn restore<T>(&self, load: impl Future<Output = Result<T>>, _: bool) -> Result<T> {
+        load.await
+    }
+
+    pub fn start(self, _: impl Fn() -> bool + Send + 'static) -> Result<Watchdog> {
+        Ok(Watchdog(None))
+    }
 }
 
 #[cfg(unix)]
-pub use systemd::start;
+pub use systemd::Notifier;
 
 #[cfg(unix)]
 mod systemd {
@@ -56,23 +78,69 @@ mod systemd {
             return Ok(None);
         }
         let timeout = usec.parse::<u64>().context("invalid WATCHDOG_USEC")?;
-        Ok((timeout > 0).then(|| Duration::from_micros(timeout) / 3))
+        Ok((timeout > 0).then(|| Duration::from_micros((timeout / 3).max(1))))
     }
 
-    pub fn start(healthy: impl Fn() -> bool + Send + 'static) -> Result<Watchdog> {
-        let Some(name) = env::var_os("NOTIFY_SOCKET") else {
-            return Ok(Watchdog(None));
-        };
-        let interval = period(
-            env::var("WATCHDOG_PID").ok().as_deref(),
-            env::var("WATCHDOG_USEC").ok().as_deref(),
-        )?;
-        let socket = UnixDatagram::unbound()?;
-        socket.set_nonblocking(true)?;
-        socket
-            .connect_addr(&address(&name)?)
-            .context("connect to systemd")?;
-        monitor(socket, interval, healthy)
+    pub struct Notifier(Option<(UnixDatagram, Option<Duration>)>);
+
+    impl Notifier {
+        pub fn connect() -> Result<Self> {
+            let Some(name) = env::var_os("NOTIFY_SOCKET") else {
+                return Ok(Self(None));
+            };
+            let interval = period(
+                env::var("WATCHDOG_PID").ok().as_deref(),
+                env::var("WATCHDOG_USEC").ok().as_deref(),
+            )?;
+            let socket = UnixDatagram::unbound()?;
+            socket.set_nonblocking(true)?;
+            socket
+                .connect_addr(&address(&name)?)
+                .context("connect to systemd")?;
+            Ok(Self(Some((socket, interval))))
+        }
+
+        pub async fn restore<T>(
+            &self,
+            load: impl Future<Output = Result<T>>,
+            restarting: bool,
+        ) -> Result<T> {
+            let Some((socket, watchdog)) = &self.0 else {
+                return load.await;
+            };
+            // The first boot is subject to TimeoutStartSec. During an API
+            // restart the unit is already running and WatchdogSec applies.
+            let (interval, message): (_, &[u8]) = if restarting {
+                let Some(period) = *watchdog else {
+                    return load.await;
+                };
+                (period, b"WATCHDOG=1")
+            } else {
+                (Duration::from_secs(10), b"EXTEND_TIMEOUT_USEC=120000000")
+            };
+            RESTORE_PROGRESS.store(false, Relaxed);
+            tokio::pin!(load);
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut load => return result,
+                    _ = tokio::time::sleep(interval) => {
+                        if RESTORE_PROGRESS.swap(false, Relaxed)
+                            && let Err(error) = socket.send(message)
+                        {
+                            tracing::warn!(%error, "Could not report restore progress to systemd");
+                        }
+                    }
+                }
+            }
+        }
+
+        pub fn start(self, healthy: impl Fn() -> bool + Send + 'static) -> Result<Watchdog> {
+            match self.0 {
+                Some((socket, interval)) => monitor(socket, interval, healthy),
+                None => Ok(Watchdog(None)),
+            }
+        }
     }
 
     fn monitor(

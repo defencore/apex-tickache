@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: APEX Tickache
-  version: 1.6.0
+  version: 1.7.0
   description: |
     The service generates the admin bearer token in the token file on first
     start. An admin can issue a separate reader token in the reader-token file.
@@ -1044,6 +1044,28 @@ components:
           type: [string, 'null']
           enum: [cache_limit, disk_reserve, disk_unavailable, null]
           description: Active limit or missing disk reading. Null while capture is allowed.
+    StorageForecast:
+      type: object
+      description: |
+        Estimate at the configured retention of each stream. Includes current
+        usage for paused streams. A forecast with fewer sampled than enabled
+        streams is incomplete. Actual storage pressure controls capture.
+      required: [enabled_streams, sampled_streams, projected_cache_bytes, cache_limit_exceeded, disk_reserve_at_risk]
+      properties:
+        enabled_streams: {type: integer, minimum: 0, maximum: 32}
+        sampled_streams: {type: integer, minimum: 0, maximum: 32}
+        projected_cache_bytes:
+          $ref: '#/components/schemas/UInt'
+          description: Sum of each stream's current logical cache size or projected archive bytes, whichever is larger.
+        cache_limit_exceeded:
+          type: boolean
+          description: True if projected bytes reach or exceed a nonzero logical cache limit.
+        disk_reserve_at_risk:
+          type: [boolean, 'null']
+          description: |
+            True if estimated additional growth could consume the free space
+            above the disk reserve. Null without a free-space sample. Allows
+            no margin for temporary files or filesystem overhead.
     StreamIntegrity:
       type: object
       description: |
@@ -1081,8 +1103,19 @@ components:
         Per-stream disk allocation, writer settings and counters. Cumulative
         write counts exclude repairs, metadata and filesystem overhead. They
         start when the writer opens and persist across cache clears.
-      required: [input_bytes, journal_bytes, archive_bytes, write_bytes_per_second, compression_ratio, last_flush_ms, last_seal_ms, peak_seal_ms, last_publication_lag_ms, peak_publication_lag_ms, peak_queue_depth, journal_format, journal_codec, batch_bytes, adaptive_batching, journal_sync_ms, journal_synced_bytes, compact_snapshots, allocated_bytes, quarantine_bytes, allocation_sample_ms]
+      required: [input_bytes, journal_bytes, archive_bytes, write_bytes_per_second, compression_ratio, last_flush_ms, last_seal_ms, peak_seal_ms, last_publication_lag_ms, peak_publication_lag_ms, peak_queue_depth, journal_format, journal_codec, batch_bytes, adaptive_batching, journal_sync_ms, journal_synced_bytes, compact_snapshots, allocated_bytes, quarantine_bytes, allocation_sample_ms, forecast_windows, projected_archive_bytes]
       properties:
+        forecast_windows:
+          type: integer
+          minimum: 0
+          maximum: 60
+          description: Eligible windows among the 60 most recent retained archives. Zero for paused streams.
+        projected_archive_bytes:
+          $ref: '#/components/schemas/NullableUInt'
+          description: |
+            Mean gzip size of complete, gap-free windows with no pending checks
+            times the number of intervals needed for retention, rounded up.
+            Assumes activity in every interval. Null with zero forecast windows.
         allocated_bytes:
           $ref: '#/components/schemas/NullableUInt'
           description: |
@@ -1246,7 +1279,7 @@ components:
       allOf:
         - {$ref: '#/components/schemas/Subscriptions'}
         - type: object
-          required: [role, reader_token_enabled, uptime_ms, samples, receive_p999_ms, cpu_percent, memory_bytes, host_cpu_percent, host_memory_bytes, host_memory_total_bytes, disk_free_bytes, storage_pressure]
+          required: [role, reader_token_enabled, uptime_ms, samples, receive_p999_ms, cpu_percent, memory_bytes, host_cpu_percent, host_memory_bytes, host_memory_total_bytes, disk_free_bytes, storage_pressure, storage_forecast]
           properties:
             role:
               type: string
@@ -1265,6 +1298,7 @@ components:
             host_memory_total_bytes: {$ref: '#/components/schemas/NullableUInt'}
             disk_free_bytes: {$ref: '#/components/schemas/NullableUInt'}
             storage_pressure: {$ref: '#/components/schemas/StoragePressure'}
+            storage_forecast: {$ref: '#/components/schemas/StorageForecast'}
     LiveCursor:
       type: string
       pattern: '^[0-9a-f]{32}:(0|[1-9][0-9]{0,19})$'

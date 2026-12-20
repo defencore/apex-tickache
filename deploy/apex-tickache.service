@@ -19,7 +19,8 @@ Environment=TICKACHE_ORIGINS=https://apex.tickache.defencore.com
 Environment=TICKACHE_MAX_CACHE_BYTES=4294967296
 Environment=TICKACHE_MIN_FREE_BYTES=1073741824
 Environment=TICKACHE_COMPACT_SNAPSHOTS=1
-Environment=TICKACHE_JOURNAL_CODEC=zstd
+Environment=TICKACHE_JOURNAL_CODEC=gzip
+Environment=TICKACHE_WRITER_THREADS=2
 EnvironmentFile=-/etc/apex-tickache.env
 WatchdogSec=30s
 TimeoutStartSec=120s

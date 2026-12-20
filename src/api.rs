@@ -247,12 +247,14 @@ async fn readiness(State(app): State<App>) -> (StatusCode, Json<Value>) {
 }
 
 async fn status(State(app): State<App>, Extension(role): Extension<Role>) -> Json<Value> {
-    let subscriptions = app.engine.status().await;
-    let mut v = if app.host.has_changed().is_err() {
-        json!(Host::default())
+    let host = if app.host.has_changed().is_err() {
+        Host::default()
     } else {
-        json!(&*app.host.borrow())
+        app.host.borrow().clone()
     };
+    let (subscriptions, forecast) = app.engine.status_with_forecast(host.disk_free_bytes).await;
+    let mut v = json!(host);
+    v["storage_forecast"] = forecast;
     v["subscriptions"] = Value::Array(subscriptions);
     v["role"] = json!(role);
     v["reader_token_enabled"] = json!(app.tokens.reader_enabled());

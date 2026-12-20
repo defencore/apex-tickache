@@ -1,5 +1,6 @@
 use super::{Adapters, Engine, Worker};
 use crate::metrics::Host;
+use crate::model::{Snapshot, Subscription};
 use anyhow::{Context, Result};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
@@ -13,6 +14,61 @@ use tokio::{sync::watch, time};
 use tokio_util::sync::CancellationToken;
 
 const POLL: Duration = Duration::from_secs(2);
+
+// Advisory only. Limit enforcement always uses actual cache and disk samples.
+#[derive(Default)]
+pub(super) struct Forecast {
+    enabled: usize,
+    sampled: usize,
+    projected: u64,
+    growth: u64,
+}
+
+impl Forecast {
+    pub(super) fn include(
+        &mut self,
+        config: &Subscription,
+        enabled: bool,
+        current: u64,
+        snapshots: &[Snapshot],
+    ) -> (usize, Option<u64>) {
+        let mut count = 0;
+        let mut bytes = 0u128;
+        if enabled {
+            self.enabled += 1;
+            // Bound status cost independently of retention. Ignore windows
+            // affected by startup, disconnects and unresolved coverage.
+            for s in snapshots.iter().rev().take(60) {
+                if !s.partial && s.gaps == 0 && s.interruptions.is_empty() {
+                    count += 1;
+                    bytes += u128::from(s.bytes);
+                }
+            }
+        }
+        let estimate = (count > 0).then(|| {
+            self.sampled += 1;
+            let windows = config.retention_ms().div_ceil(config.interval_ms());
+            let projected = (bytes * u128::from(windows)).div_ceil(count as u128);
+            u64::try_from(projected).unwrap_or(u64::MAX)
+        });
+        // A quiet stream cannot cancel the projected growth of a busy one.
+        let target = current.max(estimate.unwrap_or_default());
+        self.projected = self.projected.saturating_add(target);
+        self.growth = self.growth.saturating_add(target - current);
+        (count, estimate)
+    }
+
+    pub(super) fn report(&self, limits: &Pressure, free: Option<u64>) -> Value {
+        let limit = limits.max_cache_bytes;
+        json!({
+            "enabled_streams": self.enabled,
+            "sampled_streams": self.sampled,
+            "projected_cache_bytes": self.projected,
+            "cache_limit_exceeded": limit > 0 && self.projected >= limit,
+            "disk_reserve_at_risk": free.map(|n| self.growth >= n.saturating_sub(limits.min_free_bytes)),
+        })
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Pressure {
@@ -62,9 +118,8 @@ impl Engine {
     pub async fn load_guarded(
         root: PathBuf,
         adapters: Adapters,
-        mut host: watch::Receiver<Host>,
         stop: CancellationToken,
-    ) -> Result<Arc<Self>> {
+    ) -> Result<(Arc<Self>, watch::Receiver<Host>)> {
         crate::storage::Settings::read()?;
         let pressure = Pressure {
             max_cache_bytes: limit("TICKACHE_MAX_CACHE_BYTES", 4 << 30)?,
@@ -72,16 +127,21 @@ impl Engine {
             ..Pressure::default()
         };
         if !pressure.configured() {
-            return Self::load(root, adapters).await.map(Arc::new);
+            let engine = Self::load(root, adapters).await?;
+            let host = crate::metrics::monitor(engine.root.clone());
+            return Ok((Arc::new(engine), host));
         }
         let engine = Arc::new(Self::restore(root, adapters, pressure).await?);
-        // The initial watch value is empty until the host monitor samples the data volume.
+        // Replay and expiry can materially change available space. Only
+        // admit producers on the basis of a post-recovery disk sample.
+        let mut host = crate::metrics::monitor(engine.root.clone());
         if engine.pressure.min_free_bytes > 0 && host.borrow().disk_free_bytes.is_none() {
             let _ = time::timeout(POLL, host.changed()).await;
         }
         let free = host.borrow_and_update().disk_free_bytes;
         engine.apply_pressure(free, true, &stop).await?;
         let weak = Arc::downgrade(&engine);
+        let api_host = host.clone();
         tokio::spawn(async move {
             let mut sampled = time::Instant::now();
             loop {
@@ -103,7 +163,7 @@ impl Engine {
                 }
             }
         });
-        Ok(engine)
+        Ok((engine, api_host))
     }
 
     pub fn storage_pressure(&self) -> Value {
@@ -173,6 +233,61 @@ mod tests {
         model::{Feed, Market, Subscription},
     };
     use std::fs;
+
+    #[test]
+    fn retention_forecast_uses_complete_archives_and_only_charges_growth() -> Result<()> {
+        use crate::{model::IdPolicy, storage::Store};
+        let dir = tempfile::tempdir()?;
+        let cfg = Subscription {
+            exchange: "binance".into(),
+            market: Market::Futures,
+            symbol: "SOLUSDT".into(),
+            feed: Feed::Trades,
+            interval_minutes: 15,
+            retention_hours: 48,
+            depth: None,
+            update_ms: None,
+        };
+        let rows = exchange::recorded_trades();
+        let start = rows[0].received_ms / cfg.interval_ms() * cfg.interval_ms();
+        let mut store = Store::open(dir.path(), &cfg, start, IdPolicy::Sequential)?;
+        store.append(&rows[0])?;
+        store.tick(start + cfg.interval_ms())?;
+        let archive = &store.snapshots()[0];
+        let size = archive.bytes;
+        let mut forecast = Forecast::default();
+        assert_eq!(
+            forecast.include(&cfg, true, size, store.snapshots()),
+            (1, Some(size * 192))
+        );
+        let mut interrupted = archive.clone();
+        interrupted.partial = true;
+        assert_eq!(
+            forecast.include(&cfg, true, size, &[interrupted]),
+            (0, None)
+        );
+        assert_eq!(
+            forecast.include(&cfg, false, size, store.snapshots()),
+            (0, None)
+        );
+        let limits = Pressure {
+            max_cache_bytes: size * 194,
+            min_free_bytes: size,
+            ..Pressure::default()
+        };
+        let report = forecast.report(&limits, Some(size * 192));
+        assert_eq!(report["enabled_streams"], 2);
+        assert_eq!(report["sampled_streams"], 1);
+        assert_eq!(report["projected_cache_bytes"], size * 194);
+        assert_eq!(report["cache_limit_exceeded"], true);
+        assert_eq!(report["disk_reserve_at_risk"], true);
+        assert_eq!(
+            forecast.report(&limits, Some(size * 192 + 1))["disk_reserve_at_risk"],
+            false
+        );
+        assert!(forecast.report(&limits, None)["disk_reserve_at_risk"].is_null());
+        Ok(())
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn suspension_preserves_capture_intent_and_respects_a_manual_pause() -> Result<()> {

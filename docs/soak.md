@@ -6,7 +6,7 @@ Use [soak.py](../deploy/soak.py) on the target VPS while real subscriptions and 
 
 Use the [short capacity test](performance.md#test-a-release-build) to try settings in an isolated process. For the longer run, keep the recorder on its intended exchange mix, book depths, retention and UTC window sizes. Include normal live readers and concurrent downloads. Schedule enough time to observe several simultaneous window closures and at least one retention cycle.
 
-Record the build and writer thread count alongside the report. Check `subscriptions[].storage` in `GET /api/v1/status` for `journal_codec`, `journal_format`, `journal_sync_ms`, `compact_snapshots` and `adaptive_batching`. The monitor records the batch target in bytes. It omits these configuration fields. A resumed window can still use an older journal format until rotation.
+Record the build and writer thread count alongside the report. Check `subscriptions[].storage` in `GET /api/v1/status` for `journal_codec`, `journal_format`, `journal_sync_ms`, `compact_snapshots` and `adaptive_batching`. The monitor records the batch target in bytes. It omits these configuration fields. The supplied Linux unit selects indexed gzip (ATJ3), compact snapshots and a pool of two writer threads. A resumed window can still use an older journal format until rotation.
 
 ## Run
 
@@ -50,6 +50,7 @@ Use `service` for process totals and `streams[ID]` for each subscription. A busy
 | Batch size | `batch_bytes.min` and `batch_bytes.max` show sampled targets. Adaptive writers choose 8–64 KiB based on recent input. A constant target is possible on quiet streams. Compare with `write_bytes_per_second` and queue depth. |
 | Publication | Compare `peak_publication_lag_ms.max` with your downstream deadline. It includes scheduling, backlog and final sync. `peak_seal_ms.max` measures time inside the writer. Peaks can occur in different windows. Missing values can mean no eligible window has closed. |
 | Memory and CPU | Compare `memory_bytes` and `cpu_percent` with host load and the recorder's resource limits. Sampling can miss short spikes. |
+| Retention forecast | Compare `service.forecast_sampled_streams.last` with `service.forecast_enabled_streams.last` before using `service.projected_cache_bytes.last`. Per-stream `forecast_windows` and `projected_archive_bytes` explain the estimate. The top-level counters `forecast_cache_limit_exceeded` and `forecast_disk_reserve_at_risk` appear on the first warning and count affected polls. See [cache sizing](../README.md#estimate-cache-size). |
 | Disk space | Check `service.disk_free_bytes.min` against `min_free_bytes` and `service.cache_bytes.max` against `max_cache_bytes`. Review each stream's `allocated_bytes`. The top-level `pressure_suspensions` and `pressure_reasons` count polls while suspended. |
 
 The maximum of sampled percentiles shows the highest value observed at a poll. The report cannot reconstruct a single percentile across the whole run. Compare [writer settings](../README.md#interpreting-write-metrics) against matching workloads over several rotations before changing the pool size.

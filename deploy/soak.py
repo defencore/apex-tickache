@@ -98,6 +98,13 @@ def sample(report, status, readiness):
     record(service, subscriptions=len(streams), cache_bytes=sum(s.get("cache_bytes", 0) for s in streams))
     record(service, max_cache_bytes=pressure.get("max_cache_bytes"),
            min_free_bytes=pressure.get("min_free_bytes"))
+    forecast = status.get("storage_forecast", {})
+    record(service, projected_cache_bytes=forecast.get("projected_cache_bytes"),
+           forecast_enabled_streams=forecast.get("enabled_streams"),
+           forecast_sampled_streams=forecast.get("sampled_streams"))
+    for flag in ("cache_limit_exceeded", "disk_reserve_at_risk"):
+        if forecast.get(flag) is True:
+            increment(report, "forecast_" + flag)
     for stream in streams:
         history = report["streams"]
         if stream["id"] not in history and len(history) >= MAX_STREAMS:
@@ -132,6 +139,8 @@ def sample(report, status, readiness):
                sequence_gaps=sync.get("sequence_gaps"), resync_count=sync.get("resync_count"),
                checksum_errors=sync.get("checksum_errors"), allocated_bytes=storage.get("allocated_bytes"),
                peak_queue_depth=storage.get("peak_queue_depth"),
+               projected_archive_bytes=storage.get("projected_archive_bytes"),
+               forecast_windows=storage.get("forecast_windows"),
                batch_bytes=storage.get("batch_bytes"),
                peak_seal_ms=storage.get("peak_seal_ms"),
                last_publication_lag_ms=storage.get("last_publication_lag_ms"),

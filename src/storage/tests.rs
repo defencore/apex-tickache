@@ -1202,6 +1202,38 @@ fn indexed_gzip_replays_only_complete_checkpoints() -> Result<()> {
 }
 
 #[test]
+fn indexed_replay_failure_keeps_the_original_checkpoint_pair() -> Result<()> {
+    let root = tempdir()?;
+    let cfg = config();
+    let rows = recorded_trades();
+    let begin = start(&rows[0], &cfg);
+    let mut store = Store::open(root.path(), &cfg, begin, IdPolicy::Sequential)?;
+    store.settings.codec = Codec::Gzip;
+    store.settings.compact = true;
+    for row in &rows[..3] {
+        store.append(row)?;
+        store.shutdown()?;
+    }
+    drop(store);
+    let current = root.path().join(CURRENT);
+    let index = fs::read(current.join(JOURNAL))?;
+    let payload = fs::read(current.join(packed::FILE))?;
+    let mut count = 0;
+    let result = journal::recover(&current, |_| {
+        count += 1;
+        ensure!(count < 3, "stop before committing the replacement");
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(count, 3);
+    assert_eq!(fs::read(current.join(JOURNAL))?, index);
+    assert_eq!(fs::read(current.join(packed::FILE))?, payload);
+    let restored = Store::open(root.path(), &cfg, begin, IdPolicy::Sequential)?;
+    assert_eq!(restored.current_rows(), 3);
+    Ok(())
+}
+
+#[test]
 fn indexed_gzip_preserves_corrupt_payload_or_index_for_inspection() -> Result<()> {
     let cfg = config();
     let rows = recorded_trades();

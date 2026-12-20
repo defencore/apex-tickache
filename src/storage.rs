@@ -10,6 +10,7 @@ pub(crate) mod repair;
 pub(crate) mod staged;
 
 use std::{
+    borrow::Cow,
     collections::HashSet,
     fs::{self, File},
     io::Write,
@@ -453,7 +454,9 @@ impl Store {
         starts.sort_unstable();
         let mut snapshots = Vec::with_capacity(starts.len());
         for start_ms in starts {
-            let Some(mut snapshot) = integrity.load(dir, start_ms, interval, policy)? else {
+            let loaded = integrity.load(dir, start_ms, interval, policy)?;
+            crate::watchdog::restore_progress();
+            let Some(mut snapshot) = loaded else {
                 continue;
             };
             let path = dir.join(start_ms.to_string());
@@ -517,6 +520,9 @@ impl Store {
             totals: Totals::default(),
             settings: Settings::read()?,
         };
+        // Reclaim expired files before replay needs temporary disk space.
+        // Keep the last published cursor through replay, including retries.
+        store.expire(now_ms, true)?;
         let sealed_cursor = (store.floor_ms, store.last_id);
         match store.recover() {
             Err(error) if error.is::<journal::Corrupt>() => {
@@ -535,7 +541,15 @@ impl Store {
                 store.recent = (policy == IdPolicy::Opaque).then(Recent::default);
                 store.line.clear();
             }
-            result => result?,
+            Err(error) => {
+                // A failed replay can leave a large scratch file on a full
+                // volume. Leave the authoritative journal and archive alone.
+                if store.active.take().is_some() {
+                    let _ = fs::remove_file(dir.join(CURRENT).join(REPLAY_ARCHIVE));
+                }
+                return Err(error);
+            }
+            Ok(()) => (),
         }
         store.tick(now_ms)?;
         if history {
@@ -547,13 +561,15 @@ impl Store {
                 }
             }
         }
+        crate::watchdog::restore_progress();
         Ok(store)
     }
 
-    fn journal_row(&mut self, line: &[u8]) -> Result<Record> {
-        self.line.clear();
-        self.line.extend_from_slice(line);
-        let row: Record = if self.line.starts_with(br#"{"resume_after":"#) {
+    fn journal_row<'a>(&mut self, line: &'a [u8]) -> Result<(Record, Cow<'a, [u8]>)> {
+        // Ordinary rows are already the public NDJSON bytes. Borrow them
+        // from the decoder, including large L2 checkpoints. Only a private
+        // resume marker requires reconstructing the public trade line.
+        let (row, public) = if line.starts_with(br#"{"resume_after":"#) {
             #[derive(serde::Deserialize)]
             struct Resume {
                 resume_after: TradeKey,
@@ -563,14 +579,14 @@ impl Store {
                 self.policy == IdPolicy::Opaque && self.feed == Feed::Trades,
                 "Invalid recovery marker"
             );
-            let resume: Resume = serde_json::from_slice(&self.line)?;
+            let resume: Resume = serde_json::from_slice(line)?;
             self.resume = Some(resume.resume_after);
-            self.line.clear();
-            serde_json::to_writer(&mut self.line, &resume.trade)?;
-            self.line.push(b'\n');
-            Record::Trade(resume.trade)
+            let mut public = serde_json::to_vec(&resume.trade)?;
+            public.push(b'\n');
+            (Record::Trade(resume.trade), Cow::Owned(public))
         } else {
-            serde_json::from_slice(&self.line).context("invalid journal row")?
+            let row = serde_json::from_slice(line).context("invalid journal row")?;
+            (row, Cow::Borrowed(line))
         };
         match &row {
             Record::Observation(data) => data.validate(self.feed)?,
@@ -592,30 +608,36 @@ impl Store {
         } else {
             ensure!(!row.is_book_delta(), "L2 window must start with a snapshot");
         }
-        Ok(row)
+        Ok((row, public))
     }
 
     fn recover(&mut self) -> Result<()> {
         let current = self.dir.join(CURRENT);
+        let mut processed = 0usize;
         let valid = journal::recover(&current, |line| {
-            let row = self
+            let (row, public) = self
                 .journal_row(line)
                 .context(journal::Corrupt("invalid journal row"))?;
             // A writer error here can be ENOSPC or another transient I/O
             // failure. Never classify it as an error in the source data.
             ensure!(
-                self.record(&row, true)?,
+                self.record(&row, Some(&public))?,
                 journal::Corrupt("out-of-order journal")
             );
+            processed += line.len();
+            if processed >= 1 << 20 {
+                crate::watchdog::restore_progress();
+                processed = 0;
+            }
             Ok(())
         })?;
         if let Some(window) = &mut self.active {
+            window.journal.resume(&current, valid)?;
             fs::rename(
                 current.join(REPLAY_ARCHIVE),
                 current.join(window.archive_name),
             )?;
             Window::discard_stale_files(&current, Some(window.archive_name))?;
-            window.journal.recovered = valid;
             window.last_tick_bytes = window.stats.bytes;
         }
         Ok(())
@@ -628,7 +650,7 @@ impl Store {
 
     /// Returns false for a duplicate trade or a late row in a sealed interval.
     pub fn append_record(&mut self, row: &Record) -> Result<bool> {
-        self.record(row, false)
+        self.record(row, None)
     }
 
     /// The normalized JSON line including its newline, valid after an accepted append.
@@ -684,7 +706,8 @@ impl Store {
         self.late_index(row).map(|i| &self.snapshots[i])
     }
 
-    fn record(&mut self, row: &Record, replay: bool) -> Result<bool> {
+    fn record(&mut self, row: &Record, replay_line: Option<&[u8]>) -> Result<bool> {
+        let replay = replay_line.is_some();
         let start = row.received_ms() / self.interval * self.interval;
         if start < self.floor_ms {
             // Never rewrite published bytes or mark the next window on
@@ -744,7 +767,13 @@ impl Store {
             .map_or(0, |(last, next)| next - last - 1);
         let active = self.active.as_mut().expect("window initialized above");
         let resume = self.resume.take();
-        active.write(row.id(), missing, &self.line, replay, resume.as_ref())?;
+        active.write(
+            row.id(),
+            missing,
+            replay_line.unwrap_or(&self.line),
+            replay,
+            resume.as_ref(),
+        )?;
         let source = match row {
             Record::Trade(t) => Some(t.trade_ms),
             Record::Observation(o) => {
@@ -883,11 +912,21 @@ impl Store {
                 window.flush_batch()?;
             }
         }
+        self.expire(now_ms, false)
+    }
+
+    fn expire(&mut self, now_ms: u64, restoring: bool) -> Result<()> {
         // Keep the interval overlapping the retention cutoff so no in-range rows are lost.
         let cutoff = now_ms.saturating_sub(self.retention);
-        let expired = self.snapshots.partition_point(|s| s.end_ms <= cutoff);
+        let mut expired = self.snapshots.partition_point(|s| s.end_ms <= cutoff);
+        if restoring && expired == self.snapshots.len() {
+            expired = expired.saturating_sub(1);
+        }
         for snapshot in &self.snapshots[..expired] {
             self.retire(&self.dir.join(snapshot.start_ms.to_string()))?;
+            if restoring {
+                crate::watchdog::restore_progress();
+            }
         }
         self.snapshots.drain(..expired);
         if expired > 0 && self.snapshots.is_empty() && self.active.is_none() {

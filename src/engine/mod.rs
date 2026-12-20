@@ -263,12 +263,26 @@ impl Engine {
     }
 
     pub async fn status(&self) -> Vec<serde_json::Value> {
+        self.collect_status(&mut pressure::Forecast::default())
+            .await
+    }
+
+    pub async fn status_with_forecast(
+        &self,
+        free: Option<u64>,
+    ) -> (Vec<serde_json::Value>, serde_json::Value) {
+        let mut forecast = pressure::Forecast::default();
+        let streams = self.collect_status(&mut forecast).await;
+        (streams, forecast.report(&self.pressure, free))
+    }
+
+    async fn collect_status(&self, forecast: &mut pressure::Forecast) -> Vec<serde_json::Value> {
         let mut scratch = crate::metrics::quality::Scratch::default();
         self.workers
             .lock()
             .await
             .values()
-            .map(|w| w.status(&mut scratch))
+            .map(|w| w.status(&mut scratch, forecast))
             .collect()
     }
     pub(crate) async fn live(

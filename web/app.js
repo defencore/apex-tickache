@@ -409,7 +409,43 @@ function renderIntegrity() {
   }
 }
 
-function renderStorage(pressure, disk) {
+function storageForecast(forecast, pressure) {
+  const {enabled_streams: enabled, sampled_streams: sampled, projected_cache_bytes: projected} = forecast;
+  const limit = pressure.max_cache_bytes;
+  const partial = sampled < enabled;
+  const estimate = sampled
+    ? bytes(projected) + (limit > 0 ? " of " + bytes(limit) : "") + (partial ? " (partial)" : "")
+    : "Waiting for a full window";
+  const summary = element("div", "between",
+    element("strong", "", "Projected cache · " + estimate),
+    element("span", "sub", "Streams sampled · " + number(sampled) + " of " + number(enabled)));
+  const panel = element("div", "forecast", summary);
+  if (sampled && limit > 0) {
+    const meter = element("meter", forecast.cache_limit_exceeded ? "at-limit" : "");
+    meter.max = limit;
+    meter.value = Math.min(projected, limit);
+    meter.setAttribute("aria-label", "Projected share of cache limit");
+    meter.setAttribute("aria-valuetext", bytes(projected) + " of " + bytes(limit));
+    panel.append(meter);
+  }
+  const warnings = [];
+  if (forecast.cache_limit_exceeded) warnings.push("The projected cache reaches the cache limit.");
+  if (forecast.disk_reserve_at_risk) warnings.push(pressure.min_free_bytes
+    ? "Projected growth could consume the disk reserve."
+    : "Projected growth could fill the disk.");
+  if (warnings.length) {
+    warnings.push(forecast.disk_reserve_at_risk
+      ? "Free up disk space or shorten retention."
+      : "Review retention or check free disk space before raising the limit.");
+  }
+  if (forecast.disk_reserve_at_risk == null) warnings.push("Disk headroom is unknown.");
+  if (warnings.length) panel.append(element("p", "caution", warnings.join(" ")));
+  panel.append(element("p", "sub", "Estimates assume activity in every interval and use recent complete windows. " +
+    "Allow extra space for traffic spikes, temporary journals and filesystem overhead."));
+  return panel;
+}
+
+function renderStorage(pressure, disk, forecast) {
   const alert = $("#storage-alert");
   alert.hidden = !pressure?.suspended;
   if (pressure?.suspended) {
@@ -430,7 +466,8 @@ function renderStorage(pressure, disk) {
       totals[key] = totals[key] == null || storage?.[key] == null ? null : totals[key] + storage[key];
     }
   }
-  $("#storage-metrics").replaceChildren(details({
+  const metrics = $("#storage-metrics");
+  metrics.replaceChildren(details({
     ...disk,
     ...(totals.allocated_bytes != null ? {"Allocated on disk": bytes(totals.allocated_bytes)} : {}),
     ...(totals.quarantine_bytes ? {"In quarantine": bytes(totals.quarantine_bytes)} : {}),
@@ -438,6 +475,7 @@ function renderStorage(pressure, disk) {
     "Free space reserve": pressure.min_free_bytes === 0 ? "Disabled" : bytes(pressure.min_free_bytes),
     ...writeMetrics(totals),
   }));
+  if (forecast?.enabled_streams) metrics.append(storageForecast(forecast, pressure));
 }
 
 function render(status) {
@@ -447,7 +485,7 @@ function render(status) {
   renderIntegrity();
   const totalBytes = streams.reduce((total, s) => total + s.cache_bytes, 0);
   const disk = {"Logical cache": bytes(totalBytes), "Free disk": bytes(status.disk_free_bytes)};
-  renderStorage(status.storage_pressure, disk);
+  renderStorage(status.storage_pressure, disk, status.storage_forecast);
   $("#resources").replaceChildren(details({
     "Service CPU": percent(status.cpu_percent),
     "Host CPU": percent(status.host_cpu_percent),
@@ -560,6 +598,11 @@ function streamSummary(s) {
     "Window": s.interval_minutes + " min", "Retention": s.retention_hours + " h",
     "Open rows": number(s.current_rows), "Next close": hasNextClose(s) ? stamp(s.next_close_ms) + " UTC" : "—",
     "Snapshots": number(s.snapshot_count), "Logical cache": bytes(s.cache_bytes),
+    ...(s.storage?.forecast_windows != null && s.state !== "paused" ? {
+      ["Projected archives (" + s.retention_hours + " h)"]: s.storage.projected_archive_bytes == null
+        ? "Waiting for a full window" : bytes(s.storage.projected_archive_bytes),
+      "Full windows sampled": number(s.storage.forecast_windows),
+    } : {}),
   }));
   if (s.integrity?.quarantined_windows) summary.append(element("p", "error", quarantineNote(s)));
   if (s.last_error) summary.append(element("p", "error", s.last_error));

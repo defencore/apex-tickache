@@ -21,6 +21,8 @@ The recorder ran for 130 seconds after readiness with two shared writer threads,
 
 The first window of each stream was marked partial because recording began mid-minute. The next 32 windows covered a full minute each. The download total excludes rows in open windows. The live total covers only the four subscriptions with readers.
 
+The 32 full windows from the same minute contained 1,644,228 compressed bytes. Extrapolating that one minute to 48 hours gives about 4.41 GiB of gzip data, above the default 4 GiB logical limit. This illustrates sensitivity to the workload. Different intervals, traffic and book depth change the result. New capacity reports include the final [storage forecast](../README.md#estimate-cache-size) at the test subscriptions’ actual retention settings.
+
 ### Observed 32-stream runs
 
 All runs used compact snapshots and a five-second sync target. Build `7440dab` used adaptive batches. The market workload, number of UTC boundaries and other activity on the Mac varied between runs. These results cannot isolate the effect of the writer pool or codec.

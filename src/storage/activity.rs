@@ -85,7 +85,7 @@ pub(super) struct Totals {
     pub peak_publication_lag_ms: Option<u64>,
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Clone, Copy, Default, serde::Serialize)]
 pub(crate) struct Activity {
     pub input_bytes: u64,
     pub journal_bytes: u64,

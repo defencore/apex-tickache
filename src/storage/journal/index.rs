@@ -4,7 +4,7 @@
 use super::{Corrupt, JOURNAL, MAX_BLOCK, Writer, check_row};
 use crate::{
     model::TradeKey,
-    storage::{ARCHIVE, MAX_ROW, activity::Archive, packed},
+    storage::{ARCHIVE, MAX_BATCH, MAX_ROW, activity::Archive, packed},
 };
 use anyhow::{Context, Result, ensure};
 use flate2::{Decompress, FlushDecompress, write::GzEncoder};
@@ -76,21 +76,24 @@ impl Writer {
     }
 }
 
-// On a restart, detach the index from its payload before the usual replay
-// replaces the unfinished gzip. The original pair remains authoritative
-// until the standalone ATJ2 replacement has been synced and renamed.
-pub(super) fn restore(dir: &Path, index: BufReader<File>) -> Result<()> {
+// Rebuild the standalone journal and the writer state from the same decoded
+// bytes. The original index and gzip remain authoritative until commit.
+pub(super) fn restore(
+    dir: &Path,
+    index: BufReader<File>,
+    accept: &mut impl FnMut(&[u8]) -> Result<()>,
+) -> Result<u64> {
     let temp = dir.join(REBUILD);
     if temp.try_exists()? {
         fs::remove_file(&temp)?;
     }
     let result = (|| {
         let mut writer = Writer::from_file(File::create_new(&temp)?, dir, JOURNAL, true)?;
-        decode(dir, index, &mut writer)?;
+        decode(dir, index, &mut writer, accept)?;
         writer.sync()?;
         fs::rename(&temp, dir.join(JOURNAL))?;
         File::open(dir)?.sync_all()?;
-        Ok(())
+        Ok(writer.written)
     })();
     if result.is_err() {
         let _ = fs::remove_file(temp);
@@ -118,13 +121,20 @@ fn payload(dir: &Path) -> Result<BufReader<File>> {
     found.context(Corrupt("Missing gzip payload"))
 }
 
-fn decode(dir: &Path, mut index: BufReader<File>, writer: &mut Writer) -> Result<()> {
+fn decode(
+    dir: &Path,
+    mut index: BufReader<File>,
+    writer: &mut Writer,
+    accept: &mut impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
     let mut remaining = index.get_ref().metadata()?.len();
     let mut archive = payload(dir)?;
     let mut deflate = Decompress::new(false);
     let mut compressed = Vec::new();
     let mut decoded = Vec::new();
     let mut key = Vec::new();
+    let mut pending = Vec::with_capacity(MAX_BATCH);
+    let mut wrapped = Vec::new();
     let mut header = [0; HEADER];
     while remaining >= HEADER as u64 {
         index.read_exact(&mut header)?;
@@ -186,11 +196,8 @@ fn decode(dir: &Path, mut index: BufReader<File>, writer: &mut Writer) -> Result
                 && rows.ends_with(b"\n"),
             Corrupt("Invalid decoded gzip checkpoint")
         );
-        for line in rows.split_inclusive(|&b| b == b'\n') {
-            check_row(line)?;
-        }
-        if key.is_empty() {
-            writer.append(rows)?;
+        let batch = if key.is_empty() {
+            rows
         } else {
             let _: TradeKey =
                 serde_json::from_slice(&key).context(Corrupt("Invalid resume key"))?;
@@ -198,7 +205,7 @@ fn decode(dir: &Path, mut index: BufReader<File>, writer: &mut Writer) -> Result
                 !rows[..raw - 1].contains(&b'\n'),
                 Corrupt("Invalid resumed trade")
             );
-            let mut wrapped = Vec::with_capacity(raw + extra + 32);
+            wrapped.clear();
             wrapped.extend_from_slice(br#"{"resume_after":"#);
             wrapped.extend_from_slice(&key);
             wrapped.extend_from_slice(br#","trade":"#);
@@ -208,8 +215,26 @@ fn decode(dir: &Path, mut index: BufReader<File>, writer: &mut Writer) -> Result
                 wrapped.len() <= MAX_BLOCK,
                 Corrupt("Oversized resumed trade")
             );
-            writer.append(&wrapped)?;
+            wrapped.as_slice()
+        };
+        for line in batch.split_inclusive(|&b| b == b'\n') {
+            check_row(line)?;
+            accept(line)?;
         }
+        // Small checkpoints share a Zstd block. Never split a row or
+        // copy a large book checkpoint into a second batch buffer.
+        if !pending.is_empty() && pending.len() + batch.len() > MAX_BATCH {
+            writer.append(&pending)?;
+            pending.clear();
+        }
+        if batch.len() >= MAX_BATCH {
+            writer.append(batch)?;
+        } else {
+            pending.extend_from_slice(batch);
+        }
+    }
+    if !pending.is_empty() {
+        writer.append(&pending)?;
     }
     // A short final index entry or gzip data without a corresponding entry
     // belongs to a batch whose append never completed.
