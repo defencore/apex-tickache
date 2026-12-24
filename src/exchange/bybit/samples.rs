@@ -4,7 +4,7 @@ use super::super::ticker::{Output, Tick};
 use super::{Bybit, Rest, category, decode, deserialize_ms, epoch_ms};
 use crate::{
     engine::Sink,
-    model::{Feed, MarketData, Observation, Subscription, TradeId, now_ms},
+    model::{Feed, MarketData, Observation, Subscription, TradeId},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -143,10 +143,11 @@ async fn poll(
     let mut first = true;
     loop {
         let next = Instant::now() + Duration::from_secs(1);
-        let body = rest.request(url).await?;
-        let received = Instant::now();
-        let received_ms = now_ms();
-        ensure!(body.len() <= 64 * 1024, "Oversized Bybit snapshot");
+        let sink = match &output {
+            Output::Direct(sink) => Some(&**sink),
+            Output::Ticker(_) => None,
+        };
+        let (body, received, received_ms) = rest.request(url, 64 << 10, sink).await?;
         match &mut output {
             Output::Direct(sink) => {
                 let row = order_book(&body, wire, depth, received_ms)?;

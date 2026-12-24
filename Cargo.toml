@@ -34,8 +34,17 @@ tracing-subscriber = "0.3"
 zip = { version = "8.6", default-features = false, features = ["deflate-flate2"] }
 zstd = { version = "0.13", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+
+# The test profile inherits these settings. Keep source locations for
+# backtraces without accumulating per-edit incremental build caches.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
 
 [profile.release]
 lto = "thin"

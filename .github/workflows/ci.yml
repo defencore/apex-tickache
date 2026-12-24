@@ -1,6 +1,6 @@
 name: CI
 
-on: [push, pull_request]
+on: [push, pull_request, workflow_call]
 
 permissions:
   contents: read
@@ -13,9 +13,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Reject tracked local files and recordings
+        run: |
+          tracked=$(git ls-files --cached --ignored --exclude-per-directory=.gitignore)
+          if [[ -n "$tracked" ]]; then
+            echo "::error::Tracked files match repository ignore rules. Remove them from the Git index."
+            printf '%s\n' "$tracked"
+            exit 1
+          fi
       - run: rustup component add rustfmt clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: python3 tests/check_diagrams.py
+      - run: python3 -B -m unittest discover -s tests -p test_soak.py
+      - run: ruby tests/check_contract.rb
+      - run: node tests/check_dashboard.mjs target/debug/apex-tickache
+      - run: python3 -B deploy/capacity.py --help && python3 -B deploy/soak.py --help
       - run: bash deploy/prepare-pages.sh "$RUNNER_TEMP/dashboard"

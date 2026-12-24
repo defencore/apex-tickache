@@ -1,11 +1,13 @@
 //! Bitget V3 public channels and V2 native execution history.
-use super::common::{Catalog, Client, Instruments, Pairs, Socket, check_amount, epoch_ms, pace};
+use super::common::{
+    Catalog, Client, Instruments, Pairs, Socket, check_trade_amount, epoch_ms, pace,
+};
+use super::shared::liquidations;
 use super::ticker::{Channels, Output, SocketStream, Tick};
 use crate::{
     engine::{BookFault, Sink},
     model::{
         Exchange, Feed, HistoryMode, Market, MarketData, Observation, Subscription, Trade, TradeId,
-        now_ms,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -112,8 +114,8 @@ impl Fill<'_> {
             !self.i.is_empty() && self.i.len() <= 32 && self.i.bytes().all(|b| b.is_ascii_digit()),
             "Invalid Bitget execution ID"
         );
-        check_amount(&self.p)?;
-        check_amount(&self.v)?;
+        check_trade_amount(&self.p)?;
+        check_trade_amount(&self.v)?;
         Ok(Trade {
             id: TradeId::Text(self.i),
             recovered: event_ms.is_none(),
@@ -216,15 +218,14 @@ struct Ticker {
 struct Liquidation<'a> {
     symbol: &'a str,
     side: Side,
-    price: String,
-    amount: String,
+    price: &'a str,
+    amount: &'a str,
     ts: &'a str,
 }
 
 async fn deliver(
     output: &mut Output<'_>,
     config: &Subscription,
-    wire: &str,
     frame: Frame<'_>,
     received: Instant,
     received_ms: u64,
@@ -317,36 +318,6 @@ async fn deliver(
                 sink.observe(row, received).await?;
             }
         }
-        Feed::Liquidations => {
-            // This product-wide channel reports at most one liquidation per
-            // position side and instrument each second. Amounts are in USDT.
-            let entries: Vec<Liquidation> = serde_json::from_str(data)?;
-            for entry in entries.into_iter().filter(|row| row.symbol == wire) {
-                let side = match entry.side {
-                    Side::Buy => "sell",
-                    Side::Sell => "buy",
-                };
-                sink.observe(
-                    Observation {
-                        id: TradeId::Absent,
-                        source_ms: Some(epoch_ms(entry.ts.parse()?)?),
-                        event_ms: Some(event),
-                        received_ms,
-                        data: MarketData::Liquidations {
-                            side: side.into(),
-                            price: entry.price,
-                            price_type: "liquidation".into(),
-                            quantity: entry.amount,
-                            quantity_unit: "quote".into(),
-                            average_price: None,
-                            filled_quantity: None,
-                        },
-                    },
-                    received,
-                )
-                .await?;
-            }
-        }
         _ => bail!("Unsupported Bitget feed"),
     }
     Ok(())
@@ -358,22 +329,26 @@ pub struct Bitget {
     futures: Catalog,
     next_request: Mutex<Instant>,
     channels: Channels,
+    liquidations: liquidations::Liquidations,
 }
 
 impl Bitget {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            client: Client::new()?,
+            client: Client::new("bitget")?,
             spot: Catalog::default(),
             futures: Catalog::default(),
             next_request: Mutex::new(Instant::now()),
             channels: Channels::default(),
+            liquidations: Default::default(),
         })
     }
 
-    async fn get(&self, path: &str) -> Result<Vec<u8>> {
+    async fn get(&self, path: &str, max_bytes: usize) -> Result<super::common::TimedBody> {
         pace(&self.next_request, Duration::from_millis(125)).await;
-        self.client.get(&format!("{REST}/{path}")).await
+        self.client
+            .get_timed(&format!("{REST}/{path}"), max_bytes)
+            .await
     }
 
     async fn catalog(&self, market: Market) -> Result<Arc<Instruments>> {
@@ -386,7 +361,11 @@ impl Bitget {
         };
         catalog
             .load(async {
-                let body = self.get(path).await?;
+                let url = format!("{REST}/{path}");
+                let body = self
+                    .client
+                    .get_catalog(&url, &self.next_request, Duration::from_millis(125))
+                    .await?;
                 tokio::task::spawn_blocking(move || instruments(&body, market)).await?
             })
             .await
@@ -410,7 +389,12 @@ impl Exchange for Bitget {
             Feed::Liquidations,
             Feed::OpenInterest,
             Feed::MarkPrice,
+            Feed::Kline,
         ]
+    }
+
+    async fn kline_symbol(&self, config: &Subscription) -> Result<String> {
+        self.symbol(config).await
     }
 
     async fn pairs(&self, market: Market) -> Result<Vec<String>> {
@@ -423,6 +407,15 @@ impl Exchange for Bitget {
         } else {
             HistoryMode::None
         }
+    }
+
+    async fn history_with_anchor(
+        &self,
+        config: &Subscription,
+        cursor: &TradeId,
+    ) -> Result<Vec<Trade>> {
+        self.history(config, Some(&super::inclusive_cursor(cursor)?))
+            .await
     }
 
     async fn history(&self, config: &Subscription, before: Option<&TradeId>) -> Result<Vec<Trade>> {
@@ -447,12 +440,7 @@ impl Exchange for Bitget {
             Some(_) => bail!("Expected a Bitget trade ID string"),
             None => None,
         };
-        let body = self.get(&path).await?;
-        let received_ms = now_ms();
-        ensure!(
-            body.len() <= 128 * 1024,
-            "Oversized Bitget history response"
-        );
+        let (body, _, received_ms) = self.get(&path, 128 << 10).await?;
         let fills = decode::<Fill>(&body)?;
         ensure!(fills.len() <= PAGE_SIZE, "Oversized Bitget history page");
         let mut rows = Vec::with_capacity(fills.len());
@@ -478,7 +466,76 @@ impl Exchange for Bitget {
             "Unsupported Bitget subscription"
         );
         let wire = self.symbol(config).await?;
+        if config.feed == Feed::Liquidations {
+            return self
+                .liquidations
+                .follow::<Self>(wire, self.channels.next.clone(), sink)
+                .await;
+        }
         self.channels.stream::<Self>(config, wire, sink).await
+    }
+}
+
+const LIQUIDATIONS: Channel<'static> = Channel {
+    inst_type: "usdt-futures",
+    topic: "liquidation",
+    symbol: None,
+};
+
+impl liquidations::Source for Bitget {
+    const URL: &'static str = PUBLIC;
+    const SPACING: Duration = Duration::from_millis(1100);
+    const HEARTBEAT: Duration = Duration::from_secs(30);
+
+    fn subscribe() -> String {
+        json!({"op":"subscribe","args":[LIQUIDATIONS]}).to_string()
+    }
+
+    fn decode(text: &str, received_ms: u64, targets: &mut liquidations::Targets) -> Result<bool> {
+        let frame: Frame = serde_json::from_str(text)?;
+        if frame.event == Some("error") {
+            bail!(
+                "Bitget rejected request: {}",
+                frame.msg.unwrap_or("Unknown error")
+            );
+        }
+        ensure!(
+            frame.arg.as_ref() == Some(&LIQUIDATIONS),
+            "Unexpected Bitget channel"
+        );
+        if frame.event == Some("subscribe") {
+            return Ok(true);
+        }
+        ensure!(frame.event.is_none(), "Unexpected Bitget message");
+        let event = epoch_ms(frame.ts.context("Missing Bitget publication time")?)?;
+        let data = frame.data.context("Missing Bitget stream payload")?.get();
+        // This product-wide feed reports amounts in USDT and the position
+        // side, the opposite of the liquidation order.
+        for entry in serde_json::from_str::<Vec<Liquidation>>(data)? {
+            let Some(rows) = targets.rows(entry.symbol) else {
+                continue;
+            };
+            let side = match entry.side {
+                Side::Buy => "sell",
+                Side::Sell => "buy",
+            };
+            rows.push(Observation {
+                id: TradeId::Absent,
+                source_ms: Some(epoch_ms(entry.ts.parse()?)?),
+                event_ms: Some(event),
+                received_ms,
+                data: MarketData::Liquidations {
+                    side: side.into(),
+                    price: entry.price.into(),
+                    price_type: "liquidation".into(),
+                    quantity: entry.amount.into(),
+                    quantity_unit: "quote".into(),
+                    average_price: None,
+                    filled_quantity: None,
+                },
+            });
+        }
+        Ok(false)
     }
 }
 
@@ -496,7 +553,6 @@ impl SocketStream for Bitget {
             Feed::OrderBookL2 => "books50",
             Feed::BookTicker => "books1",
             Feed::OpenInterest | Feed::MarkPrice => "ticker",
-            Feed::Liquidations => "liquidation",
             _ => bail!("Unsupported Bitget feed"),
         };
         let channel = Channel {
@@ -506,7 +562,7 @@ impl SocketStream for Bitget {
                 "usdt-futures"
             },
             topic,
-            symbol: (config.feed != Feed::Liquidations).then_some(wire.as_str()),
+            symbol: Some(wire.as_str()),
         };
         // The public connection budget is shared across all markets.
         pace(next, Duration::from_millis(1100)).await;
@@ -561,7 +617,6 @@ impl SocketStream for Bitget {
                 deliver(
                     &mut output,
                     config,
-                    &wire,
                     frame,
                     received,
                     received_ms,
@@ -622,6 +677,7 @@ mod tests {
                 market,
                 symbol: "BTCUSDT".into(),
                 feed: Feed::Trades,
+                kline_interval: None,
                 interval_minutes: 1,
                 retention_hours: 1,
                 depth: None,
@@ -633,6 +689,8 @@ mod tests {
                 "Not enough live Bitget trades to check pagination"
             );
             let older = client.history(&config, Some(&page[0].id)).await?;
+            let anchored = client.history_with_anchor(&config, &page[0].id).await?;
+            assert_eq!(anchored[0].key(), page[0].key());
             ensure!(
                 older.len() >= page.len() - 1,
                 "Missing Bitget history overlap"

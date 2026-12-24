@@ -1,7 +1,7 @@
 //! The same table drives discovery, validation and file planning. Live-only
 //! streams are listed separately by the recorder's market catalog.
 use super::{Feed, MAX_DAYS, Market};
-use crate::exchange::{history_metrics, history_trades, more_files};
+use crate::exchange::{history_metrics, history_trades, kline, more_files};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Copy, Clone, Debug, PartialEq, Eq)]
@@ -10,6 +10,45 @@ pub(crate) enum Kind {
     Archive,
     Recent,
     Samples,
+}
+
+/// How a consumer may join an overlapping export to Live for the same
+/// exchange, market, symbol, feed and (for candles) interval. This is
+/// independent of how much of the requested range the source covers.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MergeStrategy {
+    NativeId,
+    TradeMsAndId,
+    CandleOpenMs,
+    SingleSource,
+}
+
+pub(crate) fn merge_strategy(
+    exchange: &str,
+    market: Market,
+    feed: Feed,
+    source: Kind,
+) -> MergeStrategy {
+    use MergeStrategy::*;
+    if feed == Feed::Kline {
+        return CandleOpenMs;
+    }
+    if !feed.is_trade() {
+        return SingleSource;
+    }
+    match (exchange, market, source) {
+        ("binance" | "okx", _, _) => NativeId,
+        // These REST routes use the same identity as the recovery
+        // adapter. Keep the timestamp for opaque and non-monotonic IDs.
+        ("bybit" | "kucoin" | "bitget" | "gate" | "hyperliquid", _, Kind::Recent)
+        | ("mexc", Market::Futures, Kind::Recent)
+        | ("htx", Market::Spot, Kind::Recent) => TradeMsAndId,
+        // A numeric-looking archive ID need not match its socket ID.
+        // Select exactly one source for each overlapping interval when
+        // timestamps or IDs are absent, incompatible or unverified.
+        _ => SingleSource,
+    }
 }
 
 #[derive(Serialize, Copy, Clone, PartialEq, Eq)]
@@ -32,12 +71,19 @@ pub(crate) struct Source<'a> {
 #[derive(Serialize)]
 pub(super) struct Offer {
     pub source: Kind,
+    merge_strategy: MergeStrategy,
     pub feed: Feed,
     pub period: Period,
     pub max_files: u64,
     pub utc_offset_minutes: u16,
     pub quotes: &'static [&'static str],
     pub schema_version: u8,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub kline_intervals: &'static [&'static str],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_days: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) recent_limits: Option<history_trades::RecentLimits>,
     note: &'static str,
 }
 
@@ -61,6 +107,7 @@ pub(super) fn options(exchange: &str, market: Market) -> Vec<Offer> {
         };
         offers.push(Offer {
             source,
+            merge_strategy: merge_strategy(exchange, market, feed, source),
             feed,
             period,
             max_files: match period {
@@ -72,6 +119,14 @@ pub(super) fn options(exchange: &str, market: Market) -> Vec<Offer> {
             utc_offset_minutes: offset,
             quotes,
             schema_version: if feed.is_trade() { 1 } else { 2 },
+            kline_intervals: if feed == Kline {
+                kline::intervals(exchange, market)
+            } else {
+                &[]
+            },
+            max_days: (feed == Kline).then_some(MAX_DAYS),
+            recent_limits: (source == Kind::Recent)
+                .then(|| history_trades::recent_limits(exchange, market, feed)),
             note,
         });
     };
@@ -133,7 +188,7 @@ pub(super) fn options(exchange: &str, market: Market) -> Vec<Offer> {
                 Day,
                 480,
                 USDT,
-                "USDT pairs. File dates follow UTC+8. Older files may drift near the day boundary.",
+                "USDT pairs. File dates follow UTC+8. Trade exports check adjacent files within one hour of day boundaries. If unavailable, retry later or exclude the affected hour.",
             );
             for feed in [OrderBook, OrderBookL2, BookTicker] {
                 add(feed, Day, 0, USDT, book_note(feed));
@@ -211,7 +266,8 @@ pub(super) fn options(exchange: &str, market: Market) -> Vec<Offer> {
     }
     let quotes: &[&str] = match (exchange, market) {
         ("bybit", Market::Futures) => LINEAR,
-        ("bingx", Market::Spot) => &["USDT", "USDC", "BTC"],
+        // BingX Spot resolves the canonical pair against the instrument catalog.
+        // Only Futures restricts its active instruments to USDT.
         ("gate" | "htx" | "kucoin" | "bitget" | "mexc" | "bingx", Market::Futures) => USDT,
         _ => &[],
     };
@@ -245,6 +301,9 @@ pub(super) fn options(exchange: &str, market: Market) -> Vec<Offer> {
                 history_metrics::note(exchange, feed),
             );
         }
+    }
+    if !kline::intervals(exchange, market).is_empty() {
+        add(Kline, Range, 0, &[], kline::note(exchange, market));
     }
     offers
 }
@@ -281,4 +340,49 @@ pub(crate) fn sources(exchanges: Vec<&str>) -> Vec<Source<'_>> {
         }
     }
     result
+}
+
+#[test]
+fn bingx_recent_trades_defer_spot_quotes_to_the_instrument_catalog() {
+    for market in [Market::Spot, Market::Futures] {
+        let trades = options("bingx", market)
+            .into_iter()
+            .find(|o| o.feed == Feed::Trades && o.source == Kind::Recent)
+            .unwrap();
+        match market {
+            Market::Spot => assert!(trades.quotes.is_empty()),
+            Market::Futures => assert_eq!(trades.quotes, ["USDT"]),
+        }
+    }
+}
+
+#[test]
+fn catalog_identifies_overlap_rules_for_each_history_source() {
+    let venues = vec![
+        "binance",
+        "bybit",
+        "okx",
+        "hyperliquid",
+        "bitget",
+        "bingx",
+        "gate",
+        "htx",
+        "kucoin",
+        "mexc",
+    ];
+    for source in sources(venues) {
+        assert!(!source.options.is_empty());
+        for offer in source.options {
+            let expected = match (source.exchange, source.market, offer.feed, offer.source) {
+                (_, _, Feed::Kline, _) => "candle_open_ms",
+                ("binance" | "okx", _, Feed::Trades | Feed::AggTrades, _) => "native_id",
+                ("bingx", _, _, _)
+                | ("htx", Market::Futures, _, _)
+                | ("mexc", Market::Spot, _, _) => "single_source",
+                (_, _, Feed::Trades, Kind::Recent) => "trade_ms_and_id",
+                _ => "single_source",
+            };
+            assert_eq!(serde_json::json!(offer)["merge_strategy"], expected);
+        }
+    }
 }

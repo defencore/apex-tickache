@@ -1,14 +1,68 @@
 //! systemd readiness and optional watchdog. No service manager is needed for local runs.
 
 use anyhow::Result;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
 use tokio::task::JoinHandle;
+
+// An independent monotonic clock per background task. Unrelated streams
+// must never hide a hung pressure probe, restore or archive read.
+#[derive(Clone)]
+pub(crate) struct Progress(Arc<Mutex<Instant>>);
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+}
+
+impl Progress {
+    pub fn mark(&self) {
+        *self.0.lock().unwrap() = Instant::now();
+    }
+    pub fn recent(&self, limit: Duration) -> bool {
+        self.0.lock().unwrap().elapsed() < limit
+    }
+
+    // Store::open runs entirely on one blocking thread. Drop also clears
+    // the observer during unwinding before the thread is reused.
+    pub fn observe(&self) -> impl Drop + use<> {
+        struct Guard(Option<Progress>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                REOPEN.replace(self.0.take());
+            }
+        }
+        self.mark();
+        Guard(REOPEN.replace(Some(self.clone())))
+    }
+
+    #[cfg(test)]
+    pub fn stall(&self) {
+        *self.0.lock().unwrap() = Instant::now() - Duration::from_secs(180);
+    }
+}
+
+thread_local! {
+    static REOPEN: RefCell<Option<Progress>> = const { RefCell::new(None) };
+}
 
 static RESTORE_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 // Workers call this only after making progress through retained data. Coalesce
 // all updates between notifications without a timer or socket per writer.
 pub fn restore_progress() {
+    REOPEN.with_borrow(|active| {
+        if let Some(pulse) = active {
+            pulse.mark();
+        }
+    });
     RESTORE_PROGRESS.store(true, Relaxed);
 }
 
@@ -224,4 +278,20 @@ mod systemd {
             Ok(())
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reopen_workers_observe_only_their_own_restore() {
+    let pulse = Progress::default();
+    let idle = Duration::from_secs(120);
+    {
+        let _guard = pulse.observe();
+        pulse.stall();
+        restore_progress();
+        assert!(pulse.recent(idle));
+    }
+    pulse.stall();
+    restore_progress();
+    assert!(!pulse.recent(idle));
 }

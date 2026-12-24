@@ -71,6 +71,36 @@
       "archive_url": "https://data.binance.vision/data/futures/um/daily/bookTicker/RENUSDT/RENUSDT-bookTicker-2023-07-12.zip"
     }
   },
+  "binance.futures.kline.samples": {
+    "transport": "REST",
+    "channel": "GET /fapi/v1/klines",
+    "item": "$[]",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "Requested candle interval",
+      "open_ms": "[0] in UTC ms",
+      "close_ms": "[6] in UTC ms",
+      "open": "[1]",
+      "high": "[2]",
+      "low": "[3]",
+      "close": "[4]",
+      "volume": "[5]",
+      "volume_unit": "\"base\"",
+      "quote_volume": "[7]",
+      "trade_count": "[8]",
+      "closed": "Completed interval only"
+    },
+    "note": "Column [8] counts trades. The volume and quote volume are cumulative within the candle.",
+    "example": {
+      "symbol": "SOLUSDT",
+      "received_ms": 1797795386979,
+      "row": "{\n  \"id\": 1797622560000,\n  \"source_ms\": 1797622560000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795386979,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797622560000,\n  \"close_ms\": 1797622619999,\n  \"open\": \"57.7700\",\n  \"high\": \"57.7900\",\n  \"low\": \"57.7600\",\n  \"close\": \"57.7900\",\n  \"volume\": \"16033.60\",\n  \"volume_unit\": \"base\",\n  \"quote_volume\": \"926367.284800\",\n  \"trade_count\": 1175,\n  \"closed\": true\n}",
+      "original": "[\n  1797622560000,\n  \"57.7700\",\n  \"57.7900\",\n  \"57.7600\",\n  \"57.7900\",\n  \"16033.60\",\n  1797622619999,\n  \"926367.284800\",\n  1175,\n  \"9292.78\",\n  \"536913.867500\",\n  \"0\"\n]"
+    }
+  },
   "binance.futures.mark_price.archive": {
     "channel": "Binance Vision · futures/um/daily/markPriceKlines · 1m ZIP",
     "fields": {
@@ -252,6 +282,36 @@
       "original": "{\n  \"a\": 691198096,\n  \"p\": \"60.31000000\",\n  \"q\": \"0.34400000\",\n  \"f\": 2122768435,\n  \"l\": 2122768438,\n  \"T\": 1797775292058,\n  \"m\": false,\n  \"M\": true\n}"
     }
   },
+  "binance.spot.kline.samples": {
+    "transport": "REST",
+    "channel": "GET /api/v3/klines",
+    "item": "$[]",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "Requested candle interval",
+      "open_ms": "[0] in UTC ms",
+      "close_ms": "[6] in UTC ms",
+      "open": "[1]",
+      "high": "[2]",
+      "low": "[3]",
+      "close": "[4]",
+      "volume": "[5]",
+      "volume_unit": "\"base\"",
+      "quote_volume": "[7]",
+      "trade_count": "[8]",
+      "closed": "Completed interval only"
+    },
+    "note": "Column [8] counts trades. The volume and quote volume are cumulative within the candle.",
+    "example": {
+      "symbol": "SOLUSDT",
+      "received_ms": 1797795386625,
+      "row": "{\n  \"id\": 1797622560000,\n  \"source_ms\": 1797622560000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795386625,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797622560000,\n  \"close_ms\": 1797622619999,\n  \"open\": \"57.80000000\",\n  \"high\": \"57.82000000\",\n  \"low\": \"57.78000000\",\n  \"close\": \"57.81000000\",\n  \"volume\": \"4558.10000000\",\n  \"volume_unit\": \"base\",\n  \"quote_volume\": \"263496.56050000\",\n  \"trade_count\": 239,\n  \"closed\": true\n}",
+      "original": "[\n  1797622560000,\n  \"57.80000000\",\n  \"57.82000000\",\n  \"57.78000000\",\n  \"57.81000000\",\n  \"4558.10000000\",\n  1797622619999,\n  \"263496.56050000\",\n  239,\n  \"3182.68200000\",\n  \"183986.73748000\",\n  \"0\"\n]"
+    }
+  },
   "binance.spot.trades.archive": {
     "channel": "Binance Vision · spot/daily/trades · ZIP",
     "fields": {
@@ -301,6 +361,34 @@
       "original": "{\n  \"id\": 2122771198,\n  \"price\": \"60.31000000\",\n  \"qty\": \"0.07900000\",\n  \"quoteQty\": \"4.76449000\",\n  \"time\": 1797775378344,\n  \"isBuyerMaker\": true,\n  \"isBestMatch\": true\n}"
     }
   },
+  "bingx.futures.kline.samples": {
+    "transport": "REST",
+    "channel": "GET /openApi/swap/v3/quote/klines",
+    "item": "$.data[]",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "Requested candle interval",
+      "open_ms": "time in UTC ms",
+      "close_ms": "open_ms + interval in ms − 1",
+      "open": "open",
+      "high": "high",
+      "low": "low",
+      "close": "close",
+      "volume": "volume",
+      "volume_unit": "\"base\"",
+      "closed": "Completed interval only"
+    },
+    "note": "The swap endpoint supplies base volume. Quote turnover and the trade count are absent.",
+    "example": {
+      "symbol": "SOLUSDT",
+      "received_ms": 1797795394471,
+      "row": "{\n  \"id\": 1797622560000,\n  \"source_ms\": 1797622560000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795394471,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797622560000,\n  \"close_ms\": 1797622619999,\n  \"open\": \"57.783\",\n  \"high\": \"57.784\",\n  \"low\": \"57.748\",\n  \"close\": \"57.769\",\n  \"volume\": \"17993.55\",\n  \"volume_unit\": \"base\",\n  \"closed\": true\n}",
+      "original": "{\n  \"open\": \"57.783\",\n  \"close\": \"57.769\",\n  \"high\": \"57.784\",\n  \"low\": \"57.748\",\n  \"volume\": \"17993.55\",\n  \"time\": 1797622560000\n}"
+    }
+  },
   "bingx.futures.mark_price.samples": {
     "transport": "REST",
     "channel": "GET /openApi/swap/v1/market/markPriceKlines",
@@ -345,6 +433,35 @@
       "original": "{\n  \"time\": 1797775223405,\n  \"isBuyerMaker\": true,\n  \"price\": \"60.258\",\n  \"qty\": \"0.03\",\n  \"quoteQty\": \"1.81\",\n  \"fillId\": \"427838983\",\n  \"ts\": 1797775223405\n}"
     }
   },
+  "bingx.spot.kline.samples": {
+    "transport": "REST",
+    "channel": "GET /openApi/spot/v2/market/kline",
+    "item": "$.data[]",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "Requested candle interval",
+      "open_ms": "[0] in UTC ms",
+      "close_ms": "[6] in UTC ms",
+      "open": "[1]",
+      "high": "[2]",
+      "low": "[3]",
+      "close": "[4]",
+      "volume": "[5]",
+      "volume_unit": "\"base\"",
+      "quote_volume": "[7]",
+      "closed": "Completed interval only"
+    },
+    "note": "The Spot request uses UTC. The exchange reports both base and quote volume.",
+    "example": {
+      "symbol": "SOLUSDT",
+      "received_ms": 1797795394462,
+      "row": "{\n  \"id\": 1797622560000,\n  \"source_ms\": 1797622560000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795394462,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797622560000,\n  \"close_ms\": 1797622619999,\n  \"open\": \"57.83\",\n  \"high\": \"57.86\",\n  \"low\": \"57.74\",\n  \"close\": \"57.80\",\n  \"volume\": \"215.191\",\n  \"volume_unit\": \"base\",\n  \"quote_volume\": \"12429.23\",\n  \"closed\": true\n}",
+      "original": "[\n  1797622560000,\n  57.83,\n  57.86,\n  57.74,\n  57.80,\n  215.191,\n  1797622619999,\n  12429.23\n]"
+    }
+  },
   "bingx.spot.trades.recent": {
     "transport": "REST",
     "channel": "GET /openApi/spot/v1/market/trades",
@@ -366,6 +483,35 @@
       "received_ms": 1797775445817,
       "row": "{\n  \"id\": \"246376715\",\n  \"price\": \"60.47\",\n  \"quantity\": \"0.117\",\n  \"buyer_maker\": true,\n  \"trade_ms\": 1797775445372,\n  \"event_ms\": null,\n  \"received_ms\": 1797775445817,\n  \"first_id\": null,\n  \"last_id\": null\n}",
       "original": "{\n  \"id\": 246376715,\n  \"price\": 60.47,\n  \"qty\": 0.117,\n  \"time\": 1797775445372,\n  \"buyerMaker\": true\n}"
+    }
+  },
+  "bitget.futures.kline.samples": {
+    "transport": "REST",
+    "channel": "GET /api/v3/market/history-candles",
+    "item": "$.data[]",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "Requested candle interval",
+      "open_ms": "[0] in UTC ms",
+      "close_ms": "open_ms + interval in ms − 1",
+      "open": "[1]",
+      "high": "[2]",
+      "low": "[3]",
+      "close": "[4]",
+      "volume": "[5]",
+      "volume_unit": "\"base\"",
+      "quote_volume": "[6]",
+      "closed": "Completed interval only"
+    },
+    "note": "The two volume columns report base quantity and quote turnover in that order.",
+    "example": {
+      "symbol": "SOLUSDT",
+      "received_ms": 1797795388163,
+      "row": "{\n  \"id\": 1797622500000,\n  \"source_ms\": 1797622500000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795388163,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797622500000,\n  \"close_ms\": 1797622559999,\n  \"open\": \"57.765\",\n  \"high\": \"57.849\",\n  \"low\": \"57.765\",\n  \"close\": \"57.792\",\n  \"volume\": \"2102.1\",\n  \"volume_unit\": \"base\",\n  \"quote_volume\": \"121503.0697\",\n  \"closed\": true\n}",
+      "original": "[\n  \"1797622500000\",\n  \"57.765\",\n  \"57.849\",\n  \"57.765\",\n  \"57.792\",\n  \"2102.1\",\n  \"121503.0697\"\n]"
     }
   },
   "bitget.futures.liquidations.samples": {
@@ -482,6 +628,35 @@
       "original": "{\n  \"tradeId\": \"1518545800402837504\",\n  \"price\": \"60.329\",\n  \"size\": \"1.5\",\n  \"side\": \"Sell\",\n  \"ts\": \"1797775452709\",\n  \"symbol\": \"SOLUSDT\"\n}"
     }
   },
+  "bitget.spot.kline.samples": {
+    "transport": "REST",
+    "channel": "GET /api/v3/market/history-candles",
+    "item": "$.data[]",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "Requested candle interval",
+      "open_ms": "[0] in UTC ms",
+      "close_ms": "open_ms + interval in ms − 1",
+      "open": "[1]",
+      "high": "[2]",
+      "low": "[3]",
+      "close": "[4]",
+      "volume": "[5]",
+      "volume_unit": "\"base\"",
+      "quote_volume": "[6]",
+      "closed": "Completed interval only"
+    },
+    "note": "The two volume columns report base quantity and quote turnover in that order.",
+    "example": {
+      "symbol": "SOLUSDT",
+      "received_ms": 1797795388112,
+      "row": "{\n  \"id\": 1797622500000,\n  \"source_ms\": 1797622500000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795388112,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797622500000,\n  \"close_ms\": 1797622559999,\n  \"open\": \"57.8\",\n  \"high\": \"57.88\",\n  \"low\": \"57.8\",\n  \"close\": \"57.81\",\n  \"volume\": \"939.5208\",\n  \"volume_unit\": \"base\",\n  \"quote_volume\": \"54351.571636\",\n  \"closed\": true\n}",
+      "original": "[\n  \"1797622500000\",\n  \"57.8\",\n  \"57.88\",\n  \"57.8\",\n  \"57.81\",\n  \"939.5208\",\n  \"54351.571636\"\n]"
+    }
+  },
   "bitget.spot.trades.archive": {
     "channel": "Bitget · online/trades/SPBL · ZIP parts",
     "fields": {
@@ -554,6 +729,35 @@
       "row": "{\n  \"id\": 571690,\n  \"source_ms\": 1792368010064,\n  \"event_ms\": 1792368010146,\n  \"received_ms\": 1797775504834,\n  \"feed\": \"book_ticker\",\n  \"best_bid\": \"2215\",\n  \"best_ask\": \"2216\",\n  \"best_bid_qty\": \"0.0156\",\n  \"best_ask_qty\": \"0.0445\",\n  \"quantity_unit\": \"base\"\n}",
       "original": "{\n  \"topic\": \"orderbook.200.YFIUSDT\",\n  \"type\": \"delta\",\n  \"ts\": 1792368010146,\n  \"data\": {\n    \"s\": \"YFIUSDT\",\n    \"b\": [\n      [\"2215\", \"0.0156\"],\n      [\"1317\", \"0\"]\n    ],\n    \"a\": [],\n    \"u\": 571690,\n    \"seq\": 285646681781\n  },\n  \"cts\": 1792368010064\n}",
       "archive_url": "https://quote-saver.bycsi.com/orderbook/linear/YFIUSDT/2026-10-19_YFIUSDT_ob200.data.zip"
+    }
+  },
+  "bybit.futures.kline.samples": {
+    "transport": "REST",
+    "channel": "GET /v5/market/kline",
+    "item": "$.result.list[]",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "Requested candle interval",
+      "open_ms": "[0] in UTC ms",
+      "close_ms": "open_ms + interval in ms − 1",
+      "open": "[1]",
+      "high": "[2]",
+      "low": "[3]",
+      "close": "[4]",
+      "volume": "[5]",
+      "volume_unit": "\"base\"",
+      "quote_volume": "[6]",
+      "closed": "Completed interval only"
+    },
+    "note": "The list is newest first. Column [5] reports base quantity and [6] reports turnover for this market.",
+    "example": {
+      "symbol": "SOLUSDT",
+      "received_ms": 1797795384071,
+      "row": "{\n  \"id\": 1797622560000,\n  \"source_ms\": 1797622560000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795384071,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797622560000,\n  \"close_ms\": 1797622619999,\n  \"open\": \"57.77\",\n  \"high\": \"57.78\",\n  \"low\": \"57.75\",\n  \"close\": \"57.77\",\n  \"volume\": \"2890.4\",\n  \"volume_unit\": \"base\",\n  \"quote_volume\": \"166994.688\",\n  \"closed\": true\n}",
+      "original": "[\n  \"1797622560000\",\n  \"57.77\",\n  \"57.78\",\n  \"57.75\",\n  \"57.77\",\n  \"2890.4\",\n  \"166994.688\"\n]"
     }
   },
   "bybit.futures.mark_price.samples": {
@@ -734,6 +938,35 @@
       "archive_url": "https://quote-saver.bycsi.com/orderbook/spot/YFIUSDT/2026-10-19_YFIUSDT_ob200.data.zip"
     }
   },
+  "bybit.spot.kline.samples": {
+    "transport": "REST",
+    "channel": "GET /v5/market/kline",
+    "item": "$.result.list[]",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "Requested candle interval",
+      "open_ms": "[0] in UTC ms",
+      "close_ms": "open_ms + interval in ms − 1",
+      "open": "[1]",
+      "high": "[2]",
+      "low": "[3]",
+      "close": "[4]",
+      "volume": "[5]",
+      "volume_unit": "\"base\"",
+      "quote_volume": "[6]",
+      "closed": "Completed interval only"
+    },
+    "note": "The list is newest first. Column [5] reports base quantity and [6] reports turnover for this market.",
+    "example": {
+      "symbol": "SOLUSDT",
+      "received_ms": 1797795383900,
+      "row": "{\n  \"id\": 1797622560000,\n  \"source_ms\": 1797622560000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795383900,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797622560000,\n  \"close_ms\": 1797622619999,\n  \"open\": \"57.8\",\n  \"high\": \"57.81\",\n  \"low\": \"57.78\",\n  \"close\": \"57.81\",\n  \"volume\": \"185.9989\",\n  \"volume_unit\": \"base\",\n  \"quote_volume\": \"10751.172275\",\n  \"closed\": true\n}",
+      "original": "[\n  \"1797622560000\",\n  \"57.8\",\n  \"57.81\",\n  \"57.78\",\n  \"57.81\",\n  \"185.9989\",\n  \"10751.172275\"\n]"
+    }
+  },
   "bybit.spot.order_book.archive": {
     "transport": "JSON",
     "channel": "Bybit · orderbook/spot/{symbol} · daily ZIP",
@@ -869,6 +1102,35 @@
       "row": "{\n  \"id\": \"129647376205\",\n  \"source_ms\": 1793491201286,\n  \"event_ms\": 1793491201306,\n  \"received_ms\": 1797775529197,\n  \"feed\": \"book_ticker\",\n  \"best_bid\": \"77508\",\n  \"best_ask\": \"77508.1\",\n  \"best_bid_qty\": \"16092\",\n  \"best_ask_qty\": \"33155\",\n  \"quantity_unit\": \"contracts\"\n}",
       "original": "{\n  \"id\": 129647376205,\n  \"current\": 1793491201.306,\n  \"update\": 1793491201.286,\n  \"asks\": [\n    {\n      \"s\": 33155,\n      \"p\": \"77508.1\"\n    },\n    {\n      \"s\": 229,\n      \"p\": \"77509.5\"\n    },\n    {\n      \"s\": 700,\n      \"p\": \"77509.6\"\n    },\n    {\n      \"s\": 700,\n      \"p\": \"77510.9\"\n    },\n    {\n      \"s\": 1,\n      \"p\": \"77511\"\n    },\n    {\n      \"s\": 129,\n      \"p\": \"77511.1\"\n    },\n    {\n      \"s\": 1,\n      \"p\": \"77511.3\"\n    },\n    {\n      \"s\": 1,\n      \"p\": \"77512.1\"\n    },\n    {\n      \"s\": 48,\n      \"p\": \"77512.9\"\n    },\n    {\n      \"s\": 20915,\n      \"p\": \"77514.2\"\n    }\n  ],\n  \"bids\": [\n    {\n      \"s\": 16092,\n      \"p\": \"77508\"\n    },\n    {\n      \"s\": 4422,\n      \"p\": \"77500.5\"\n    },\n    {\n      \"s\": 2076,\n      \"p\": \"77500.4\"\n    },\n    {\n      \"s\": 2,\n      \"p\": \"77500.1\"\n    },\n    {\n      \"s\": 12588,\n      \"p\": \"77500\"\n    },\n    {\n      \"s\": 645,\n      \"p\": \"77498.3\"\n    },\n    {\n      \"s\": 1,\n      \"p\": \"77498\"\n    },\n    {\n      \"s\": 1,\n      \"p\": \"77497.1\"\n    },\n    {\n      \"s\": 1,\n      \"p\": \"77497\"\n    },\n    {\n      \"s\": 2,\n      \"p\": \"77496.9\"\n    }\n  ]\n}",
       "archive_url": "https://download.gatedata.org/futures_usdt/orderbooks_slice/202611/BTC_USDT-2026110100.gz"
+    }
+  },
+  "gate.futures.kline.samples": {
+    "transport": "REST",
+    "channel": "GET /api/v4/futures/usdt/candlesticks",
+    "item": "$[]",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "Requested candle interval",
+      "open_ms": "t × 1,000",
+      "close_ms": "open_ms + interval in ms − 1",
+      "open": "o",
+      "high": "h",
+      "low": "l",
+      "close": "c",
+      "volume": "v",
+      "volume_unit": "\"contracts\"",
+      "quote_volume": "sum",
+      "closed": "Completed interval only"
+    },
+    "note": "The decimal contract count is preserved in volume. The sum field reports turnover in the quote asset.",
+    "example": {
+      "symbol": "SOLUSDT",
+      "received_ms": 1797795409512,
+      "row": "{\n  \"id\": 1797780900000,\n  \"source_ms\": 1797780900000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795409512,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797780900000,\n  \"close_ms\": 1797780959999,\n  \"open\": \"60.06\",\n  \"high\": \"60.06\",\n  \"low\": \"59.89\",\n  \"close\": \"59.91\",\n  \"volume\": \"4335.3\",\n  \"volume_unit\": \"contracts\",\n  \"quote_volume\": \"259774.536\",\n  \"closed\": true\n}",
+      "original": "{\n  \"o\": \"60.06\",\n  \"v\": \"4335.3\",\n  \"t\": 1797780900,\n  \"c\": \"59.91\",\n  \"l\": \"59.89\",\n  \"h\": \"60.06\",\n  \"sum\": \"259774.536\"\n}"
     }
   },
   "gate.futures.liquidations.samples": {
@@ -1055,6 +1317,35 @@
       "archive_url": "https://download.gatedata.org/spot/orderbooks_slice/202611/BTC_USDT-2026110100.gz"
     }
   },
+  "gate.spot.kline.samples": {
+    "transport": "REST",
+    "channel": "GET /api/v4/spot/candlesticks",
+    "item": "$[]",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "Requested candle interval",
+      "open_ms": "[0] × 1,000",
+      "close_ms": "open_ms + interval in ms − 1",
+      "open": "[5]",
+      "high": "[3]",
+      "low": "[4]",
+      "close": "[2]",
+      "volume": "[6]",
+      "volume_unit": "\"base\"",
+      "quote_volume": "[1]",
+      "closed": "[7] = \"true\" after interval end"
+    },
+    "note": "Gate.io sends the close before the open. Column [7] indicates whether the Spot candle has closed.",
+    "example": {
+      "symbol": "SOLUSDT",
+      "received_ms": 1797795409268,
+      "row": "{\n  \"id\": 1797780900000,\n  \"source_ms\": 1797780900000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795409268,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797780900000,\n  \"close_ms\": 1797780959999,\n  \"open\": \"60.09\",\n  \"high\": \"60.09\",\n  \"low\": \"59.9\",\n  \"close\": \"59.94\",\n  \"volume\": \"209.46300000\",\n  \"volume_unit\": \"base\",\n  \"quote_volume\": \"12563.62916000\",\n  \"closed\": true\n}",
+      "original": "[\n  \"1797780900\",\n  \"12563.62916000\",\n  \"59.94\",\n  \"60.09\",\n  \"59.9\",\n  \"60.09\",\n  \"209.46300000\",\n  \"true\"\n]"
+    }
+  },
   "gate.spot.order_book.archive": {
     "transport": "JSON",
     "channel": "Gate.io · spot/orderbooks_slice · hourly gzip",
@@ -1148,6 +1439,36 @@
       "row": "{\n  \"id\": null,\n  \"source_ms\": 1779984069636,\n  \"event_ms\": null,\n  \"received_ms\": 1797775543101,\n  \"feed\": \"book_ticker\",\n  \"best_bid\": \"0.01311\",\n  \"best_ask\": \"0.01337\",\n  \"best_bid_qty\": \"380\",\n  \"best_ask_qty\": \"1121\",\n  \"quantity_unit\": \"contracts\"\n}",
       "original": "{\n  \"instId\": \"ZK-USDT-PERP\",\n  \"action\": \"snapshot\",\n  \"ts\": \"1779984069636000\",\n  \"asks\": [\n    [\"0.01337\", \"1121\"],\n    [\"0.01338\", \"13659\"],\n    [\"0.01339\", \"15285\"],\n    [\"0.0135\", \"370\"],\n    [\"0.014\", \"357\"],\n    [\"0.0145\", \"344\"],\n    [\"0.015\", \"333\"],\n    [\"0.0155\", \"322\"],\n    [\"0.01583\", \"101\"],\n    [\"0.01595\", \"53\"],\n    [\"0.016\", \"312\"],\n    [\"0.0165\", \"303\"],\n    [\"0.017\", \"294\"],\n    [\"0.0175\", \"285\"],\n    [\"0.018\", \"277\"],\n    [\"0.0185\", \"270\"],\n    [\"0.019\", \"263\"],\n    [\"0.0195\", \"256\"],\n    [\"0.02\", \"250\"],\n    [\"0.021\", \"238\"],\n    [\"0.022\", \"227\"],\n    [\"0.023\", \"217\"],\n    [\"0.024\", \"208\"],\n    [\"0.025\", \"200\"],\n    [\"0.026\", \"192\"],\n    [\"0.02685\", \"56\"],\n    [\"0.02698\", \"56\"],\n    [\"0.027\", \"185\"],\n    [\"0.02735\", \"54\"],\n    [\"0.028\", \"178\"],\n    [\"0.029\", \"172\"],\n    [\"0.03\", \"166\"],\n    [\"0.031\", \"161\"],\n    [\"0.033\", \"151\"],\n    [\"0.035\", \"142\"],\n    [\"0.037\", \"135\"],\n    [\"0.039\", \"128\"],\n    [\"0.04\", \"55\"],\n    [\"0.041\", \"121\"],\n    [\"0.043\", \"116\"],\n    [\"0.045\", \"111\"],\n    [\"0.047\", \"106\"],\n    [\"0.049\", \"102\"],\n    [\"0.051\", \"98\"],\n    [\"0.053\", \"94\"],\n    [\"0.055\", \"90\"],\n    [\"0.057\", \"87\"],\n    [\"0.0575\", \"311\"],\n    [\"0.059\", \"84\"],\n    [\"0.061\", \"81\"],\n    [\"0.0616\", \"4542\"],\n    [\"0.124\", \"25262\"]\n  ],\n  \"bids\": [\n    [\"0.01311\", \"380\"],\n    [\"0.01291\", \"1055\"],\n    [\"0.01279\", \"17651\"],\n    [\"0.01278\", \"15285\"],\n    [\"0.0125\", \"400\"],\n    [\"0.01201\", \"363\"],\n    [\"0.012\", \"1666\"],\n    [\"0.00528\", \"1\"],\n    [\"0.00256\", \"1\"]\n  ]\n}",
       "archive_url": "https://futures.htx.com/data/historical_data/futures/daily/orderbook/lv150/ZK-USDT-PERP/ZK-USDT-PERP-l2orderbook-150lv-2026-05-29.tar.gz"
+    }
+  },
+  "htx.futures.kline.samples": {
+    "transport": "REST",
+    "channel": "GET /linear-swap-ex/market/history/kline",
+    "item": "$.data[]",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "Requested candle interval",
+      "open_ms": "id × 1,000",
+      "close_ms": "open_ms + interval in ms − 1",
+      "open": "open",
+      "high": "high",
+      "low": "low",
+      "close": "close",
+      "volume": "amount",
+      "volume_unit": "\"base\"",
+      "quote_volume": "trade_turnover",
+      "trade_count": "count",
+      "closed": "Completed interval only"
+    },
+    "note": "The vol field counts contracts. The candle uses amount for base volume. The top-level ts is the response time.",
+    "example": {
+      "symbol": "BTCUSDT",
+      "received_ms": 1797795402699,
+      "row": "{\n  \"id\": 1797250440000,\n  \"source_ms\": 1797250440000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795402699,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797250440000,\n  \"close_ms\": 1797250499999,\n  \"open\": \"46771.4\",\n  \"high\": \"46773.2\",\n  \"low\": \"46733.3\",\n  \"close\": \"46740.3\",\n  \"volume\": \"4.452\",\n  \"volume_unit\": \"base\",\n  \"quote_volume\": \"208107.9512\",\n  \"trade_count\": 40,\n  \"closed\": true\n}",
+      "original": "{\n  \"id\": 1797250440,\n  \"open\": 46771.4,\n  \"close\": 46740.3,\n  \"high\": 46773.2,\n  \"low\": 46733.3,\n  \"amount\": 4.452,\n  \"vol\": 4452,\n  \"trade_turnover\": 208107.9512,\n  \"count\": 40\n}"
     }
   },
   "htx.futures.liquidations.samples": {
@@ -1375,6 +1696,36 @@
       "archive_url": "https://futures.htx.com/data/historical_data/spot/daily/orderbook/lv400/YFI-USDT/YFI-USDT-l2orderbook-400lv-2026-10-19.tar.gz"
     }
   },
+  "htx.spot.kline.samples": {
+    "transport": "REST",
+    "channel": "GET /market/history/kline",
+    "item": "$.data[]",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "Requested candle interval",
+      "open_ms": "id × 1,000",
+      "close_ms": "open_ms + interval in ms − 1",
+      "open": "open",
+      "high": "high",
+      "low": "low",
+      "close": "close",
+      "volume": "amount",
+      "volume_unit": "\"base\"",
+      "quote_volume": "vol",
+      "trade_count": "count",
+      "closed": "Completed interval only"
+    },
+    "note": "The Spot endpoint returns only its most recent candles. The top-level ts is the response time.",
+    "example": {
+      "symbol": "BTCUSDT",
+      "received_ms": 1797795402706,
+      "row": "{\n  \"id\": 1797795300000,\n  \"source_ms\": 1797795300000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795402706,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797795300000,\n  \"close_ms\": 1797795359999,\n  \"open\": \"46837.13\",\n  \"high\": \"46837.13\",\n  \"low\": \"46837.13\",\n  \"close\": \"46837.13\",\n  \"volume\": \"0.0\",\n  \"volume_unit\": \"base\",\n  \"quote_volume\": \"0.0\",\n  \"trade_count\": 0,\n  \"closed\": true\n}",
+      "original": "{\n  \"id\": 1797795300,\n  \"open\": 46837.13,\n  \"close\": 46837.13,\n  \"low\": 46837.13,\n  \"high\": 46837.13,\n  \"amount\": 0.0,\n  \"vol\": 0.0,\n  \"count\": 0\n}"
+    }
+  },
   "htx.spot.order_book.archive": {
     "transport": "JSON",
     "channel": "HTX · spot/daily/orderbook/lv400 · TAR.gz",
@@ -1485,6 +1836,35 @@
       "original": "{\n  \"id\": 281773087101758990482575924,\n  \"ts\": 1797775472566,\n  \"trade-id\": 160393699,\n  \"amount\": 3.279,\n  \"price\": 60.3549,\n  \"direction\": \"sell\",\n  \"is-rpi-trade\": false\n}"
     }
   },
+  "hyperliquid.futures.kline.samples": {
+    "transport": "REST",
+    "channel": "POST /info · candleSnapshot",
+    "item": "$[]",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "i",
+      "open_ms": "t in UTC ms",
+      "close_ms": "T in UTC ms",
+      "open": "o",
+      "high": "h",
+      "low": "l",
+      "close": "c",
+      "volume": "v",
+      "volume_unit": "\"base\"",
+      "trade_count": "n",
+      "closed": "Completed interval only"
+    },
+    "note": "The coin BTC identifies the BTC perpetual in this capture. Hyperliquid supplies a trade count but no quote volume.",
+    "example": {
+      "symbol": "BTCUSD",
+      "received_ms": 1797795410788,
+      "row": "{\n  \"id\": 1797780900000,\n  \"source_ms\": 1797780900000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795410788,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797780900000,\n  \"close_ms\": 1797780959999,\n  \"open\": \"46382.0\",\n  \"high\": \"46382.0\",\n  \"low\": \"46291.0\",\n  \"close\": \"46296.0\",\n  \"volume\": \"13.49341\",\n  \"volume_unit\": \"base\",\n  \"trade_count\": 283,\n  \"closed\": true\n}",
+      "original": "{\n  \"t\": 1797780900000,\n  \"T\": 1797780959999,\n  \"s\": \"BTC\",\n  \"i\": \"1m\",\n  \"o\": \"46382.0\",\n  \"c\": \"46296.0\",\n  \"h\": \"46382.0\",\n  \"l\": \"46291.0\",\n  \"v\": \"13.49341\",\n  \"n\": 283\n}"
+    }
+  },
   "hyperliquid.futures.trades.recent": {
     "transport": "REST",
     "channel": "POST /info · recentTrades",
@@ -1508,6 +1888,35 @@
       "original": "{\n  \"coin\": \"BTC\",\n  \"side\": \"B\",\n  \"px\": \"46560.0\",\n  \"sz\": \"0.05506\",\n  \"time\": 1797775490350,\n  \"tid\": 889967022185934\n}"
     }
   },
+  "hyperliquid.spot.kline.samples": {
+    "transport": "REST",
+    "channel": "POST /info · candleSnapshot",
+    "item": "$[]",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "i",
+      "open_ms": "t in UTC ms",
+      "close_ms": "T in UTC ms",
+      "open": "o",
+      "high": "h",
+      "low": "l",
+      "close": "c",
+      "volume": "v",
+      "volume_unit": "\"base\"",
+      "trade_count": "n",
+      "closed": "Completed interval only"
+    },
+    "note": "The instrument @107 identifies HYPE/USDC in this capture. Hyperliquid supplies a trade count but no quote volume.",
+    "example": {
+      "symbol": "HYPEUSDC",
+      "received_ms": 1797795401817,
+      "row": "{\n  \"id\": 1797780900000,\n  \"source_ms\": 1797780900000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795401817,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797780900000,\n  \"close_ms\": 1797780959999,\n  \"open\": \"65.904\",\n  \"high\": \"65.904\",\n  \"low\": \"65.789\",\n  \"close\": \"65.789\",\n  \"volume\": \"249.67\",\n  \"volume_unit\": \"base\",\n  \"trade_count\": 41,\n  \"closed\": true\n}",
+      "original": "{\n  \"t\": 1797780900000,\n  \"T\": 1797780959999,\n  \"s\": \"@107\",\n  \"i\": \"1m\",\n  \"o\": \"65.904\",\n  \"c\": \"65.789\",\n  \"h\": \"65.904\",\n  \"l\": \"65.789\",\n  \"v\": \"249.67\",\n  \"n\": 41\n}"
+    }
+  },
   "hyperliquid.spot.trades.recent": {
     "transport": "REST",
     "channel": "POST /info · recentTrades",
@@ -1529,6 +1938,35 @@
       "received_ms": 1797775488146,
       "row": "{\n  \"id\": 420374261486416,\n  \"price\": \"66.36\",\n  \"quantity\": \"0.3\",\n  \"buyer_maker\": true,\n  \"trade_ms\": 1797775485052,\n  \"event_ms\": null,\n  \"received_ms\": 1797775488146,\n  \"first_id\": null,\n  \"last_id\": null\n}",
       "original": "{\n  \"coin\": \"@107\",\n  \"side\": \"A\",\n  \"px\": \"66.36\",\n  \"sz\": \"0.3\",\n  \"time\": 1797775485052,\n  \"tid\": 420374261486416\n}"
+    }
+  },
+  "kucoin.futures.kline.samples": {
+    "transport": "REST",
+    "channel": "GET /api/v1/kline/query",
+    "item": "$.data[]",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "Requested candle interval",
+      "open_ms": "[0] in UTC ms",
+      "close_ms": "open_ms + interval in ms − 1",
+      "open": "[1]",
+      "high": "[2]",
+      "low": "[3]",
+      "close": "[4]",
+      "volume": "[5]",
+      "volume_unit": "\"contracts\"",
+      "quote_volume": "[6]",
+      "closed": "Completed interval only"
+    },
+    "note": "Futures timestamps use milliseconds. Volume is a contract count and turnover is in the quote asset.",
+    "example": {
+      "symbol": "SOLUSDT",
+      "received_ms": 1797795406922,
+      "row": "{\n  \"id\": 1797780900000,\n  \"source_ms\": 1797780900000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795406922,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797780900000,\n  \"close_ms\": 1797780959999,\n  \"open\": \"60.084\",\n  \"high\": \"60.084\",\n  \"low\": \"59.93\",\n  \"close\": \"59.93\",\n  \"volume\": \"878\",\n  \"volume_unit\": \"contracts\",\n  \"quote_volume\": \"5272.843\",\n  \"closed\": true\n}",
+      "original": "[\n  1797780900000,\n  60.084,\n  60.084,\n  59.93,\n  59.93,\n  878,\n  5272.843\n]"
     }
   },
   "kucoin.futures.mark_price.samples": {
@@ -1621,6 +2059,35 @@
       "original": "{\n  \"sequence\": 1786440251330,\n  \"contractId\": 234,\n  \"tradeId\": \"1786440251330\",\n  \"ts\": 1797775500411000000,\n  \"size\": 28,\n  \"price\": \"60.395\",\n  \"side\": \"buy\"\n}"
     }
   },
+  "kucoin.spot.kline.samples": {
+    "transport": "REST",
+    "channel": "GET /api/v1/market/candles",
+    "item": "$.data[]",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "Requested candle interval",
+      "open_ms": "[0] × 1,000",
+      "close_ms": "open_ms + interval in ms − 1",
+      "open": "[1]",
+      "high": "[3]",
+      "low": "[4]",
+      "close": "[2]",
+      "volume": "[5]",
+      "volume_unit": "\"base\"",
+      "quote_volume": "[6]",
+      "closed": "Completed interval only"
+    },
+    "note": "Spot returns the close before the high and low. Opening timestamps use seconds.",
+    "example": {
+      "symbol": "SOLUSDT",
+      "received_ms": 1797795407984,
+      "row": "{\n  \"id\": 1797780900000,\n  \"source_ms\": 1797780900000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795407984,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797780900000,\n  \"close_ms\": 1797780959999,\n  \"open\": \"60.11\",\n  \"high\": \"60.11\",\n  \"low\": \"60\",\n  \"close\": \"60\",\n  \"volume\": \"735.591\",\n  \"volume_unit\": \"base\",\n  \"quote_volume\": \"44187.76334\",\n  \"closed\": true\n}",
+      "original": "[\n  \"1797780900\",\n  \"60.11\",\n  \"60\",\n  \"60.11\",\n  \"60\",\n  \"735.591\",\n  \"44187.76334\"\n]"
+    }
+  },
   "kucoin.spot.trades.archive": {
     "channel": "KuCoin · spot/daily/trades · ZIP",
     "fields": {
@@ -1666,6 +2133,35 @@
       "received_ms": 1797775495646,
       "row": "{\n  \"id\": \"22499366584997888\",\n  \"price\": \"60.41\",\n  \"quantity\": \"0.79\",\n  \"buyer_maker\": true,\n  \"trade_ms\": 1797775405646,\n  \"event_ms\": null,\n  \"received_ms\": 1797775495646,\n  \"first_id\": null,\n  \"last_id\": null\n}",
       "original": "{\n  \"sequence\": \"22499366584997888\",\n  \"tradeId\": \"22499366584997888\",\n  \"price\": \"60.41\",\n  \"size\": \"0.79\",\n  \"side\": \"sell\",\n  \"time\": 1797775405646000000\n}"
+    }
+  },
+  "mexc.futures.kline.samples": {
+    "transport": "REST",
+    "channel": "GET /api/v1/contract/kline/SOL_USDT",
+    "item": "$.data",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "Requested candle interval",
+      "open_ms": "time[i] × 1,000",
+      "close_ms": "open_ms + interval in ms − 1",
+      "open": "open[i]",
+      "high": "high[i]",
+      "low": "low[i]",
+      "close": "close[i]",
+      "volume": "vol[i]",
+      "volume_unit": "\"contracts\"",
+      "quote_volume": "amount[i]",
+      "closed": "Completed interval only"
+    },
+    "note": "Use the same index i across the parallel arrays. The mapping uses the standard price arrays. This excerpt shows one candle with i = 0.",
+    "example": {
+      "symbol": "SOLUSDT",
+      "received_ms": 1797795407451,
+      "row": "{\n  \"id\": 1797780900000,\n  \"source_ms\": 1797780900000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795407451,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797780900000,\n  \"close_ms\": 1797780959999,\n  \"open\": \"60.07\",\n  \"high\": \"60.08\",\n  \"low\": \"59.88\",\n  \"close\": \"59.88\",\n  \"volume\": \"29238.0\",\n  \"volume_unit\": \"contracts\",\n  \"quote_volume\": \"175277.748\",\n  \"closed\": true\n}",
+      "original": "{\n  \"time\": [\n    1797780900\n  ],\n  \"open\": [\n    60.07\n  ],\n  \"close\": [\n    59.88\n  ],\n  \"high\": [\n    60.08\n  ],\n  \"low\": [\n    59.88\n  ],\n  \"vol\": [\n    29238.0\n  ],\n  \"amount\": [\n    175277.748\n  ],\n  \"realOpen\": [\n    60.07\n  ],\n  \"realClose\": [\n    59.88\n  ],\n  \"realHigh\": [\n    60.08\n  ],\n  \"realLow\": [\n    59.88\n  ]\n}"
     }
   },
   "mexc.futures.mark_price.samples": {
@@ -1727,12 +2223,41 @@
       "trade_ms": "T",
       "buyer_maker": "m"
     },
-    "note": "MEXC can omit aggregate and underlying fill IDs. Tickache requests at most the last hour of the selected range.",
+    "note": "MEXC can omit aggregate and underlying fill IDs. Each request accepts up to one hour.",
     "example": {
       "symbol": "SOLUSDT",
       "received_ms": 1797775509665,
       "row": "{\n  \"id\": null,\n  \"price\": \"60.3\",\n  \"quantity\": \"0.612\",\n  \"buyer_maker\": true,\n  \"trade_ms\": 1797775507000,\n  \"event_ms\": null,\n  \"received_ms\": 1797775509665,\n  \"first_id\": null,\n  \"last_id\": null\n}",
       "original": "{\n  \"a\": null,\n  \"f\": null,\n  \"l\": null,\n  \"p\": \"60.3\",\n  \"q\": \"0.612\",\n  \"T\": 1797775507000,\n  \"m\": true,\n  \"M\": true\n}"
+    }
+  },
+  "mexc.spot.kline.samples": {
+    "transport": "REST",
+    "channel": "GET /api/v3/klines",
+    "item": "$[]",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "Requested candle interval",
+      "open_ms": "[0] in UTC ms",
+      "close_ms": "[6] − 1 ms",
+      "open": "[1]",
+      "high": "[2]",
+      "low": "[3]",
+      "close": "[4]",
+      "volume": "[5]",
+      "volume_unit": "\"base\"",
+      "quote_volume": "[7]",
+      "closed": "Completed interval only"
+    },
+    "note": "Column [6] is the exclusive end. Subtract one millisecond to get the inclusive close.",
+    "example": {
+      "symbol": "SOLUSDT",
+      "received_ms": 1797795407451,
+      "row": "{\n  \"id\": 1797780900000,\n  \"source_ms\": 1797780900000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795407451,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797780900000,\n  \"close_ms\": 1797780959999,\n  \"open\": \"60.11\",\n  \"high\": \"60.11\",\n  \"low\": \"59.96\",\n  \"close\": \"59.97\",\n  \"volume\": \"285.098\",\n  \"volume_unit\": \"base\",\n  \"quote_volume\": \"17111.6\",\n  \"closed\": true\n}",
+      "original": "[\n  1797780900000,\n  \"60.11\",\n  \"60.11\",\n  \"59.96\",\n  \"59.97\",\n  \"285.098\",\n  1797780960000,\n  \"17111.6\"\n]"
     }
   },
   "mexc.spot.trades.recent": {
@@ -1783,6 +2308,35 @@
       "row": "{\n  \"id\": null,\n  \"source_ms\": 1792368010515,\n  \"event_ms\": null,\n  \"received_ms\": 1797775582664,\n  \"feed\": \"book_ticker\",\n  \"best_bid\": \"2216\",\n  \"best_ask\": \"2217\",\n  \"best_bid_qty\": \"928\",\n  \"best_ask_qty\": \"550\",\n  \"quantity_unit\": \"contracts\"\n}",
       "original": "{\n  \"instId\": \"YFI-USDT-SWAP\",\n  \"action\": \"update\",\n  \"ts\": \"1792368010515\",\n  \"asks\": [\n    [\"2217\", \"550\", \"4\"],\n    [\"2220\", \"4043\", \"14\"]\n  ],\n  \"bids\": []\n}",
       "archive_url": "https://static.okx.com/cdn/okx/match/orderbook/pro/L2/400lv/daily/20261019/YFI-USDT-SWAP-L2orderbook-400lv-2026-10-19.tar.gz"
+    }
+  },
+  "okx.futures.kline.samples": {
+    "transport": "REST",
+    "channel": "GET /api/v5/market/history-candles",
+    "item": "$.data[]",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "Requested candle interval",
+      "open_ms": "[0] in UTC ms",
+      "close_ms": "open_ms + interval in ms − 1",
+      "open": "[1]",
+      "high": "[2]",
+      "low": "[3]",
+      "close": "[4]",
+      "volume": "[6]",
+      "volume_unit": "\"base\"",
+      "quote_volume": "[7]",
+      "closed": "[8] = \"1\" after interval end"
+    },
+    "note": "Column [5] counts contracts. The candle uses the base quantity from [6]. Column [8] indicates confirmation.",
+    "example": {
+      "symbol": "SOLUSDT",
+      "received_ms": 1797795390481,
+      "row": "{\n  \"id\": 1797622560000,\n  \"source_ms\": 1797622560000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795390481,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797622560000,\n  \"close_ms\": 1797622619999,\n  \"open\": \"57.77\",\n  \"high\": \"57.78\",\n  \"low\": \"57.74\",\n  \"close\": \"57.77\",\n  \"volume\": \"3698.64\",\n  \"volume_unit\": \"base\",\n  \"quote_volume\": \"213643.5045\",\n  \"closed\": true\n}",
+      "original": "[\n  \"1797622560000\",\n  \"57.77\",\n  \"57.78\",\n  \"57.74\",\n  \"57.77\",\n  \"3698.64\",\n  \"3698.64\",\n  \"213643.5045\",\n  \"1\"\n]"
     }
   },
   "okx.futures.mark_price.samples": {
@@ -1960,6 +2514,35 @@
       "row": "{\n  \"id\": null,\n  \"source_ms\": 1792368011145,\n  \"event_ms\": null,\n  \"received_ms\": 1797775560037,\n  \"feed\": \"book_ticker\",\n  \"best_bid\": \"2220\",\n  \"best_ask\": \"2221\",\n  \"best_bid_qty\": \"0.002\",\n  \"best_ask_qty\": \"0.002\",\n  \"quantity_unit\": \"base\"\n}",
       "original": "{\n  \"instId\": \"YFI-USDT\",\n  \"action\": \"update\",\n  \"ts\": \"1792368011145\",\n  \"asks\": [],\n  \"bids\": [\n    [\"2220\", \"0.002\", \"1\"],\n    [\"2202\", \"0.049997\", \"6\"]\n  ]\n}",
       "archive_url": "https://static.okx.com/cdn/okx/match/orderbook/pro/L2/400lv/daily/20261019/YFI-USDT-L2orderbook-400lv-2026-10-19.tar.gz"
+    }
+  },
+  "okx.spot.kline.samples": {
+    "transport": "REST",
+    "channel": "GET /api/v5/market/history-candles",
+    "item": "$.data[]",
+    "fields": {
+      "id": "open_ms",
+      "source_ms": "open_ms",
+      "event_ms": "null",
+      "received_ms": "Local REST response time",
+      "interval": "Requested candle interval",
+      "open_ms": "[0] in UTC ms",
+      "close_ms": "open_ms + interval in ms − 1",
+      "open": "[1]",
+      "high": "[2]",
+      "low": "[3]",
+      "close": "[4]",
+      "volume": "[5]",
+      "volume_unit": "\"base\"",
+      "quote_volume": "[7]",
+      "closed": "[8] = \"1\" after interval end"
+    },
+    "note": "Spot base quantity comes from [5]. Column [8] indicates confirmation.",
+    "example": {
+      "symbol": "SOLUSDT",
+      "received_ms": 1797795384907,
+      "row": "{\n  \"id\": 1797622560000,\n  \"source_ms\": 1797622560000,\n  \"event_ms\": null,\n  \"received_ms\": 1797795384907,\n  \"feed\": \"kline\",\n  \"interval\": \"1m\",\n  \"open_ms\": 1797622560000,\n  \"close_ms\": 1797622619999,\n  \"open\": \"57.8\",\n  \"high\": \"57.82\",\n  \"low\": \"57.78\",\n  \"close\": \"57.81\",\n  \"volume\": \"818.495303\",\n  \"volume_unit\": \"base\",\n  \"quote_volume\": \"47311.96205254\",\n  \"closed\": true\n}",
+      "original": "[\n  \"1797622560000\",\n  \"57.8\",\n  \"57.82\",\n  \"57.78\",\n  \"57.81\",\n  \"818.495303\",\n  \"47311.96205254\",\n  \"47311.96205254\",\n  \"1\"\n]"
     }
   },
   "okx.spot.order_book.archive": {

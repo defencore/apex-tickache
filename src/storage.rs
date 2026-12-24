@@ -2,16 +2,20 @@
 //! After any I/O error the owner must discard the store and reopen from disk.
 
 mod activity;
+mod candles;
+mod expiry;
 pub(crate) mod integrity;
 mod journal;
 mod packed;
+mod recent;
 pub(crate) mod reconcile;
 pub(crate) mod repair;
+pub(crate) mod replay;
 pub(crate) mod staged;
 
 use std::{
     borrow::Cow,
-    collections::HashSet,
+    collections::BTreeSet,
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -19,13 +23,16 @@ use std::{
 };
 
 pub(crate) use activity::Activity;
-use activity::{Archive, Totals};
+use activity::{Archive, Totals, timed_sync};
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, write::GzEncoder};
-pub(crate) use journal::OpenTrades;
+pub(crate) use journal::OpenWindow;
+use recent::Recent;
 
+use crate::model::book_freshness::{BookFreshness, Continuation as BookTail, Limits as BookLimits};
 use crate::model::{
-    Feed, IdPolicy, Interruption, Record, Snapshot, Subscription, Trade, TradeId, TradeKey,
+    Feed, IdPolicy, Interruption, Record, Snapshot, SnapshotData, Subscription, Trade, TradeId,
+    TradeKey,
 };
 
 const CURRENT: &str = "current";
@@ -71,7 +78,7 @@ impl crate::model::ArchiveMember {
 // Keep the journal until publication so a crash never requires recovering
 // an interrupted DEFLATE stream. A normal reader receives one gzip member.
 struct Window {
-    stats: Snapshot,
+    stats: SnapshotData,
     missing: Vec<(u64, u64)>,
     journal: journal::Writer,
     pending: Vec<u8>,
@@ -133,11 +140,7 @@ impl Window {
         // A later block can still fail validation. Keep the original archive
         // and publication metadata intact until every block has been read.
         let archive = if replay {
-            let scratch = current.join(REPLAY_ARCHIVE);
-            if scratch.try_exists()? {
-                fs::remove_file(&scratch)?;
-            }
-            File::create_new(scratch)?
+            File::create_new(current.join(REPLAY_ARCHIVE))?
         } else {
             if existing {
                 Self::discard_stale_files(&current, None)?;
@@ -151,8 +154,10 @@ impl Window {
         let batch_bytes = settings.batch_bytes.max(BATCH);
         Ok(Self {
             missing: Vec::new(),
-            stats: Snapshot {
+            stats: SnapshotData {
                 packed: false,
+                metadata_crc32: None,
+                candle_index: None,
                 start_ms,
                 end_ms: start_ms + interval,
                 rows: 0,
@@ -161,6 +166,7 @@ impl Window {
                 source_min_ms: None,
                 source_max_ms: None,
                 source_rows: Some(0),
+                book_freshness: None,
                 first_id: id.clone(),
                 last_id: id.clone(),
                 partial,
@@ -190,7 +196,7 @@ impl Window {
     ) -> Result<()> {
         if replay {
             // The journal already contains this row. Rebuild only the gzip member.
-            self.encoder.write_all(line)?;
+            crate::metrics::barrier::encode(|| self.encoder.write_all(line))?;
         } else if resume.is_some() || line.len() >= self.batch_bytes {
             self.flush_batch()?;
             let started = Instant::now();
@@ -212,7 +218,7 @@ impl Window {
                 self.journal.append(line)?;
             }
             if !self.journal.indexed() {
-                self.encoder.write_all(line)?;
+                crate::metrics::barrier::encode(|| self.encoder.write_all(line))?;
             }
             self.last_flush_ms = Some(started.elapsed().as_micros() as f64 / 1_000.0);
         } else {
@@ -250,7 +256,7 @@ impl Window {
                     .checkpoint(&mut self.encoder, &self.pending, None)?;
             } else {
                 self.journal.append(&self.pending)?;
-                self.encoder.write_all(&self.pending)?;
+                crate::metrics::barrier::encode(|| self.encoder.write_all(&self.pending))?;
             }
             self.pending.clear();
             self.last_flush_ms = Some(started.elapsed().as_micros() as f64 / 1_000.0);
@@ -264,11 +270,22 @@ impl Window {
     }
 
     fn publish(mut self, dir: &Path, totals: &mut Totals) -> Result<Snapshot> {
-        self.sync()?;
-        let archive = self.encoder.finish()?;
+        // Finish the indexed payload before committing its last references.
+        // One archive sync covers the final DEFLATE batch and gzip trailer.
+        // Standalone journals remain authoritative before touching the archive.
+        let before_sync = self.journal.sync_time;
+        self.flush_batch()?;
+        if !self.journal.indexed() {
+            self.journal.sync()?;
+        }
+        let archive = crate::metrics::barrier::encode(|| self.encoder.finish())?;
         let raw = self.stats.bytes;
         self.stats.packed = self.archive_name == packed::FILE && packed::eligible(&self.stats);
-        archive.publish(&mut self.stats, &mut self.pending)?;
+        let mut sync_time = archive.publish(&mut self.stats, &mut self.pending)?;
+        if self.journal.indexed() {
+            self.journal.sync_after_archive()?;
+        }
+        sync_time += self.journal.sync_time - before_sync;
         let bytes = self.stats.bytes;
         totals.journal += self.journal.written;
         totals.archive += bytes;
@@ -282,38 +299,22 @@ impl Window {
             if self.archive_name != ARCHIVE {
                 fs::rename(current.join(self.archive_name), current.join(ARCHIVE))?;
             }
-            // serde_json writes punctuation separately. Buffer this potentially
-            // long interruption list instead of making a syscall per token.
-            let mut meta = std::io::BufWriter::new(File::create(current.join(META))?);
-            serde_json::to_writer(&mut meta, &self.stats)?;
-            meta.flush()?;
-            meta.get_ref().sync_all()?;
-            File::open(&current)?.sync_all()?;
+            // The journal batch is empty after flush. Reuse it to publish
+            // the metadata and checksum with one write and one file sync.
+            integrity::sidecar(&mut self.stats, &mut self.pending)?;
+            let mut meta = File::create(current.join(META))?;
+            meta.write_all(&self.pending)?;
+            sync_time += timed_sync(&meta, File::sync_all)?;
+            sync_time += timed_sync(&File::open(&current)?, File::sync_all)?;
         }
         let target = dir.join(self.stats.start_ms.to_string());
         fs::rename(current, &target)?;
-        File::open(dir)?.sync_all()?;
+        sync_time += timed_sync(&File::open(dir)?, File::sync_all)?;
+        let ms = sync_time.as_micros() as f64 / 1000.0;
+        totals.last_seal_sync_ms = Some(ms);
+        totals.peak_seal_sync_ms = Some(ms.max(totals.peak_seal_sync_ms.unwrap_or_default()));
         fs::remove_file(target.join(self.journal.name))?;
-        Ok(self.stats)
-    }
-}
-
-// Each store belongs to a single instrument. Two rotating generations bound
-// memory and retain at least the last 2048 unique fills across reconnects.
-// Hyperliquid IDs in particular are unique only with the trade timestamp.
-#[derive(Default)]
-struct Recent {
-    older: HashSet<TradeKey>,
-    newer: HashSet<TradeKey>,
-}
-
-impl Recent {
-    fn insert(&mut self, key: TradeKey) -> bool {
-        if self.newer.len() >= 2048 {
-            self.older.clear();
-            std::mem::swap(&mut self.older, &mut self.newer);
-        }
-        !self.older.contains(&key) && self.newer.insert(key)
+        Ok(self.stats.into())
     }
 }
 
@@ -386,18 +387,38 @@ impl Settings {
     }
 }
 
+// One FIFO owns this decision until execution. Rechecking a clock while
+// running an inline tick could move an fsync onto a shared executor.
+pub(crate) struct Maintenance {
+    now_ms: u64,
+    rotate: bool,
+    batch_bytes: usize,
+    preflush: bool,
+    sync: Option<Instant>,
+    pub(crate) blocking: bool,
+}
+
 pub struct Store {
     stream: String,
     pub(crate) integrity: integrity::Status,
     feed: Feed,
+    book_limits: Option<BookLimits>,
+    book_tail: Option<BookTail>,
+    candle_interval: Option<String>,
+    pub(crate) candle_start: Option<u64>,
     policy: IdPolicy,
     dir: PathBuf,
     interval: u64,
     retention: u64,
     snapshots: Vec<Snapshot>,
+    expiry: expiry::Pending,
+    // Durable sequential fills can be published while REST is unavailable.
+    // Learn their locations during the existing startup directory scan.
+    numeric_stages: BTreeSet<u64>,
     active: Option<Window>,
     last_id: Option<u64>,
     recent: Option<Recent>,
+    recovery_watch: Option<reconcile::Watch>,
     resume: Option<TradeKey>,
     history: bool,
     // Live capture never writes to sealed windows, even on clock rollback.
@@ -409,6 +430,11 @@ pub struct Store {
     settings: Settings,
 }
 
+enum Input<'a> {
+    Journal(&'a [u8]),
+    Live,
+}
+
 impl Store {
     #[cfg(test)]
     pub fn open(dir: &Path, config: &Subscription, now_ms: u64, policy: IdPolicy) -> Result<Self> {
@@ -418,6 +444,7 @@ impl Store {
             now_ms,
             policy,
             policy == IdPolicy::Opaque && config.feed == Feed::Trades,
+            0,
         )
     }
 
@@ -427,6 +454,7 @@ impl Store {
         now_ms: u64,
         policy: IdPolicy,
         history: bool,
+        min_free_bytes: u64,
     ) -> Result<Self> {
         if !dir.try_exists()? {
             fs::create_dir_all(dir)?;
@@ -453,13 +481,21 @@ impl Store {
             }
         }
         starts.sort_unstable();
+        let stream = config.id();
+        expiry::restore(dir, &stream, &mut starts)?;
         let mut snapshots = Vec::with_capacity(starts.len());
+        let mut numeric_stages = BTreeSet::new();
         for start_ms in starts {
-            let loaded = integrity.load(dir, start_ms, interval, policy)?;
+            let loaded = integrity.load(dir, start_ms, config, policy, now_ms)?;
             crate::watchdog::restore_progress();
             let Some(mut snapshot) = loaded else {
                 continue;
             };
+            if policy == IdPolicy::Sequential
+                && !integrity.check_sequence(dir, &mut snapshots, &snapshot)?
+            {
+                continue;
+            }
             let path = dir.join(start_ms.to_string());
             if !snapshot.partial {
                 snapshot.partial = path.join(LATE).try_exists()?;
@@ -472,12 +508,21 @@ impl Store {
             }
             // A crash can leave either a previous version or an uncommitted
             // new file. Only the version selected by snapshot.json is live.
-            if snapshot.recovered > 0 || snapshot.gaps > 0 || !snapshot.interruptions.is_empty() {
+            if snapshot.recovered > 0
+                || snapshot.gaps > 0
+                || !snapshot.interruptions.is_empty()
+                || snapshot.reconciliation.is_some()
+            {
                 let live = archive_path(dir, &snapshot);
+                let mut stages = reconcile::stage::Files::default();
                 for file in fs::read_dir(&path)? {
                     let file = file?;
                     let name = file.file_name();
                     let name = name.to_string_lossy();
+                    stages.collect(&name);
+                    if name == staged::NAME && snapshot.recovered == 0 && snapshot.gaps > 0 {
+                        numeric_stages.insert(start_ms);
+                    }
                     let revision = name
                         .strip_prefix("trades.")
                         .and_then(|v| v.strip_suffix(".jsonl.gz"))
@@ -491,14 +536,29 @@ impl Store {
                         fs::remove_file(file.path())?;
                     }
                 }
+                stages.restore(&path, &stream, start_ms, &snapshot.interruptions)?;
             }
             snapshots.push(snapshot);
         }
+        if policy == IdPolicy::Sequential {
+            integrity.sequential_tail(dir, &mut snapshots)?;
+            // Conflict resolution can withdraw an earlier legacy predecessor
+            // after the directory walk already identified its staged fills.
+            numeric_stages.retain(|start| {
+                snapshots
+                    .binary_search_by_key(start, |s| s.start_ms)
+                    .is_ok()
+            });
+        }
         let pending_partial = integrity.journal_interrupted(snapshots.last());
         let mut store = Self {
-            stream: config.id(),
+            stream,
             integrity,
             feed: config.feed,
+            book_limits: BookLimits::for_stream(config),
+            book_tail: None,
+            candle_interval: config.kline_interval.clone(),
+            candle_start: candles::read_start(dir, config)?,
             policy,
             dir: dir.to_owned(),
             interval,
@@ -512,8 +572,11 @@ impl Store {
             resume: None,
             history,
             recent: (policy == IdPolicy::Opaque).then(Recent::default),
+            recovery_watch: None,
             floor_ms: snapshots.last().map_or(0, |s| s.end_ms),
             snapshots,
+            expiry: expiry::Pending::default(),
+            numeric_stages,
             active: None,
             opened_ms: now_ms,
             pending_partial,
@@ -524,8 +587,9 @@ impl Store {
         // Reclaim expired files before replay needs temporary disk space.
         // Keep the last published cursor through replay, including retries.
         store.expire(now_ms, true)?;
+        store.seed_recent()?;
         let sealed_cursor = (store.floor_ms, store.last_id);
-        match store.recover() {
+        match store.recover(min_free_bytes) {
             Err(error) if error.is::<journal::Corrupt>() => {
                 let start = store.current_start_ms();
                 // Reject the whole untrusted window, including any successfully
@@ -539,7 +603,7 @@ impl Store {
                 (store.floor_ms, store.last_id) = sealed_cursor;
                 store.pending_partial = true;
                 store.resume = None;
-                store.recent = (policy == IdPolicy::Opaque).then(Recent::default);
+                store.seed_recent()?;
                 store.line.clear();
             }
             Err(error) => {
@@ -548,29 +612,46 @@ impl Store {
                 if store.active.take().is_some() {
                     let _ = fs::remove_file(dir.join(CURRENT).join(REPLAY_ARCHIVE));
                 }
+                if replay::waiting_for_space(&error) {
+                    return Err(error.context(replay::PendingBytes::capture(&store)));
+                }
                 return Err(error);
             }
             Ok(()) => (),
         }
-        store.tick(now_ms)?;
-        if history {
-            store.restore_legacy_tail()?;
-            if store.active.is_some() || !store.snapshots.is_empty() {
-                store.interrupt();
-                if let Some(key) = &store.resume {
-                    store.recent.as_mut().unwrap().insert(key.clone());
-                }
+        if let Some((start, pending)) = store.active_checks() {
+            let folder = dir.join(CURRENT);
+            let mut stages = reconcile::stage::Files::default();
+            for file in fs::read_dir(&folder)? {
+                stages.collect(&file?.file_name().to_string_lossy());
             }
+            stages.restore(&folder, &store.stream, start, pending)?;
+        }
+        if policy == IdPolicy::Sequential
+            && let Some((start, _)) = store.active_gaps()
+            // A probe failure must not prevent journal recovery. A possible
+            // stage will be checked on the regular retryable writer path.
+            && dir.join(CURRENT).join(staged::NAME).try_exists().unwrap_or(true)
+        {
+            store.numeric_stages.insert(start);
+        }
+        store.tick(now_ms)?;
+        if history && (store.active.is_some() || !store.snapshots.is_empty()) {
+            store.interrupt();
         }
         crate::watchdog::restore_progress();
         Ok(store)
     }
 
-    fn journal_row<'a>(&mut self, line: &'a [u8]) -> Result<(Record, Cow<'a, [u8]>)> {
+    fn journal_row<'a>(
+        &mut self,
+        line: &'a [u8],
+        window_start: &mut Option<u64>,
+    ) -> Result<(Record, Cow<'a, [u8]>)> {
         // Ordinary rows are already the public NDJSON bytes. Borrow them
         // from the decoder, including large L2 checkpoints. Only a private
-        // resume marker requires reconstructing the public trade line.
-        let (row, public) = if line.starts_with(br#"{"resume_after":"#) {
+        // resume marker or a reordered legacy snapshot needs re-encoding.
+        let (mut row, mut public) = if line.starts_with(br#"{"resume_after":"#) {
             #[derive(serde::Deserialize)]
             struct Resume {
                 resume_after: TradeKey,
@@ -589,7 +670,16 @@ impl Store {
             let row = serde_json::from_slice(line).context("invalid journal row")?;
             (row, Cow::Borrowed(line))
         };
-        match &row {
+        match &mut row {
+            Record::Observation(_) if self.feed == Feed::Kline => self.validate_candle(&row)?,
+            Record::Observation(data) if self.feed == Feed::OrderBook => {
+                data.validate_source(self.feed)?;
+                if data.sort_snapshot()? {
+                    let mut bytes = serde_json::to_vec(data)?;
+                    bytes.push(b'\n');
+                    public = Cow::Owned(bytes);
+                }
+            }
             Record::Observation(data) => data.validate(self.feed)?,
             Record::Trade(t) => ensure!(
                 self.feed.is_trade() && t.id != TradeId::Absent,
@@ -604,34 +694,78 @@ impl Store {
             start.checked_add(self.interval).is_some(),
             "Invalid journal time"
         );
-        if self.active.is_some() {
-            ensure!(start == self.floor_ms, "multiple intervals in one journal");
+        if let Some(expected) = *window_start {
+            ensure!(start == expected, "multiple intervals in one journal");
         } else {
+            ensure!(start >= self.floor_ms, "journal overlaps a sealed window");
             ensure!(!row.is_book_delta(), "L2 window must start with a snapshot");
+            *window_start = Some(start);
         }
         Ok((row, public))
     }
 
-    fn recover(&mut self) -> Result<()> {
+    fn recover(&mut self, min_free_bytes: u64) -> Result<()> {
         let current = self.dir.join(CURRENT);
+        let mut budget = replay::Budget::new(min_free_bytes);
         let mut processed = 0usize;
+        let mut window_start = None;
+        let cutoff = self.opened_ms.saturating_sub(self.retention);
+        let mut expired_id = self.last_id;
+        let mut expired_candles = None;
         let valid = journal::recover(&current, |line| {
             let (row, public) = self
-                .journal_row(line)
+                .journal_row(line, &mut window_start)
                 .context(journal::Corrupt("invalid journal row"))?;
-            // A writer error here can be ENOSPC or another transient I/O
-            // failure. Never classify it as an error in the source data.
-            ensure!(
-                self.record(&row, Some(&public))?,
-                journal::Corrupt("out-of-order journal")
-            );
+            let retain = window_start.unwrap() + self.interval > cutoff;
+            if retain {
+                // Reclaim stale scratch before the first space probe. Never
+                // discard the indexed payload or journal on a budget failure.
+                if self.active.is_none() {
+                    let scratch = current.join(REPLAY_ARCHIVE);
+                    if scratch.try_exists()? {
+                        fs::remove_file(scratch)?;
+                    }
+                }
+                budget.admit(&current, line.len())?;
+                // Writer errors such as ENOSPC are not journal corruption.
+                ensure!(
+                    self.record(&row, Input::Journal(&public))?,
+                    journal::Corrupt("out-of-order journal")
+                );
+            } else {
+                // Validate continuity without allocating a writer, rebuilding
+                // the archive or seeding live cursors from expired records.
+                if self.policy == IdPolicy::Sequential {
+                    let id = row
+                        .id()
+                        .number()
+                        .context(journal::Corrupt("missing trade ID"))?;
+                    ensure!(
+                        expired_id.is_none_or(|last| id > last),
+                        journal::Corrupt("out-of-order journal")
+                    );
+                    expired_id = Some(id);
+                }
+                if self.feed == Feed::Kline
+                    && let Record::Observation(o) = &row
+                {
+                    crate::model::candles::CandleIndex::observe(&mut expired_candles, o)
+                        .context(journal::Corrupt("invalid candle journal"))?;
+                }
+                self.resume = None;
+            }
             processed += line.len();
             if processed >= 1 << 20 {
                 crate::watchdog::restore_progress();
                 processed = 0;
             }
-            Ok(())
+            Ok(retain)
         })?;
+        if window_start.is_some() && self.active.is_none() {
+            // The entire journal was valid and outside retention. Retire it
+            // atomically only after checking all later blocks for corruption.
+            expiry::retire(&self.dir, &current)?;
+        }
         if let Some(window) = &mut self.active {
             window.journal.resume(&current, valid)?;
             fs::rename(
@@ -649,9 +783,48 @@ impl Store {
         self.append_record(&Record::Trade(trade.clone()))
     }
 
-    /// Returns false for a duplicate trade or a late row in a sealed interval.
+    #[cfg(test)]
     pub fn append_record(&mut self, row: &Record) -> Result<bool> {
-        self.record(row, None)
+        self.prepare_append(row, None)?;
+        self.append_prepared(row)
+    }
+
+    // Encode once into the reusable writer buffer. This only touches memory.
+    // The owning FIFO immediately appends the same row, off-thread when a
+    // batch will reach its limit or a recovery marker must be persisted.
+    pub(crate) fn prepare_append(&mut self, row: &Record, encoded: Option<&[u8]>) -> Result<bool> {
+        if self.feed == Feed::Kline {
+            self.validate_candle(row)?;
+        }
+        self.line.clear();
+        if let Some(encoded) = encoded {
+            debug_assert_eq!(encoded, serde_json::to_vec(row)?);
+            self.line.extend_from_slice(encoded);
+        } else {
+            serde_json::to_writer(&mut self.line, row)?;
+        }
+        self.line.push(b'\n');
+        ensure!(self.line.len() <= MAX_ROW, "oversized record");
+        Ok(self.resume.is_some()
+            || self
+                .active
+                .as_ref()
+                .is_none_or(|w| w.pending.len() + self.line.len() >= w.batch_bytes))
+    }
+
+    pub(crate) fn append_prepared(&mut self, row: &Record) -> Result<bool> {
+        self.record(row, Input::Live)
+    }
+
+    fn validate_candle(&self, row: &Record) -> Result<()> {
+        let Record::Observation(data) = row else {
+            anyhow::bail!("Expected a candle observation");
+        };
+        data.validate(Feed::Kline)?;
+        crate::model::candles::CandleIndex::validate_live(
+            data,
+            self.candle_interval.as_deref().unwrap_or("1m"),
+        )
     }
 
     /// The normalized JSON line including its newline, valid after an accepted append.
@@ -665,7 +838,7 @@ impl Store {
         }
         if let (Some(recent), Record::Trade(t)) = (&self.recent, row) {
             let key = t.key();
-            return !recent.older.contains(&key) && !recent.newer.contains(&key);
+            return !recent.contains(&key);
         }
         if self.policy != IdPolicy::Sequential {
             return true;
@@ -684,6 +857,7 @@ impl Store {
         let window = self
             .snapshots
             .get(i)
+            .map(std::ops::Deref::deref)
             .or_else(|| self.active.as_ref().map(|w| &w.stats));
         !window.is_some_and(|s| {
             let (Some(first), Some(last)) = (s.first_id.number(), s.last_id.number()) else {
@@ -707,8 +881,8 @@ impl Store {
         self.late_index(row).map(|i| &self.snapshots[i])
     }
 
-    fn record(&mut self, row: &Record, replay_line: Option<&[u8]>) -> Result<bool> {
-        let replay = replay_line.is_some();
+    fn record(&mut self, row: &Record, input: Input<'_>) -> Result<bool> {
+        let replay = matches!(input, Input::Journal(_));
         let start = row.received_ms() / self.interval * self.interval;
         if start < self.floor_ms {
             // Never rewrite published bytes or mark the next window on
@@ -731,24 +905,33 @@ impl Store {
         } else {
             None
         };
-        if let (Some(recent), Record::Trade(trade)) = (&mut self.recent, row)
-            && !recent.insert(trade.key())
-            // A journal consists of accepted rows. The previous generation
-            // of the bounded deduper may have rotated at a different offset.
+        let key = match (&self.recent, row) {
+            (Some(_), Record::Trade(t)) => Some(t.key()),
+            _ => None,
+        };
+        if start > self.floor_ms && self.active.is_some() {
+            ensure!(!replay, "multiple intervals in one journal");
+            // Keep the first incoming key out of the sealed restart index
+            // until its own journal can prove that it was accepted.
+            if let (Some(recent), Some(key)) = (&self.recent, &key)
+                && recent.contains(key)
+            {
+                return Ok(false);
+            }
+            self.seal()?;
+        }
+        if let (Some(recent), Some(key)) = (&mut self.recent, key)
+            && !recent.insert(key, start)
+            // A journal consists of accepted rows. A rebuilt deduper may
+            // have rotated at a different offset.
             && !replay
         {
             return Ok(false);
         }
-        if start > self.floor_ms && self.active.is_some() {
-            ensure!(!replay, "multiple intervals in one journal");
-            self.seal()?;
-        }
-        if !replay {
-            self.line.clear();
-            serde_json::to_writer(&mut self.line, row)?;
-            self.line.push(b'\n');
-            ensure!(self.line.len() <= MAX_ROW, "oversized record");
-        }
+        let line = match input {
+            Input::Journal(line) => line,
+            Input::Live => self.line.as_slice(),
+        };
         if self.active.is_none() {
             ensure!(!row.is_book_delta(), "L2 window must start with a snapshot");
             self.active = Some(Window::begin(
@@ -767,19 +950,51 @@ impl Store {
             .zip(next_id)
             .map_or(0, |(last, next)| next - last - 1);
         let active = self.active.as_mut().expect("window initialized above");
+        if self.feed == Feed::Kline
+            && let Record::Observation(o) = row
+        {
+            let observed =
+                crate::model::candles::CandleIndex::observe(&mut active.stats.candle_index, o);
+            if replay {
+                observed.context(journal::Corrupt("invalid candle journal"))?;
+            } else {
+                observed?;
+            }
+        }
         let resume = self.resume.take();
-        active.write(
-            row.id(),
-            missing,
-            replay_line.unwrap_or(&self.line),
-            replay,
-            resume.as_ref(),
-        )?;
+        active.write(row.id(), missing, line, replay, resume.as_ref())?;
         let source = match row {
-            Record::Trade(t) => Some(t.trade_ms),
+            Record::Trade(t) => {
+                // A late fill arrived after the repair task pinned the journal.
+                // Do not publish a revision that still contains its REST copy.
+                if let Some(watch) = &self.recovery_watch
+                    && watch.invalidated_by(t)
+                {
+                    self.recovery_watch = None;
+                }
+                Some(t.trade_ms)
+            }
             Record::Observation(o) => {
                 if let crate::model::MarketData::OrderBookL2 { gap: true, .. } = &o.data {
                     active.stats.partial = true;
+                    self.book_tail = None;
+                    if let Some(book) = &mut active.stats.book_freshness {
+                        book.interrupt();
+                    }
+                }
+                if let Some(limits) = self.book_limits {
+                    active
+                        .stats
+                        .book_freshness
+                        .get_or_insert_with(|| {
+                            Box::new(BookFreshness::new(
+                                limits,
+                                start,
+                                o.received_ms,
+                                self.book_tail.take(),
+                            ))
+                        })
+                        .observe(o.received_ms, o.source_ms.or(o.event_ms), replay);
                 }
                 o.source_ms
             }
@@ -808,22 +1023,33 @@ impl Store {
     }
 
     fn seal(&mut self) -> Result<()> {
-        if let Some(window) = self.active.take() {
+        if let Some(mut window) = self.active.take() {
             let started = Instant::now();
+            let end = window.stats.end_ms;
+            self.book_tail = window
+                .stats
+                .book_freshness
+                .as_mut()
+                .and_then(|b| b.finish(end));
             let snapshot = window.publish(&self.dir, &mut self.totals)?;
+            if let Some(recent) = &self.recent {
+                recent.cache(&self.dir, &self.stream, &snapshot);
+            }
             let elapsed = started.elapsed().as_micros() as f64 / 1_000.0;
             let totals = &mut self.totals;
             totals.last_seal_ms = Some(elapsed);
             totals.peak_seal_ms = Some(elapsed.max(totals.peak_seal_ms.unwrap_or_default()));
             // Include queue backlog and rotation scheduling in the wall-clock
             // lag. Exclude overdue startup replays and clock rollbacks.
-            if snapshot.end_ms > self.opened_ms
-                && let Some(lag) = crate::model::now_ms().checked_sub(snapshot.end_ms)
-            {
+            let publication_lag = (snapshot.end_ms > self.opened_ms)
+                .then(|| crate::model::now_ms().checked_sub(snapshot.end_ms))
+                .flatten();
+            if let Some(lag) = publication_lag {
                 totals.last_publication_lag_ms = Some(lag);
                 totals.peak_publication_lag_ms =
                     Some(lag.max(totals.peak_publication_lag_ms.unwrap_or_default()));
             }
+            crate::metrics::barrier::sealed(snapshot.end_ms, elapsed, publication_lag);
             self.floor_ms = snapshot.end_ms;
             self.snapshots.push(snapshot);
         }
@@ -836,7 +1062,7 @@ impl Store {
             .active
             .as_ref()
             .map(|w| &w.stats)
-            .or_else(|| self.snapshots.last())
+            .or_else(|| self.snapshots.last().map(std::ops::Deref::deref))
             .and_then(|s| {
                 Some(TradeKey {
                     trade_ms: s.last_trade_ms?,
@@ -881,74 +1107,63 @@ impl Store {
     }
 
     pub fn mark_partial(&mut self) {
+        self.book_tail = None;
         if let Some(window) = &mut self.active {
             window.stats.partial = true;
+            if let Some(book) = &mut window.stats.book_freshness {
+                book.interrupt();
+            }
         }
         self.pending_partial = true;
     }
 
-    // Retire via rename so a crash during reclamation cannot leave a half-deleted archive.
-    fn retire(&self, path: &Path) -> Result<()> {
-        let retired = self.dir.join(RETIRED);
-        fs::rename(path, &retired)?;
-        fs::remove_dir_all(retired)?;
-        Ok(())
-    }
-
-    pub fn flush_due(&mut self, now_ms: u64) -> Result<()> {
+    pub(crate) fn maintain(&mut self, plan: Maintenance) -> Result<()> {
+        let Maintenance {
+            now_ms,
+            rotate,
+            batch_bytes,
+            preflush,
+            sync,
+            ..
+        } = plan;
+        if rotate {
+            let start = now_ms / self.interval * self.interval;
+            if start > self.floor_ms {
+                self.seal()?;
+                self.floor_ms = start;
+            }
+        }
         if let Some(window) = &mut self.active {
             if self.settings.batch_bytes == 0 {
-                // Target about four writes per busy second.
-                let recent = window.stats.bytes.saturating_sub(window.last_tick_bytes);
                 window.last_tick_bytes = window.stats.bytes;
-                window.batch_bytes = (recent / 4)
-                    .clamp(BATCH as u64, MAX_BATCH as u64)
-                    .next_power_of_two() as usize;
+                window.batch_bytes = batch_bytes;
             }
-            if window.journal.sync_due(self.settings.sync_ms, &self.stream) {
+            if let Some(anchor) = sync {
                 window.sync()?;
-            } else if !window.journal.indexed() || window.pending.len() >= window.batch_bytes {
-                // A partial gzip batch cannot be referenced until the next
-                // barrier. Coalesce small updates up to that same deadline.
+                window.journal.anchor_periodic_sync(anchor);
+            } else if preflush
+                || !window.journal.indexed()
+                || window.pending.len() >= window.batch_bytes
+            {
+                // Keep the journal's existing durability schedule. An
+                // early gzip checkpoint still needs a later sync or seal.
                 window.flush_batch()?;
             }
         }
         self.expire(now_ms, false)
     }
 
-    fn expire(&mut self, now_ms: u64, restoring: bool) -> Result<()> {
-        // Keep the interval overlapping the retention cutoff so no in-range rows are lost.
-        let cutoff = now_ms.saturating_sub(self.retention);
-        let mut expired = self.snapshots.partition_point(|s| s.end_ms <= cutoff);
-        if restoring && expired == self.snapshots.len() {
-            expired = expired.saturating_sub(1);
-        }
-        for snapshot in &self.snapshots[..expired] {
-            self.retire(&self.dir.join(snapshot.start_ms.to_string()))?;
-            if restoring {
-                crate::watchdog::restore_progress();
-            }
-        }
-        self.snapshots.drain(..expired);
-        if expired > 0 && self.snapshots.is_empty() && self.active.is_none() {
-            // An expired ID must not trigger a historical download covering
-            // a long pause or an outage beyond the retention horizon.
-            self.last_id = None;
-            self.resume = None;
-        }
-        Ok(())
-    }
-
     pub fn tick(&mut self, now_ms: u64) -> Result<()> {
-        let start = now_ms / self.interval * self.interval;
-        if start > self.floor_ms {
-            self.seal()?;
-            self.floor_ms = start;
-        }
-        self.flush_due(now_ms)
+        self.maintain(self.maintenance(now_ms, true))
     }
 
-    pub fn configure(&mut self, config: &Subscription, now_ms: u64) -> Result<()> {
+    pub fn configure(
+        &mut self,
+        config: &Subscription,
+        now_ms: u64,
+        progress: impl Fn(),
+    ) -> Result<()> {
+        self.expiry.drain(&self.dir, &progress)?;
         if self.interval != config.interval_ms() {
             ensure!(
                 self.snapshots.is_empty() && self.active.is_none(),
@@ -958,13 +1173,144 @@ impl Store {
             self.floor_ms = now_ms / self.interval * self.interval;
         }
         // Reconfiguration follows an intentional pause.
+        self.book_tail = None;
         self.resume = None;
         self.retention = config.retention_ms();
         self.opened_ms = now_ms;
+        let cutoff = now_ms.saturating_sub(self.retention);
+        let expired = self.snapshots.partition_point(|s| s.end_ms <= cutoff);
+        // Keep one entry for expire() so it also clears an expired cursor.
+        // Reconfiguration holds a per-stream read fence until this completes.
+        if expired > expiry::BATCH {
+            self.retire_prefix(expired - 1, progress)?;
+        }
         self.tick(now_ms)
     }
 
+    // Opt-in only. Preserve the latest sealed recovery checkpoint even
+    // while the next journal is still buffered. Bound disk work per tick.
+    pub(crate) fn trim_archive(&mut self, mut bytes: u64) -> Result<()> {
+        if bytes == 0 || self.expiry.due() {
+            return Ok(());
+        }
+        let mut count = 0;
+        for window in self
+            .snapshots
+            .iter()
+            .take(self.snapshots.len().saturating_sub(1).min(expiry::BATCH))
+        {
+            bytes = bytes.saturating_sub(window.bytes);
+            count += 1;
+            if bytes == 0 {
+                break;
+            }
+        }
+        self.retire_prefix(count, || {})
+    }
+
+    // Preserve chronological removal without shifting the entire manifest
+    // after every batch. Keep the newest checkpoint until the final batch.
+    pub(crate) fn clear_windows(&mut self, progress: impl Fn()) -> Result<()> {
+        self.expiry.drain(&self.dir, &progress)?;
+        self.retire_prefix(self.snapshots.len(), progress)
+    }
+
+    fn retire_prefix(&mut self, count: usize, progress: impl Fn()) -> Result<()> {
+        for batch in self.snapshots[..count].chunks(expiry::BATCH) {
+            for snapshot in batch {
+                expiry::retire(&self.dir, &self.dir.join(snapshot.start_ms.to_string()))?;
+                self.numeric_stages.remove(&snapshot.start_ms);
+            }
+            progress();
+        }
+        if count != 0 {
+            self.retire_keys(self.snapshots[count - 1].start_ms);
+        }
+        self.snapshots.drain(..count);
+        Ok(())
+    }
+
+    pub(crate) fn last_seal_duration(&self) -> Option<std::time::Duration> {
+        self.totals
+            .last_seal_ms
+            .map(|ms| std::time::Duration::from_micros((ms * 1000.).round() as u64))
+    }
+
+    pub(crate) fn expiry_due(&self, now: u64) -> bool {
+        self.expiry.due()
+            || self
+                .snapshots
+                .first()
+                .is_some_and(|s| s.end_ms <= now.saturating_sub(self.retention))
+    }
+
+    pub(crate) fn rotation_due(&self, receipt: u64) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|w| receipt >= w.stats.end_ms)
+    }
+
+    pub(crate) fn journal_clean(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_none_or(|w| w.pending.is_empty() && w.journal.clean())
+    }
+
+    pub(crate) fn index_barrier_due(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|w| w.journal.index_barrier_due(self.resume.is_some()))
+    }
+
+    pub(crate) fn maintenance(&self, now_ms: u64, rotate: bool) -> Maintenance {
+        // Use the staggered once-per-second tick just before this window's
+        // UTC cutoff to compress its pending gzip batch. The common seal
+        // tick still owns the cutoff and never publishes early. Standalone
+        // journals already flush every tick.
+        let preflush = self.active.as_ref().is_some_and(|w| {
+            w.journal.indexed()
+                && !w.pending.is_empty()
+                && matches!(w.stats.end_ms.checked_sub(now_ms), Some(1..=1000))
+        });
+        let sync = self
+            .active
+            .as_ref()
+            .filter(|_| !self.journal_clean())
+            .and_then(|w| {
+                w.journal
+                    .periodic_deadline(self.settings.sync_ms, &self.stream, Instant::now())
+            });
+        // Decide on the batch once. A smaller adaptive target can force a
+        // checkpoint. A larger one must not reserve a slot for an idle tick.
+        let batch_bytes = self.active.as_ref().map_or(BATCH, |w| {
+            if self.settings.batch_bytes != 0 {
+                return w.batch_bytes;
+            }
+            // Target about four writes per busy second.
+            let recent = w.stats.bytes.saturating_sub(w.last_tick_bytes);
+            (recent / 4)
+                .clamp(BATCH as u64, MAX_BATCH as u64)
+                .next_power_of_two() as usize
+        });
+        let blocking = sync.is_some()
+            || preflush
+            || self.expiry_due(now_ms)
+            || (rotate && self.rotation_due(now_ms))
+            || self.active.as_ref().is_some_and(|w| {
+                !w.pending.is_empty() && (!w.journal.indexed() || w.pending.len() >= batch_bytes)
+            });
+        Maintenance {
+            now_ms,
+            rotate,
+            batch_bytes,
+            preflush,
+            sync,
+            blocking,
+        }
+    }
+
     pub fn clear(&mut self, now_ms: u64) -> Result<()> {
+        self.expiry.drain(&self.dir, || {})?;
         if let Some(window) = self.active.take() {
             self.totals.journal += window.journal.written;
             self.totals.archive += window.encoder.get_ref().bytes;
@@ -972,14 +1318,23 @@ impl Store {
         }
         let current = self.dir.join(CURRENT);
         if current.try_exists()? {
-            self.retire(&current)?;
+            expiry::retire(&self.dir, &current)?;
         }
         for snapshot in &self.snapshots {
-            self.retire(&self.dir.join(snapshot.start_ms.to_string()))?;
+            expiry::retire(&self.dir, &self.dir.join(snapshot.start_ms.to_string()))?;
+        }
+        if self.feed == Feed::Kline {
+            self.clear_candle_start()?;
+        }
+        if self.recent.is_some() {
+            recent::clear(&self.dir)?;
         }
         // Commit the whole explicit clear before acknowledging it.
         File::open(&self.dir)?.sync_all()?;
         self.snapshots.clear();
+        self.numeric_stages.clear();
+        self.book_tail = None;
+        self.recovery_watch = None;
         self.integrity.clear_generation();
         self.resume = None;
         self.last_id = None;
@@ -1003,6 +1358,10 @@ impl Store {
         &self.snapshots
     }
 
+    pub(crate) fn active_candles(&self) -> Option<&crate::model::candles::CandleIndex> {
+        self.active.as_ref()?.stats.candle_index.as_deref()
+    }
+
     pub fn current_rows(&self) -> u64 {
         self.active.as_ref().map_or(0, |w| w.stats.rows)
     }
@@ -1012,13 +1371,17 @@ impl Store {
     }
 
     pub fn current_bytes(&self) -> u64 {
-        self.active.as_ref().map_or(0, |w| {
-            w.journal.recovered
-                + w.journal.written
-                + w.journal.pending_index() as u64
-                + w.pending.len() as u64
-                + w.encoder.get_ref().bytes
-        })
+        // Expired directory bytes count towards disk admission until removal,
+        // even though the public manifest no longer exposes their contents.
+        self.expiry
+            .bytes
+            .saturating_add(self.active.as_ref().map_or(0, |w| {
+                w.journal.recovered
+                    + w.journal.written
+                    + w.journal.pending_index() as u64
+                    + w.pending.len() as u64
+                    + w.encoder.get_ref().bytes
+            }))
     }
 
     pub fn active_gaps(&self) -> Option<(u64, &[(u64, u64)])> {
@@ -1028,30 +1391,69 @@ impl Store {
             .map(|w| (w.stats.start_ms, w.missing.as_slice()))
     }
 
+    #[cfg(test)]
+    pub fn commit_repair(&mut self, prepared: repair::Prepared) -> Result<bool> {
+        let Some((_, published)) = self.publish_repair(prepared)? else {
+            return Ok(false);
+        };
+        published.confirm()?;
+        Ok(true)
+    }
+
     // Heavy gzip work is already complete. Serialize only the publication
     // with append, expiry and clear on this stream's writer thread.
-    pub fn commit_repair(&mut self, mut prepared: repair::Prepared) -> Result<bool> {
+    pub(crate) fn publish_repair(
+        &mut self,
+        mut prepared: repair::Prepared,
+    ) -> Result<Option<(usize, crate::files::Published)>> {
         let new = &mut prepared.snapshot;
         let Ok(index) = self
             .snapshots
             .binary_search_by_key(&new.start_ms, |s| s.start_ms)
         else {
-            return Ok(false); // expired during the REST request
+            return Ok(None); // expired during the REST request
         };
+        // A concurrent integrity check or retention pass may have removed
+        // the lower anchor since the check. Rebuild against the new view.
+        if prepared
+            .anchor_window
+            .is_some_and(|start| index == 0 || self.snapshots[index - 1].start_ms != start)
+        {
+            return Ok(None);
+        }
+        if let Some(watch) = &prepared.watch
+            && !self
+                .recovery_watch
+                .as_ref()
+                .is_some_and(|w| w.matches(watch))
+        {
+            // A new socket receipt, expiry or withdrawal changed the inputs.
+            // The source check remains pending and will be retried.
+            return Ok(None);
+        }
+        if let Some(recent) = &self.recent
+            && prepared.inserted.iter().any(|key| recent.contains(key))
+        {
+            return Ok(None);
+        }
         let old = &self.snapshots[index];
         if old.packed || prepared.base_recovered != old.recovered || new.recovered < old.recovered {
-            return Ok(false);
+            return Ok(None);
         }
         // A late receipt may have arrived while this revision was prepared.
         new.partial |= old.partial;
         let added = new.recovered - old.recovered;
         if added == 0 && self.policy == IdPolicy::Sequential {
-            return Ok(false);
+            return Ok(None);
         }
         let valid = match self.policy {
-            IdPolicy::Sequential => added > 0 && old.gaps.checked_sub(added) == Some(new.gaps),
+            IdPolicy::Sequential => {
+                added > 0
+                    && old.gaps.checked_sub(added) == Some(new.gaps)
+                    && integrity::follows(new, self.snapshots[..index].last())
+            }
             IdPolicy::Opaque => {
-                old.interruptions.get(1..) == Some(&new.interruptions[..])
+                reconcile::removed_checks(&old.interruptions, &new.interruptions, &prepared.checked)
                     && new.reconciliation.is_some()
                     && new.gaps == 0
                     && new.partial
@@ -1074,6 +1476,9 @@ impl Store {
         let folder = self.dir.join(new.start_ms.to_string());
         if added > 0 {
             fs::rename(&prepared.path, &version)?;
+            // The candidate remains disposable until snapshot.json selects it.
+            // Reclaim it on directory sync, encoding or metadata write errors.
+            prepared.path = version;
             File::open(&folder)?.sync_all()?;
         } else {
             ensure!(
@@ -1083,17 +1488,38 @@ impl Store {
                 "Invalid metadata-only revision"
             );
         }
-        crate::files::replace(&folder.join(META), &serde_json::to_vec(new)?)?;
+        let mut sidecar = Vec::new();
+        integrity::sidecar(new, &mut sidecar)?;
+        let published = crate::files::publish(&folder.join(META), &sidecar)?;
+        prepared.path.clear();
         self.snapshots[index] = new.clone();
-        if self.policy == IdPolicy::Sequential && prepared.base_recovered == 0 {
-            staged::remove(&folder);
-        }
-        if added > 0
-            && let Err(error) = fs::remove_file(prior)
+        self.numeric_stages.remove(&new.start_ms);
+        self.recovery_watch = None;
+        if let Some(recent) = &mut self.recent
+            && added > 0
         {
-            tracing::warn!(%error,"Cannot reclaim prior snapshot revision");
+            for key in prepared.inserted.drain(..) {
+                recent.insert(key, new.start_ms);
+            }
+            if published.is_synced() {
+                recent.cache(&self.dir, &self.stream, self.snapshots.last().unwrap());
+            } else {
+                recent::discard(&self.dir);
+            }
         }
-        Ok(true)
+        // After a failed directory sync, a power loss can still restore
+        // the old sidecar. Leave both revisions until startup resolves it.
+        if published.is_synced() {
+            if self.policy == IdPolicy::Sequential && prepared.base_recovered == 0 {
+                staged::remove(&folder);
+            }
+            if added > 0
+                && let Err(error) = fs::remove_file(prior)
+            {
+                tracing::warn!(%error,"Cannot reclaim prior snapshot revision");
+            }
+        }
+        Ok(Some((index, published)))
     }
 
     pub fn current_gaps(&self) -> u64 {

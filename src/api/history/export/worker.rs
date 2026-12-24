@@ -5,7 +5,10 @@ use super::{
     CHUNK, Control, EXPANDED_LIMIT, Encoder, MAX_FILE, Output, Plan, Record, STALL, Sink, Staged,
     input,
 };
-use crate::{exchange::archives::Request, model::now_ms};
+use crate::{
+    exchange::archives::Request,
+    model::{Feed, now_ms},
+};
 use anyhow::{Context, Result, ensure};
 use crc32fast::Hasher;
 use flate2::{Compression, write::DeflateEncoder};
@@ -78,6 +81,8 @@ struct Sender {
     crc: Hasher,
     rows: u64,
     spilled: bool,
+    boundary: super::boundary::Ids,
+    joining: bool,
     last: Instant,
 }
 
@@ -90,6 +95,8 @@ impl Sender {
             crc: Hasher::new(),
             rows: 0,
             spilled: false,
+            boundary: Default::default(),
+            joining: false,
             last: Instant::now(),
         }
     }
@@ -120,11 +127,18 @@ impl Sender {
         let status = if self.spilled { SPILLED } else { DONE };
         self.socket.write_all(&header(status, count))?;
         self.socket.write_all(&header(self.crc.finalize(), len))?;
+        if self.joining {
+            write_boundary(&mut self.socket, &self.boundary)?;
+        }
         Ok(())
     }
 }
 
 impl Sink for Sender {
+    fn boundary(&mut self) -> &mut super::boundary::Ids {
+        &mut self.boundary
+    }
+
     fn spill(&mut self) {
         self.spilled = true;
     }
@@ -165,6 +179,26 @@ fn checked(socket: &mut UnixStream, result: Result<u64>) -> Result<u64> {
     result
 }
 
+// Transfer only the bounded trailing ID ranges between isolated decoders.
+// Length-prefix these separately from the small request and gzip frames.
+fn write_boundary(socket: &mut UnixStream, ids: &super::boundary::Ids) -> Result<()> {
+    let data = serde_json::to_vec(ids)?;
+    ensure!(data.len() <= MAX_FRAME, "Oversized OKX boundary");
+    socket.write_all(&(data.len() as u32).to_le_bytes())?;
+    socket.write_all(&data)?;
+    Ok(())
+}
+
+fn read_boundary(mut read: impl FnMut(&mut [u8]) -> Result<()>) -> Result<super::boundary::Ids> {
+    let mut header = [0; 4];
+    read(&mut header)?;
+    let size = u32::from_le_bytes(header) as usize;
+    ensure!(size <= MAX_FRAME, "Oversized OKX boundary");
+    let mut data = vec![0; size];
+    read(&mut data)?;
+    Ok(serde_json::from_slice(&data)?)
+}
+
 pub(crate) fn worker_main() -> Result<()> {
     let mut raw = File::from(io::stdin().as_fd().try_clone_to_owned()?);
     let metadata = raw.metadata()?;
@@ -194,15 +228,23 @@ pub(crate) fn worker_main() -> Result<()> {
     }
     let mut bytes = vec![0; n];
     socket.read_exact(&mut bytes)?;
-    let (request, start, received_ms): (Request, u64, u64) = serde_json::from_slice(&bytes)?;
-    let plan = request.plan(now_ms())?;
+    let (request, start, received_ms, replay): (Request, u64, u64, bool) =
+        serde_json::from_slice(&bytes)?;
+    let mut plan = request.plan(now_ms())?;
+    let mut sender = Sender::new(socket);
+    if plan.request.exchange == "okx" && plan.request.feed == Feed::Trades {
+        plan.guard_okx(now_ms(), false)?;
+        sender.joining = true;
+        sender.boundary = read_boundary(|buf| Ok(sender.socket.read_exact(buf)?))?;
+    }
     let file = plan
         .archives
-        .iter()
+        .iter_mut()
         .find(|file| file.start_ms == start)
         .context("Unexpected archive period")?;
-    let mut sender = Sender::new(socket);
-    let count = sender.decode(&mut raw, &plan, file, received_ms);
+    file.replay = replay;
+    let file = file.clone();
+    let count = sender.decode(&mut raw, &plan, &file, received_ms);
     let count = checked(&mut sender.socket, count)?;
     sender.finish(count)
 }
@@ -307,9 +349,21 @@ pub(super) fn part_size(control: &Control, raw: &File) -> Result<u64> {
 
 pub(super) fn convert(out: &mut Output, staged: &Staged, plan: &Plan) -> Result<u64> {
     out.checkpoint()?;
-    let request = serde_json::to_vec(&(&plan.request, staged.file.start_ms, staged.received_ms))?;
+    let request = serde_json::to_vec(&(
+        &plan.request,
+        staged.file.start_ms,
+        staged.received_ms,
+        staged.file.replay,
+    ))?;
     let (mut worker, mut socket) = spawn(&staged.raw, &request)?;
+    let joining = plan.request.exchange == "okx" && plan.request.feed == Feed::Trades;
+    if joining {
+        write_boundary(&mut socket, &out.boundary)?;
+    }
     let count = collect(out, &mut socket)?;
+    if joining {
+        out.boundary = read_boundary(|buf| receive(&mut socket, &out.control, buf))?;
+    }
     ensure!(worker.0.wait()?.success(), "History worker failed");
     Ok(count)
 }

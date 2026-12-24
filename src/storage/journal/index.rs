@@ -16,10 +16,20 @@ use std::{
 
 pub(super) const MAGIC: &[u8; 4] = b"ATJ3";
 const HEADER: usize = 32;
+const INDEX_LIMIT: usize = 8 * 1024;
+const MAX_KEY: usize = 1024;
 const MAX_COMPRESSED: usize = MAX_BLOCK * 2;
 const REBUILD: &str = ".restoring.atj";
 
 impl Writer {
+    // One append may first flush the previous batch, then write a large
+    // row or a resume marker in a separate frame. The shared writer must
+    // hand off before either checkpoint can force a synchronous commit.
+    pub fn index_barrier_due(&self, resume: bool) -> bool {
+        self.indexed()
+            && self.frame.len() + 2 * HEADER + if resume { MAX_KEY } else { 0 } >= INDEX_LIMIT
+    }
+
     pub fn index_archive(&mut self, archive: &File) -> Result<()> {
         ensure!(self.file.metadata()?.len() == 0, "Expected an empty index");
         self.archive = Some(archive.try_clone()?);
@@ -37,8 +47,10 @@ impl Writer {
             "Invalid gzip batch"
         );
         let before = gzip.get_ref().bytes;
-        gzip.write_all(rows)?;
-        gzip.flush()?;
+        crate::metrics::barrier::encode(|| {
+            gzip.write_all(rows)?;
+            gzip.flush()
+        })?;
         let size = gzip.get_ref().bytes - before;
         ensure!(
             (1..=MAX_COMPRESSED as u64).contains(&size),
@@ -61,7 +73,7 @@ impl Writer {
         }
         let frame = &mut self.frame[start..];
         let key_len = frame.len() - HEADER;
-        ensure!(key_len <= 1024, "Oversized trade key");
+        ensure!(key_len <= MAX_KEY, "Oversized trade key");
         frame[20..24].copy_from_slice(&(key_len as u32).to_le_bytes());
         let key_crc = crc32fast::hash(&frame[HEADER..]);
         frame[24..28].copy_from_slice(&key_crc.to_le_bytes());
@@ -69,7 +81,7 @@ impl Writer {
         frame[28..32].copy_from_slice(&header_crc.to_le_bytes());
         // Never expose a pointer to gzip bytes that the filesystem could
         // lose on power failure. Bound memory even with periodic sync off.
-        if self.frame.len() >= 8192 {
+        if self.frame.len() >= INDEX_LIMIT {
             self.sync()?;
         }
         Ok(())
@@ -81,34 +93,62 @@ impl Writer {
 pub(super) fn restore(
     dir: &Path,
     index: BufReader<File>,
-    accept: &mut impl FnMut(&[u8]) -> Result<()>,
+    accept: &mut impl FnMut(&[u8]) -> Result<bool>,
 ) -> Result<u64> {
     let temp = dir.join(REBUILD);
     if temp.try_exists()? {
         fs::remove_file(&temp)?;
     }
     let result = (|| {
-        let mut writer = Writer::from_file(File::create_new(&temp)?, dir, JOURNAL, true)?;
+        let create = || Writer::from_file(File::create_new(&temp)?, dir, JOURNAL, true);
+        let mut writer = None;
+        let mut retain = true;
         let len = index.get_ref().metadata()?.len();
         let mut pending = Vec::with_capacity(MAX_BATCH);
-        decode(index, len, payload(dir)?, |batch| {
-            for line in batch.split_inclusive(|&b| b == b'\n') {
-                check_row(line)?;
-                accept(line)?;
+        decode(
+            &mut Decompress::new(false),
+            index,
+            len,
+            payload(dir)?,
+            |batch| {
+                for line in batch.split_inclusive(|&b| b == b'\n') {
+                    check_row(line)?;
+                    retain = accept(line)?;
+                }
+                // Expired windows still pass every range, row and checksum
+                // check. They need neither a new journal nor a scratch archive.
+                if !retain {
+                    return Ok(true);
+                }
+                let writer = match writer.as_mut() {
+                    Some(w) => w,
+                    None => writer.insert(create()?),
+                };
+                // Small checkpoints share a Zstd block. Never split a row or
+                // copy a large book checkpoint into a second batch buffer.
+                if !pending.is_empty() && pending.len() + batch.len() > MAX_BATCH {
+                    writer.append(&pending)?;
+                    pending.clear();
+                }
+                if batch.len() >= MAX_BATCH {
+                    writer.append(batch)?;
+                } else {
+                    pending.extend_from_slice(batch);
+                }
+                Ok(true)
+            },
+        )?;
+        if !retain {
+            return Ok(0);
+        }
+        let mut writer = match writer {
+            Some(w) => w,
+            None => {
+                // A short first checkpoint is not a committed prefix.
+                super::check_empty_window(dir)?;
+                create()?
             }
-            // Small checkpoints share a Zstd block. Never split a row or
-            // copy a large book checkpoint into a second batch buffer.
-            if !pending.is_empty() && pending.len() + batch.len() > MAX_BATCH {
-                writer.append(&pending)?;
-                pending.clear();
-            }
-            if batch.len() >= MAX_BATCH {
-                writer.append(batch)?;
-            } else {
-                pending.extend_from_slice(batch);
-            }
-            Ok(())
-        })?;
+        };
         if !pending.is_empty() {
             writer.append(&pending)?;
         }
@@ -143,13 +183,15 @@ fn payload(dir: &Path) -> Result<BufReader<File>> {
     found.context(Corrupt("Missing gzip payload"))
 }
 
+// Sync-flushed ranges have explicit boundaries but share a DEFLATE
+// dictionary. A resumed scan must keep the inflater as well as its offsets.
 pub(super) fn decode(
+    deflate: &mut Decompress,
     mut index: impl Read,
     mut remaining: u64,
     mut archive: impl Read,
-    mut accept_batch: impl FnMut(&[u8]) -> Result<()>,
+    mut accept_batch: impl FnMut(&[u8]) -> Result<bool>,
 ) -> Result<u64> {
-    let mut deflate = Decompress::new(false);
     let mut compressed = Vec::new();
     let mut decoded = Vec::new();
     let mut key = Vec::new();
@@ -167,7 +209,9 @@ pub(super) fn decode(
         let stored = field(8) as usize;
         let extra = field(20) as usize;
         ensure!(
-            (1..=MAX_ROW).contains(&raw) && (1..=MAX_COMPRESSED).contains(&stored) && extra <= 1024,
+            (1..=MAX_ROW).contains(&raw)
+                && (1..=MAX_COMPRESSED).contains(&stored)
+                && extra <= MAX_KEY,
             Corrupt("Invalid gzip index lengths")
         );
         if remaining < extra as u64 {
@@ -237,7 +281,9 @@ pub(super) fn decode(
             );
             wrapped.as_slice()
         };
-        accept_batch(batch)?;
+        if !accept_batch(batch)? {
+            break;
+        }
     }
     // A short final index entry or gzip data without a corresponding entry
     // belongs to a batch whose append never completed.

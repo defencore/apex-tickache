@@ -5,7 +5,10 @@ use crate::{
     model::{MarketData, Observation},
 };
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{SeqAccess, Visitor},
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -13,17 +16,35 @@ struct Book<'a> {
     ts: &'a str,
     seq_id: Option<u64>,
     prev_seq_id: Option<i64>,
-    #[serde(borrow)]
-    bids: Vec<[&'a str; 4]>,
-    #[serde(borrow)]
-    asks: Vec<[&'a str; 4]>,
+    #[serde(deserialize_with = "levels")]
+    bids: Vec<[String; 2]>,
+    #[serde(deserialize_with = "levels")]
+    asks: Vec<[String; 2]>,
 }
 
-fn levels(side: Vec<[&str; 4]>) -> Vec<[String; 2]> {
-    // Drop the deprecated third field and the order count.
-    side.into_iter()
-        .map(|[px, sz, _, _]| [px.into(), sz.into()])
-        .collect()
+fn levels<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<[String; 2]>, D::Error> {
+    // Decode directly into the writer's representation. The two unused
+    // columns are still required to be strings in a four-column level.
+    struct Levels;
+    impl<'de> Visitor<'de> for Levels {
+        type Value = Vec<[String; 2]>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an OKX order book side")
+        }
+        fn visit_seq<S: SeqAccess<'de>>(self, mut rows: S) -> Result<Self::Value, S::Error> {
+            let Some([px, sz, _, _]) = rows.next_element::<[&'de str; 4]>()? else {
+                return Ok(Vec::new());
+            };
+            // One allocation for books5, none for empty incremental sides.
+            let mut out = Vec::with_capacity(5);
+            out.push([px.into(), sz.into()]);
+            while let Some([px, sz, _, _]) = rows.next_element::<[&'de str; 4]>()? {
+                out.push([px.into(), sz.into()]);
+            }
+            Ok(out)
+        }
+    }
+    input.deserialize_seq(Levels)
 }
 
 pub(super) fn book(
@@ -73,38 +94,62 @@ pub(super) fn book(
         Feed::BookTicker | Feed::OrderBook => true,
         _ => bail!("Expected an OKX book subscription"),
     };
-    if snapshot {
-        let depth = match config.feed {
-            Feed::BookTicker => 1,
-            Feed::OrderBook => 5,
-            _ => 400,
+    let seq = book.seq_id;
+    let row = book.into_observation(config, received_ms, snapshot)?;
+    *last_update = seq;
+    Ok(Some((snapshot, row)))
+}
+
+// Routing already checked the books5 envelope, including its channel,
+// instrument and action. A fixed array enforces exactly one book.
+pub(super) fn shared_book(
+    data: &[u8],
+    config: &Subscription,
+    received_ms: u64,
+) -> Result<Observation> {
+    ensure!(
+        config.feed == Feed::OrderBook,
+        "Expected a books5 subscription"
+    );
+    let [book]: [Book<'_>; 1] = serde_json::from_slice(data)?;
+    book.into_observation(config, received_ms, true)
+}
+
+impl Book<'_> {
+    fn into_observation(
+        self,
+        config: &Subscription,
+        received_ms: u64,
+        snapshot: bool,
+    ) -> Result<Observation> {
+        if snapshot {
+            let depth = match config.feed {
+                Feed::BookTicker => 1,
+                Feed::OrderBook => 5,
+                _ => 400,
+            };
+            ensure!(
+                self.bids.len().max(self.asks.len()) <= depth,
+                "Oversized OKX book snapshot"
+            );
+        }
+        let source_ms = epoch_ms(self.ts.parse().context("Invalid OKX book timestamp")?)?;
+        let unit = match config.market {
+            Market::Spot => "base",
+            Market::Futures => "contracts",
         };
-        ensure!(
-            book.bids.len().max(book.asks.len()) <= depth,
-            "Oversized OKX book snapshot"
-        );
-    }
-    *last_update = book.seq_id;
-    let unit = match config.market {
-        Market::Spot => "base",
-        Market::Futures => "contracts",
-    };
-    Ok(Some((
-        snapshot,
-        Observation {
-            id: book.seq_id.map_or(TradeId::Absent, TradeId::Numeric),
-            source_ms: Some(epoch_ms(
-                book.ts.parse().context("Invalid OKX book timestamp")?,
-            )?),
+        Ok(Observation {
+            id: self.seq_id.map_or(TradeId::Absent, TradeId::Numeric),
+            source_ms: Some(source_ms),
             event_ms: None,
             received_ms,
             data: MarketData::OrderBook {
-                bids: levels(book.bids),
-                asks: levels(book.asks),
+                bids: self.bids,
+                asks: self.asks,
                 quantity_unit: unit.into(),
             },
-        },
-    )))
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -154,7 +199,9 @@ pub(super) fn decode(
     };
     match config.feed {
         Feed::OpenInterest | Feed::MarkPrice => {
-            for item in packet::<SwapUpdate<'_>>(bytes, config.feed, instrument)?.data {
+            let updates: Vec<SwapUpdate<'_>> = serde_json::from_slice(bytes)?;
+            ensure!(!updates.is_empty(), "Empty OKX update");
+            for item in updates {
                 ensure!(
                     item.inst_type == "SWAP" && item.inst_id == instrument,
                     "Unexpected OKX swap instrument"
@@ -175,35 +222,61 @@ pub(super) fn decode(
                 record(TradeId::Absent, item.ts, data)?;
             }
         }
-        Feed::Liquidations => {
-            for item in packet::<Liquidations<'_>>(bytes, config.feed, instrument)?.data {
-                // This feed covers every swap. Compare the full native ID,
-                // including settlement currency, before copying any values.
-                if item.inst_type != "SWAP" || item.inst_id != instrument {
-                    continue;
-                }
-                for detail in item.details {
-                    let side = match detail.side {
-                        Side::Buy => "buy",
-                        Side::Sell => "sell",
-                    };
-                    record(
-                        TradeId::Absent,
-                        detail.ts,
-                        MarketData::Liquidations {
-                            side: side.into(),
-                            price: detail.bk_px.into(),
-                            price_type: "liquidation_mark".into(),
-                            quantity: detail.sz.into(),
-                            quantity_unit: "contracts".into(),
-                            average_price: None,
-                            filled_quantity: None,
-                        },
-                    )?;
-                }
-            }
-        }
         _ => bail!("Expected an OKX public market data subscription"),
     }
     Ok(rows)
+}
+
+impl super::shared::liquidations::Source for super::Okx {
+    const URL: &'static str = super::PUBLIC;
+    const SPACING: std::time::Duration = <Self as super::shared::Protocol>::SPACING;
+    const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(15);
+
+    fn subscribe() -> String {
+        super::subscription(Feed::Liquidations, "SWAP")
+    }
+
+    fn decode(
+        text: &str,
+        received_ms: u64,
+        targets: &mut super::shared::liquidations::Targets,
+    ) -> Result<bool> {
+        let packet = packet::<Liquidations<'_>>(text.as_bytes(), Feed::Liquidations, "SWAP")?;
+        if packet.event.is_some() {
+            return Ok(true);
+        }
+        for item in packet.data {
+            if item.inst_type != "SWAP" {
+                continue;
+            }
+            // Key by complete instrument name including settlement currency.
+            let Some(rows) = targets.rows(item.inst_id) else {
+                continue;
+            };
+            for detail in item.details {
+                let side = match detail.side {
+                    Side::Buy => "buy",
+                    Side::Sell => "sell",
+                };
+                rows.push(Observation {
+                    id: TradeId::Absent,
+                    source_ms: Some(epoch_ms(
+                        detail.ts.parse().context("Invalid OKX timestamp")?,
+                    )?),
+                    event_ms: None,
+                    received_ms,
+                    data: MarketData::Liquidations {
+                        side: side.into(),
+                        price: detail.bk_px.into(),
+                        price_type: "liquidation_mark".into(),
+                        quantity: detail.sz.into(),
+                        quantity_unit: "contracts".into(),
+                        average_price: None,
+                        filled_quantity: None,
+                    },
+                });
+            }
+        }
+        Ok(false)
+    }
 }

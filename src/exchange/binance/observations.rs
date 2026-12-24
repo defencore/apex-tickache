@@ -1,6 +1,6 @@
 //! Independent partial books, best quotes and USD-M observations. Preserve actual
 //! venue update IDs and timestamps without turning them into trade sequences.
-use super::{Binance, deserialize_ms, epoch_ms, pace};
+use super::{Binance, deserialize_ms, epoch_ms};
 use crate::{
     engine::Sink,
     model::{Feed, Market, MarketData, Observation, Subscription, TradeId, now_ms},
@@ -298,7 +298,10 @@ impl Binance {
         loop {
             // Weight 1. A shared ceiling of 150/minute leaves headroom for
             // the live trades (1500/minute) and recovery (600/minute) budgets.
-            pace(&self.next_interest, Duration::from_millis(400)).await;
+            self.state(Market::Futures)
+                .cooldown
+                .pace(&self.next_interest, Duration::from_millis(400))
+                .await?;
             let next = Instant::now() + Duration::from_secs(5);
             let bytes = self.get(Market::Futures, &url, 16 << 10).await?;
             let received = Instant::now();

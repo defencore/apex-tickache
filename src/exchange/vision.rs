@@ -95,7 +95,10 @@ pub(crate) fn parse(
             let [open_time, _, _, _, close, _, close_time, _, _, _, _, _] = columns(line)?;
             let start = epoch_ms(open_time.parse()?)?;
             let end = epoch_ms(close_time.parse()?)?;
-            ensure!(end == start + 59_999, "Unexpected mark price interval");
+            ensure!(
+                end == super::history_metrics::minute_close(start)?,
+                "Unexpected mark price interval"
+            );
             (
                 TradeId::Absent,
                 end,
@@ -160,6 +163,10 @@ mod tests {
         // markPriceKlines/SOLUSDT/1m/SOLUSDT-1m-2020-10-07.zip
         let raw =
             "1602028800000,2.17344167,2.17366539,2.17068236,2.17083691,0,1602028859999,0,60,0,0,0";
+        let shifted = raw
+            .replace("1602028800000", "1602028800001")
+            .replace("1602028859999", "1602028860000");
+        assert!(parse(&shifted, true, Feed::MarkPrice, "SOLUSDT", now_ms()).is_err());
         let row = parse(raw, true, Feed::MarkPrice, "SOLUSDT", now_ms())?.unwrap();
         assert_eq!(row.source_ms, Some(1602028859999));
         assert_eq!(row.event_ms, None);

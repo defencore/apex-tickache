@@ -4,10 +4,13 @@ mod cache;
 mod resume;
 
 use super::{
-    ApiError, App, Archive, CHUNK, Client, Control, Conversion, MAX_FILE, Output, Plan,
+    ApiError, App, Archive, CHUNK, Client, Control, Conversion, Job, MAX_FILE, Output, Plan,
     Reservation, cancelled, missing, too_large, upstream, zip_rows,
 };
-use crate::{exchange::more_files, model::now_ms};
+use crate::{
+    exchange::{archives::Availability, more_files},
+    model::now_ms,
+};
 use anyhow::{Result, ensure};
 use axum::http::StatusCode;
 pub(crate) use cache::Cache;
@@ -49,7 +52,78 @@ fn space() -> ApiError {
     )
 }
 
-async fn get(client: &Client, file: &Archive, url: &str) -> Result<reqwest::Response, ApiError> {
+// Hold the host slot until the body has been read or abandoned. A resume
+// always starts a new request and has to observe the current host cooldown.
+type Transfer = (reqwest::Response, tokio::sync::OwnedSemaphorePermit);
+
+// Charge only time spent awaiting the body, never the CPU, disk, host
+// cooldown or local throttle. Carry unused credit across range retries
+// without letting a fast prefix buy an unbounded stall on a slow tail.
+struct BodyBudget(Duration);
+
+impl BodyBudget {
+    const CREDIT: Duration = Duration::from_secs(60);
+    const BYTES_PER_SEC: usize = 64 << 10;
+
+    fn new() -> Self {
+        Self(Self::CREDIT)
+    }
+
+    fn account(&mut self, waited: Duration, bytes: usize) -> bool {
+        if waited >= self.0 {
+            return false;
+        }
+        let earned = Duration::from_secs_f64(bytes as f64 / Self::BYTES_PER_SEC as f64);
+        self.0 = (self.0 - waited + earned).min(Self::CREDIT);
+        true
+    }
+
+    async fn chunk(
+        &mut self,
+        response: &mut reqwest::Response,
+        file: &Archive,
+    ) -> Result<reqwest::Result<Option<axum::body::Bytes>>, ApiError> {
+        let stalled = || {
+            upstream(
+                file,
+                "Exchange archive body transfer made insufficient progress.",
+            )
+        };
+        let start = Instant::now();
+        let chunk = tokio::time::timeout(self.0, response.chunk())
+            .await
+            .map_err(|_| stalled())?;
+        let n = match &chunk {
+            Ok(Some(bytes)) => bytes.len(),
+            _ => 0,
+        };
+        if !self.account(start.elapsed(), n) {
+            return Err(stalled());
+        }
+        Ok(chunk)
+    }
+}
+
+#[test]
+fn body_progress_counts_waits_across_resumes_but_never_local_pacing() {
+    let mut budget = BodyBudget::new();
+    let second = Duration::from_secs(1);
+    // The byte counts and waits exercise the budget alone, without an HTTP service.
+    for _ in 0..300 {
+        assert!(budget.account(second, BodyBudget::BYTES_PER_SEC));
+    }
+    assert_eq!(budget.0, BodyBudget::CREDIT);
+    assert!(budget.account(second * 15, 1));
+    assert!(budget.account(second * 15, 1));
+    // Failed read. Resuming does not replenish credit.
+    assert!(budget.account(second * 20, 0));
+    assert!(!budget.account(second * 11, 1));
+    // Even a very large burst cannot purchase more than one minute.
+    assert!(budget.account(Duration::ZERO, 8 << 20));
+    assert_eq!(budget.0, BodyBudget::CREDIT);
+}
+
+async fn get(client: &Client, job: &Job, file: &Archive, url: &str) -> Result<Transfer, ApiError> {
     // Retry transient header failures. Partial bodies follow the stricter
     // If-Range path below. Never bypass a venue's explicit retry schedule.
     // A single overall deadline would penalize deliberately paced downloads.
@@ -58,11 +132,13 @@ async fn get(client: &Client, file: &Archive, url: &str) -> Result<reqwest::Resp
         tokio::time::timeout(
             Duration::from_secs(30),
             client
+                .http
                 .get(url)
                 .header(reqwest::header::ACCEPT_ENCODING, "identity")
                 .send(),
         )
     };
+    let mut permit = client.acquire(url, job).await?;
     let mut reply = send().await;
     let transient = match &reply {
         Ok(Ok(r)) => {
@@ -77,36 +153,42 @@ async fn get(client: &Client, file: &Archive, url: &str) -> Result<reqwest::Resp
         Err(_) => true,
     };
     if transient {
-        drop(reply);
+        drop((reply, permit));
         tokio::time::sleep(Duration::from_millis(750)).await;
+        permit = client.acquire(url, job).await?;
         reply = send().await;
     }
     let response = reply
         .map_err(|_| upstream(file, "Exchange archive headers timed out."))?
         .map_err(|_| upstream(file, "Cannot reach the exchange archive."))?;
-    match response.status() {
-        StatusCode::OK => Ok(response),
-        StatusCode::NOT_FOUND | StatusCode::GONE if url == file.url => Err(missing(file)),
-        status => Err(upstream(
-            file,
-            &format!(
-                "The exchange {} returned HTTP {}.",
-                if url == file.url {
-                    "archive"
-                } else {
-                    "checksum"
-                },
-                status.as_u16()
-            ),
-        )),
-    }
+    client.limits.observe(&response).await?;
+    Ok((response, permit))
 }
 
-async fn checksum(client: &Client, file: &Archive, url: &str) -> Result<String, ApiError> {
+async fn checksum(
+    client: &Client,
+    job: &Job,
+    file: &Archive,
+    url: &str,
+) -> Result<String, ApiError> {
     let invalid = || upstream(file, "Invalid or unavailable exchange checksum.");
-    let mut response = get(client, file, url).await?;
+    let (mut response, _permit) = get(client, job, file, url).await?;
+    if response.status() != StatusCode::OK {
+        return Err(upstream(
+            file,
+            &format!(
+                "The exchange checksum returned HTTP {}.",
+                response.status().as_u16()
+            ),
+        ));
+    }
     let mut bytes = Vec::new();
-    while let Some(piece) = response.chunk().await.map_err(|_| invalid())? {
+    let mut budget = BodyBudget::new();
+    while let Some(piece) = budget
+        .chunk(&mut response, file)
+        .await?
+        .map_err(|_| invalid())?
+    {
         if bytes.len() + piece.len() > 1024 {
             return Err(invalid());
         }
@@ -127,28 +209,97 @@ async fn checksum(client: &Client, file: &Archive, url: &str) -> Result<String, 
     Ok(digest.to_ascii_lowercase())
 }
 
+fn try_alternative(file: &mut Archive, status: StatusCode) -> bool {
+    // Bitget's CDN can return 403 for an unused public naming layout. Never
+    // retry that URL, switch mid-transfer, or detach a checksum from its file.
+    // Retry-After and throttling responses were handled before this point.
+    if !matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::GONE | StatusCode::FORBIDDEN
+    ) || file.checksum_url.is_some()
+        || file.alternatives.is_empty()
+    {
+        return false;
+    }
+    file.url = file.alternatives.remove(0);
+    file.status = Availability::Unknown;
+    file.bytes = None;
+    true
+}
+
+#[test]
+fn only_missing_layouts_can_advance_to_a_different_archive() {
+    use crate::exchange::archives::Request;
+    let request: Request = serde_json::from_value(serde_json::json!({
+        "exchange":"okx", "market":"futures", "symbol":"BTCUSDT",
+        "feed":"order_book_l2", "source":"archive",
+        "from_ms":1_746_403_200_000u64, "to_ms":1_746_403_260_000u64
+    }))
+    .unwrap();
+    let mut file = request.plan(now_ms()).unwrap().archives.remove(0);
+    let alternate = file.alternatives[0].clone();
+    for status in [
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        assert!(!try_alternative(&mut file, status));
+    }
+    assert!(try_alternative(&mut file, StatusCode::NOT_FOUND));
+    assert_eq!(file.url, alternate);
+    assert_eq!(file.status, Availability::Unknown);
+    assert!(file.bytes.is_none());
+    assert!(!try_alternative(&mut file, StatusCode::GONE));
+}
+
 impl Downloader<'_> {
     fn headroom(&self, remaining: u64) -> Result<&std::path::Path, ApiError> {
         self.app
             .engine
-            .history_scratch(self.app.host.borrow().disk_free_bytes, remaining)
+            .history_scratch(self.app.host.borrow().history_free(), remaining)
             .ok_or_else(space)
     }
 
-    async fn fetch(&self, file: &Archive) -> Result<Staged, ApiError> {
+    async fn fetch(&self, file: &mut Archive) -> Result<Staged, ApiError> {
         let job = &self.control.job;
-        job.wait_input().await;
-        if let Some(hit) = job.raw.take(file) {
-            job.input_length(hit.bytes);
-            job.cached(hit.bytes);
-            job.downloaded();
-            return Ok(hit);
-        }
-        if let Some(bytes) = file.bytes {
-            job.check_capacity(bytes)?;
-            self.headroom(bytes)?;
-        }
-        let mut response = get(self.client, file, &file.url).await?;
+        let mut denied = false;
+        let (mut response, mut permit) = loop {
+            if job.wait_input().await == 0 {
+                return Err(cancelled());
+            }
+            if let Some(hit) = job.raw.take(file) {
+                file.url.clone_from(&hit.file.url);
+                job.input_length(hit.bytes);
+                job.cached(hit.bytes);
+                job.downloaded();
+                return Ok(hit);
+            }
+            if let Some(bytes) = file.bytes {
+                job.check_capacity(bytes)?;
+                self.headroom(bytes)?;
+            }
+            let transfer = get(self.client, job, file, &file.url).await?;
+            let status = transfer.0.status();
+            if status == StatusCode::OK {
+                break transfer;
+            }
+            denied |= status == StatusCode::FORBIDDEN;
+            if try_alternative(file, status) {
+                continue;
+            }
+            if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+                if !denied {
+                    return Err(missing(file));
+                }
+                return Err(upstream(
+                    file,
+                    "The exchange denied access to an archive layout.",
+                ));
+            }
+            return Err(upstream(
+                file,
+                &format!("The exchange archive returned HTTP {}.", status.as_u16()),
+            ));
+        };
         let length = response.content_length();
         if let Some(bytes) = length {
             job.input_length(bytes);
@@ -161,14 +312,17 @@ impl Downloader<'_> {
         let mut resumes = 0;
         let dir = self.headroom(length.unwrap_or(CHUNK as u64))?;
         let mut reservation = job.reserve();
+        // On cancellation drop the writer before its pending byte charge.
+        let mut buffered = None;
         let mut out =
             BufWriter::with_capacity(CHUNK, tempfile::tempfile_in(dir).map_err(|_| space())?);
         let mut hash = Sha256::new();
         let mut total = 0u64;
         let mut next_check = 8 << 20;
         let incomplete = || upstream(file, "Archive transfer was incomplete.");
+        let mut budget = BodyBudget::new();
         loop {
-            let piece = match response.chunk().await {
+            let piece = match budget.chunk(&mut response, file).await? {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) if length.is_none_or(|n| total == n) => break,
                 _ => {
@@ -178,11 +332,11 @@ impl Downloader<'_> {
                     if total == 0 || total >= length || resumes >= resume::MAX_RESUMES {
                         return Err(incomplete());
                     }
-                    drop(response);
+                    drop((response, permit));
                     resumes += 1;
                     tokio::time::sleep(Duration::from_millis(750)).await;
-                    job.wait_input().await;
-                    response = resume::request(self.client, file, tag, total, length).await?;
+                    (response, permit) =
+                        resume::request(self.client, job, file, tag, total, length).await?;
                     continue;
                 }
             };
@@ -193,8 +347,15 @@ impl Downloader<'_> {
                     return Err(too_large(file));
                 }
                 job.throttle(n).await;
-                if total >= next_check {
-                    self.headroom(length.map(|bytes| bytes - total).unwrap_or(CHUNK as u64))?;
+                let claim = self
+                    .app
+                    .engine
+                    .history_write(&self.app.host.borrow(), n)
+                    .ok_or_else(space)?;
+                if total >= next_check
+                    && let Some(length) = length
+                {
+                    self.headroom(length - total)?;
                     next_check = total + (8 << 20);
                 }
                 reservation.grow(n)?;
@@ -202,18 +363,20 @@ impl Downloader<'_> {
                     hash.update(chunk);
                 }
                 out.write_all(chunk).map_err(|_| space())?;
+                claim.buffered(&mut buffered, out.buffer().len() as u64);
                 job.add_bytes(n);
             }
         }
         let received_ms = now_ms();
         let received_at = Instant::now();
+        drop((response, permit));
         if total == 0 || length.is_some_and(|n| n != total) {
             return Err(incomplete());
         }
         let mut raw = out.into_inner().map_err(|_| space())?;
+        drop(buffered);
         if let Some(url) = &file.checksum_url {
-            job.wait_input().await;
-            let expected = checksum(self.client, file, url).await?;
+            let expected = checksum(self.client, job, file, url).await?;
             if format!("{:x}", hash.finalize()) != expected {
                 return Err(upstream(file, "Archive SHA-256 mismatch."));
             }
@@ -240,8 +403,12 @@ impl Downloader<'_> {
         let job = &self.control.job;
         let mut files = 0;
         for first in &plan.archives {
+            if first.guard {
+                job.add_part();
+            }
             let mut part = 1;
             let mut file = first.clone();
+            let mut first_url = None;
             loop {
                 if job.conversion == Conversion::AfterDownload && files >= MAX_STAGED_FILES {
                     return Err(ApiError::new(
@@ -253,7 +420,7 @@ impl Downloader<'_> {
                     tokio::select! {
                         biased;
                         _ = self.control.cancelled() => Err(cancelled()),
-                        result = self.fetch(&file) => result,
+                        result = self.fetch(&mut file) => result,
                     }
                 })?;
                 files += 1;
@@ -283,10 +450,14 @@ impl Downloader<'_> {
                     ));
                 }
                 part += 1;
-                file.url = more_files::bitget_part(&first.url, part).ok_or_else(|| {
+                // The first GET or raw cache lookup may have selected a
+                // different layout than the original calendar guess.
+                let base = first_url.get_or_insert_with(|| file.url.clone());
+                file.url = more_files::bitget_part(base, part).ok_or_else(|| {
                     upstream(first, "Cannot locate the next part of the archive.")
                 })?;
                 file.bytes = None;
+                file.status = Availability::Unknown;
                 file.alternatives.clear();
                 job.add_part();
             }

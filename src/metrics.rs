@@ -1,16 +1,18 @@
+pub(crate) mod barrier;
 #[cfg(any(target_os = "linux", test))]
 mod cgroup;
+mod disk;
+pub(crate) use disk::HistoryWrite;
 pub mod quality;
+pub(crate) mod rolling;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use serde::Serialize;
-use sysinfo::{
-    DiskRefreshKind, Disks, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System,
-};
+use sysinfo::{MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::sync::watch;
 
 #[derive(Default, Clone, Serialize)]
@@ -22,12 +24,43 @@ pub struct Host {
     pub host_memory_bytes: Option<u64>,
     pub host_memory_total_bytes: Option<u64>,
     pub disk_free_bytes: Option<u64>,
+    #[serde(skip)]
+    history_disk: disk::Sample,
     // Feed the History governor separately. API host figures still describe
     // the entire host, even when the process runs in a smaller cgroup.
     #[serde(skip)]
     pub(crate) quota_cpu_percent: Option<f32>,
     #[serde(skip)]
     pub(crate) quota_memory_percent: Option<f32>,
+}
+
+// Resolve the live path on every sample. Mount changes or an initial
+// lookup failure must not permanently bind protection to the wrong volume.
+#[cfg(unix)]
+pub(crate) fn available_space(path: &Path) -> Option<u64> {
+    let fs = rustix::fs::statvfs(path).ok()?;
+    let block = if fs.f_frsize > 0 {
+        fs.f_frsize
+    } else {
+        fs.f_bsize
+    };
+    if block == 0 || fs.f_bavail > fs.f_blocks {
+        return None;
+    }
+    fs.f_bavail.checked_mul(block)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn available_space(path: &Path) -> Option<u64> {
+    use sysinfo::{DiskRefreshKind, Disks};
+    let path = path.canonicalize().ok()?;
+    let mut disks = Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing());
+    let disk = disks
+        .iter_mut()
+        .filter(|disk| path.starts_with(disk.mount_point()))
+        .max_by_key(|disk| disk.mount_point().components().count())?;
+    disk.refresh_specifics(DiskRefreshKind::nothing().with_storage())
+        .then(|| disk.available_space())
 }
 
 /// Sample independently of API traffic. Only inspect this process and the data volume.
@@ -41,15 +74,9 @@ pub fn monitor(data_dir: PathBuf) -> watch::Receiver<Host> {
             .with_cpu()
             .with_memory()
             .without_tasks();
-        let path = data_dir.canonicalize().unwrap_or(data_dir);
-        let mut disks = Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing());
-        let mut volume = disks
-            .iter_mut()
-            .filter(|disk| path.starts_with(disk.mount_point()))
-            .max_by_key(|disk| disk.mount_point().components().count());
-
         // CPU usage is a delta. The first pass establishes the baseline.
         let mut warm = false;
+        let history_disk = disk::Sample::default();
         #[cfg(target_os = "linux")]
         let mut cgroup = cgroup::Monitor::new();
         while !tx.is_closed() {
@@ -74,10 +101,10 @@ pub fn monitor(data_dir: PathBuf) -> watch::Receiver<Host> {
                     .then(|| system.global_cpu_usage()),
                 host_memory_bytes: memory_known.then(|| system.used_memory()),
                 host_memory_total_bytes: memory_known.then(|| system.total_memory()),
-                disk_free_bytes: volume.as_mut().and_then(|disk| {
-                    disk.refresh_specifics(DiskRefreshKind::nothing().with_storage())
-                        .then(|| disk.available_space())
-                }),
+                // Snapshot completed writes before the filesystem call. Writes
+                // overlapping the probe must still count against its result.
+                history_disk: history_disk.begin(),
+                disk_free_bytes: available_space(&data_dir),
             };
             if tx.send(sample).is_err() {
                 break;
@@ -153,6 +180,10 @@ impl Latency {
     /// Read each occupied bin once. The returned count is also the denominator
     /// used to select the nearest-rank p99.9 under concurrent recording.
     pub fn snapshot(&self) -> (u64, Option<f64>) {
+        self.snapshot_into(None)
+    }
+
+    fn snapshot_into(&self, bins: Option<&mut Vec<(f64, u64)>>) -> (u64, Option<f64>) {
         let mut total = 0;
         let snapshot: [Option<[u64; PAGE]>; PAGES] = std::array::from_fn(|i| {
             self.pages[i].get().map(|page| {
@@ -165,6 +196,18 @@ impl Latency {
         });
         if total == 0 {
             return (0, None);
+        }
+        // An interval monitor needs the exact counts used for this rank.
+        // Visit the local copy, never re-read atomics after obtaining total.
+        if let Some(bins) = bins {
+            for (i, page) in snapshot.iter().enumerate() {
+                let Some(page) = page else { continue };
+                for (j, &n) in page.iter().enumerate() {
+                    if n > 0 {
+                        bins.push((milliseconds(ceiling(i * PAGE + j)), n));
+                    }
+                }
+            }
         }
         // Discard floor(total / 1000) highest observations, usually just
         // a small tail in the highest allocated page.
@@ -179,6 +222,26 @@ impl Latency {
             }
         }
         unreachable!("a nonempty histogram must contain its nearest rank")
+    }
+
+    // Only explicit status requests export bins. A sample belongs to a
+    // single bucket. Its counter only increases within the same epoch.
+    pub(crate) fn write_receive_report(
+        &self,
+        report: &mut serde_json::Value,
+        count_key: &str,
+        epoch: Option<u128>,
+    ) {
+        let mut bins = Vec::new();
+        let (samples, p999) = self.snapshot_into(epoch.is_some().then_some(&mut bins));
+        report[count_key] = samples.into();
+        report["receive_p999_ms"] = p999.into();
+        if let Some(epoch) = epoch {
+            report["receive_histogram"] = serde_json::json!({
+                "epoch": format!("{epoch:032x}"),
+                "bins": bins
+            });
+        }
     }
 
     pub fn p999_ms(&self) -> Option<f64> {
@@ -204,6 +267,16 @@ impl Latency {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_probe_recovers_after_a_missing_data_directory() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("streams");
+        assert_eq!(available_space(&path), None);
+        std::fs::create_dir(&path)?;
+        assert!(available_space(&path).is_some());
+        Ok(())
+    }
 
     #[test]
     fn buckets_are_contiguous_and_span_the_full_range() {
@@ -251,6 +324,20 @@ mod tests {
             )
         );
         assert!(histogram.pages.iter().any(|page| page.get().is_none()));
+        let mut bins = Vec::new();
+        assert_eq!(
+            histogram.snapshot_into(Some(&mut bins)),
+            histogram.snapshot()
+        );
+        assert!(bins.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        let expanded: Vec<_> = bins
+            .into_iter()
+            .flat_map(|(bound, n)| std::iter::repeat_n(bound, n as usize))
+            .collect();
+        assert_eq!(
+            expanded,
+            expected.into_iter().map(milliseconds).collect::<Vec<_>>()
+        );
     }
 
     #[test]

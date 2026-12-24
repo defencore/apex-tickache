@@ -1,6 +1,6 @@
 //! Resume only the exact compressed representation already being hashed.
 //! A 200 response to If-Range is a replacement, never a continuation.
-use super::{ApiError, Archive, Client, upstream};
+use super::{ApiError, Archive, Client, Job, Transfer, upstream};
 use reqwest::{
     Response, StatusCode,
     header::{self, HeaderMap, HeaderValue},
@@ -44,20 +44,24 @@ fn matches_range(headers: &HeaderMap, tag: &HeaderValue, next: u64, length: u64)
 
 pub(super) async fn request(
     client: &Client,
+    job: &Job,
     file: &Archive,
     tag: &HeaderValue,
     next: u64,
     length: u64,
-) -> Result<Response, ApiError> {
+) -> Result<Transfer, ApiError> {
     let request = client
+        .http
         .get(&file.url)
         .header(header::ACCEPT_ENCODING, "identity")
         .header(header::RANGE, format!("bytes={next}-"))
         .header(header::IF_RANGE, tag);
+    let permit = client.acquire(&file.url, job).await?;
     let response = tokio::time::timeout(Duration::from_secs(30), request.send())
         .await
         .map_err(|_| upstream(file, "Archive resume timed out."))?
         .map_err(|_| upstream(file, "Failed to resume archive transfer."))?;
+    client.limits.observe(&response).await?;
     if response.status() != StatusCode::PARTIAL_CONTENT
         || !matches_range(response.headers(), tag, next, length)
         || response
@@ -69,7 +73,7 @@ pub(super) async fn request(
             "Cannot safely resume this archive. Retry the export.",
         ));
     }
-    Ok(response)
+    Ok((response, permit))
 }
 
 #[cfg(test)]

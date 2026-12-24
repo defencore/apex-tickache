@@ -28,6 +28,43 @@ async fn submit(client: &Client, mode: &str) -> (String, Value) {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn concurrent_history_submissions_share_only_durable_jobs() {
+    let dir = tempdir().unwrap();
+    let client = Client::open(dir.path()).await;
+    // Force the atomic index write to fail before a worker can start.
+    let tmp = dir.path().join("history/queue.tmp");
+    fs::create_dir(&tmp).unwrap();
+    tokio::join!(biased;
+        client.call(Method::POST, JOBS, Some(request("sequential")), 500),
+        client.call(Method::POST, JOBS, Some(request("sequential")), 500),
+    );
+    assert_eq!(client.get(JOBS).await["jobs"], json!([]));
+    fs::remove_dir(tmp).unwrap();
+
+    // Hold the execution slot so the successful retry stays offline.
+    let req: crate::exchange::archives::Request =
+        serde_json::from_value(request("sequential")).unwrap();
+    let blocker = client
+        .history
+        .submit(&req.plan(now_ms()).unwrap(), true)
+        .unwrap();
+    let ((path, a), (same, b)) =
+        tokio::join!(submit(&client, "sequential"), submit(&client, "sequential"),);
+    assert_eq!(path, same);
+    assert_ne!(a["reused"] == true, b["reused"] == true);
+    assert_eq!(client.get(&path).await["state"], "queued");
+    let saved: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("history/queue.json")).unwrap()).unwrap();
+    assert_eq!(saved.as_array().unwrap().len(), 1);
+    assert_eq!(saved[0]["id"], a["id"]);
+    client.close().await;
+    drop(blocker);
+    let reopened = Client::open(dir.path()).await;
+    assert_eq!(reopened.get(&path).await["id"], a["id"]);
+    reopened.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn queued_jobs_enforce_roles_priorities_and_cancellation() {
     let dir = tempdir().unwrap();
     let mut client = Client::open(dir.path()).await;
@@ -146,6 +183,43 @@ async fn queued_jobs_enforce_roles_priorities_and_cancellation() {
     .await
     .unwrap();
     assert_eq!(client.get(JOBS).await["limits"]["used_bytes"], 0);
+    client.close().await;
+}
+
+#[tokio::test]
+#[ignore = "Retries an interval between real Binance Vision mark closes"]
+async fn live_history_retry_rechecks_an_empty_archive() {
+    let dir = tempdir().unwrap();
+    let client = Client::open(dir.path()).await;
+    let mut query = request("sequential");
+    query["from_ms"] = json!(MIDNIGHT);
+    query["to_ms"] = json!(MIDNIGHT + 1_000);
+    let first = json_body(client.call(Method::POST, JOBS, Some(query), 202).await).await;
+    let path = format!("{JOBS}/{}", first["id"].as_str().unwrap());
+    for retry in [false, true] {
+        if retry {
+            let response = client
+                .call(Method::POST, &format!("{path}/retry"), None, 200)
+                .await;
+            assert_eq!(json_body(response).await["checkpoint_files"], 0);
+        }
+        let failed = timeout(Duration::from_secs(90), async {
+            loop {
+                let job = client.get(&path).await;
+                match job["state"].as_str() {
+                    Some("failed") => break job,
+                    Some("running" | "queued") => sleep(Duration::from_millis(100)).await,
+                    _ => panic!("Expected no close in the first second of the minute: {job}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(failed["error"], "No records in the requested interval.");
+        assert_eq!(failed["checkpoint_files"], 1);
+        assert_eq!(failed["cached_bytes"], 0);
+        assert!(failed["downloaded_bytes"].as_u64().unwrap() > 0);
+    }
     client.close().await;
 }
 
@@ -309,5 +383,464 @@ async fn live_history_members_survive_restart_and_respect_time_bounds() {
     assert_eq!(partial["reused_periods"], 1);
     assert_eq!(partial["reused_bytes"], member.len());
     assert!(partial["downloaded_bytes"].as_u64().unwrap() > 0);
+    client.close().await;
+}
+
+#[tokio::test]
+#[ignore = "Compares real Binance USD-M aggregates from 30 hours ago before and after ID resumption"]
+async fn live_bootstrap_resumes_an_older_aggregate_gap() {
+    let dir = tempdir().unwrap();
+    let mut config = subscription();
+    config["feed"] = json!("agg_trades");
+    fs::write(
+        dir.path().join("subscriptions.json"),
+        json!([{"config":config,"enabled":false}]).to_string(),
+    )
+    .unwrap();
+    let client = Client::open(dir.path()).await;
+    let start = (now_ms() / 60_000 - 30 * 60) * 60_000;
+    let end = start + 60_000;
+    let plan = client.get(&format!(
+        "/subscriptions/binance-futures-SOLUSDT-agg_trades/bootstrap?from_ms={start}&to_ms={end}"
+    )).await;
+    assert_eq!(plan["recent_fallbacks"].as_array().unwrap().len(), 1);
+    let range = &plan["recent_fallbacks"][0];
+    assert_eq!(range["from_ms"], start);
+    assert_eq!(range["to_ms"], end);
+    assert_eq!(range["source"], "recent");
+    assert_eq!(plan["recent_limits"]["supports_after_id"], true);
+    let path = format!(
+        "/history/download?exchange=binance&market=futures&symbol=SOLUSDT&feed=agg_trades&source=recent&from_ms={start}&to_ms={end}"
+    );
+    let read = async |query: &str| {
+        let response = client.call(Method::GET, query, None, 200).await;
+        let headers = response.headers().clone();
+        let gzip = bytes(response).await;
+        let mut lines = String::new();
+        MultiGzDecoder::new(gzip.as_ref())
+            .read_to_string(&mut lines)
+            .unwrap();
+        let records = lines
+            .lines()
+            .map(|line| {
+                let mut trade: Value = serde_json::from_str(line).unwrap();
+                trade.as_object_mut().unwrap().remove("received_ms");
+                trade
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(headers["x-history-rows"], records.len().to_string());
+        if records.is_empty() {
+            assert!(!headers.contains_key("x-history-first-ms"));
+            assert!(!headers.contains_key("x-history-last-ms"));
+        }
+        match headers["x-history-stop-reason"].to_str().unwrap() {
+            "row_limit" | "page_limit" => {
+                assert_eq!(
+                    headers["x-history-next-after-id"],
+                    records.last().unwrap()["id"].to_string()
+                );
+            }
+            "source_exhausted" | "range_end" => {
+                assert!(!headers.contains_key("x-history-next-after-id"))
+            }
+            reason => panic!("Unexpected stop reason {reason}"),
+        }
+        records
+    };
+    let trades = read(&path).await;
+    assert!(trades.len() >= 2);
+    let cut = trades.len() / 2;
+    let id = trades[cut - 1]["id"].as_u64().unwrap();
+    let resumed = read(&format!("{path}&after_id={id}")).await;
+    assert_eq!(resumed[0]["id"], id + 1);
+    if trades.len() < plan["recent_limits"]["max_rows"].as_u64().unwrap() as usize {
+        assert_eq!(resumed.len(), trades.len() - cut);
+        let last = trades.last().unwrap()["id"].as_u64().unwrap();
+        assert!(read(&format!("{path}&after_id={last}")).await.is_empty());
+    }
+    assert_eq!(resumed[..trades.len() - cut], trades[cut..]);
+
+    // The prepared continuation must keep the same control metadata across
+    // a queue restart, including a cap that is independent of ID continuity.
+    let request = json!({
+        "exchange":"binance", "market":"futures", "symbol":"SOLUSDT",
+        "feed":"agg_trades", "source":"recent", "from_ms":start, "to_ms":end,
+        "after_id":id,
+    });
+    let job = json_body(client.call(Method::POST, JOBS, Some(request), 202).await).await;
+    let job_path = format!("{JOBS}/{}", job["id"].as_str().unwrap());
+    let ready = timeout(Duration::from_secs(120), async {
+        loop {
+            let job = client.get(&job_path).await;
+            match job["state"].as_str() {
+                Some("ready") => break job,
+                Some("running" | "queued") => sleep(Duration::from_millis(100)).await,
+                _ => panic!("Aggregate continuation failed: {job}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(ready["rows"], resumed.len());
+    assert!(ready["stop_reason"].is_string());
+    client.close().await;
+    let client = Client::open(dir.path()).await;
+    let saved = client.get(&job_path).await;
+    for key in ["stop_reason", "id_gap", "next_after_id", "coverage", "rows"] {
+        assert_eq!(saved[key], ready[key]);
+    }
+    let response = client
+        .call(Method::GET, &format!("{job_path}/download"), None, 200)
+        .await;
+    let headers = response.headers();
+    assert_eq!(
+        headers["x-history-stop-reason"],
+        saved["stop_reason"].as_str().unwrap()
+    );
+    assert_eq!(headers["x-history-rows"], resumed.len().to_string());
+    assert_eq!(
+        headers["x-history-coverage"],
+        saved["coverage"].as_str().unwrap()
+    );
+    assert_eq!(
+        headers
+            .get("x-history-next-after-id")
+            .map(|v| v.to_str().unwrap()),
+        saved["next_after_id"].as_str()
+    );
+    assert_eq!(
+        headers.contains_key("x-history-id-gap"),
+        saved["id_gap"] == true
+    );
+    assert_eq!(
+        bytes(response).await.len(),
+        saved["bytes"].as_u64().unwrap() as usize
+    );
+    println!(
+        "Verified {} USD-M trades, resumed after {id} with {} rows",
+        trades.len(),
+        resumed.len()
+    );
+    client.close().await;
+}
+
+#[tokio::test]
+async fn candle_catalog_includes_market_intervals_and_rejects_invalid_options() {
+    let dir = tempdir().unwrap();
+    let client = Client::open(dir.path()).await;
+    let catalog = client.get("/history/sources").await;
+    let pairs = catalog["sources"].as_array().unwrap();
+    assert_eq!(pairs.len(), 20);
+    for pair in pairs {
+        for option in pair["options"].as_array().unwrap() {
+            let recent = option["source"] == "recent";
+            assert_eq!(option.get("recent_limits").is_some(), recent);
+            if recent {
+                let limits = &option["recent_limits"];
+                let paged = pair["exchange"] == "binance" && option["feed"] == "agg_trades";
+                assert_eq!(limits["supports_after_id"], paged);
+                if paged {
+                    assert_eq!(limits["max_rows"], 4000);
+                }
+                if pair["exchange"] == "mexc" && option["feed"] == "agg_trades" {
+                    assert_eq!(limits["max_request_ms"], 3_600_000);
+                }
+            }
+        }
+        let option = pair["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["feed"] == "kline")
+            .unwrap();
+        assert_eq!(option["source"], "samples");
+        assert_eq!(option["period"], "range");
+        assert_eq!(option["max_days"], 31);
+        assert_eq!(option["schema_version"], 2);
+        assert!(
+            option["kline_intervals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i == "1m")
+        );
+    }
+    let query = "exchange=binance&market=spot&symbol=BTCUSDT&feed=kline&source=samples&from_ms=1746403200000&to_ms=1746489600000";
+    client
+        .call(
+            Method::GET,
+            &format!("/history/archives?{query}"),
+            None,
+            400,
+        )
+        .await;
+    client
+        .call(
+            Method::GET,
+            &format!("/history/download?{query}&kline_interval=7m"),
+            None,
+            400,
+        )
+        .await;
+    let mut data = request("sequential");
+    data["kline_interval"] = json!("5m");
+    client.call(Method::POST, JOBS, Some(data), 400).await;
+    assert_eq!(client.get(JOBS).await["jobs"], json!([]));
+    client.close().await;
+}
+
+#[tokio::test]
+#[ignore = "Pauses a real Binance Futures Kline export and resumes across a restart"]
+async fn live_history_klines_cross_pages_and_survive_restart() {
+    let dir = tempdir().unwrap();
+    let client = Client::open(dir.path()).await;
+    let start = MIDNIGHT + 1;
+    let end = MIDNIGHT + 5_001 * 60_000;
+    let data = json!({
+        "exchange":"binance", "market":"futures", "symbol":"SOLUSDT",
+        "feed":"kline", "source":"samples", "kline_interval":"1m",
+        "from_ms":start, "to_ms":end, "priority":"low"
+    });
+    let job = json_body(client.call(Method::POST, JOBS, Some(data), 202).await).await;
+    let path = format!("{JOBS}/{}", job["id"].as_str().unwrap());
+    let next_ms = timeout(Duration::from_secs(120), async {
+        loop {
+            let job = client.get(&path).await;
+            assert!(
+                matches!(job["state"].as_str(), Some("running" | "queued")),
+                "{job}"
+            );
+            if let Some(next) = job["checkpoint_next_ms"].as_u64() {
+                break next;
+            }
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("Waiting for the first committed Kline member");
+    client
+        .call(Method::POST, &format!("{path}/pause"), None, 200)
+        .await;
+    client.close().await;
+    let client = Client::open(dir.path()).await;
+    let paused = client.get(&path).await;
+    assert_eq!(paused["state"], "paused");
+    assert_eq!(paused["checkpoint_next_ms"], next_ms);
+    assert_eq!(paused["rows"], (next_ms - MIDNIGHT) / 60_000 - 1);
+    assert!(paused["bytes"].as_u64().unwrap() > 0);
+    client
+        .call(Method::POST, &format!("{path}/resume"), None, 200)
+        .await;
+    let ready = timeout(Duration::from_secs(120), async {
+        loop {
+            let job = client.get(&path).await;
+            match job["state"].as_str() {
+                Some("ready") => break job,
+                Some("running" | "queued") => sleep(Duration::from_millis(200)).await,
+                _ => panic!("Kline export failed: {job}"),
+            }
+        }
+    })
+    .await
+    .expect("Waiting for Binance Futures");
+    assert_eq!(ready["kline_interval"], "1m");
+    assert_eq!(ready["rows"], 5_000);
+    assert!(ready.get("checkpoint_next_ms").is_none());
+    assert_eq!(ready["missing_bars"], 0);
+    assert!(ready["downloaded_bytes"].as_u64().unwrap() > 0);
+    client.close().await;
+    let client = Client::open(dir.path()).await;
+    let saved = client.get(&path).await;
+    for key in ["kline_interval", "rows", "missing_bars", "state", "bytes"] {
+        assert_eq!(saved[key], ready[key]);
+    }
+    let response = client
+        .call(Method::GET, &format!("{path}/download"), None, 200)
+        .await;
+    assert_eq!(response.headers()["x-history-missing"], "0");
+    assert_eq!(response.headers()["x-history-rows"], "5000");
+    let gz = bytes(response).await;
+    let mut text = String::new();
+    MultiGzDecoder::new(gz.as_ref())
+        .read_to_string(&mut text)
+        .unwrap();
+    let times: Vec<_> = text
+        .lines()
+        .map(|s| {
+            let row = serde_json::from_str::<Record>(s).unwrap();
+            row.validate_history(Feed::Kline).unwrap();
+            row.source_ms().unwrap()
+        })
+        .collect();
+    assert_eq!(
+        times,
+        ((MIDNIGHT + 60_000)..end)
+            .step_by(60_000)
+            .collect::<Vec<_>>()
+    );
+    client.close().await;
+}
+
+#[tokio::test]
+async fn archive_checks_require_compatible_sealed_data_and_explicit_valid_bounds() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("subscriptions.json"),
+        json!([
+            {"config":subscription(),"enabled":false},
+            {"config":{"exchange":"bybit","market":"spot","symbol":"SOLUSDT","feed":"trades",
+                "interval_minutes":15,"retention_hours":48},"enabled":false}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let client = Client::open(dir.path()).await;
+    let path = format!("/subscriptions/{ID}/archive-check");
+    let incompatible = "/subscriptions/bybit-spot-SOLUSDT-trades/archive-check";
+    assert_eq!(client.get(&path).await["state"], "unchecked");
+    assert_eq!(client.get(incompatible).await["state"], "unverifiable");
+    client
+        .call(Method::POST, incompatible, Some(json!({})), 409)
+        .await;
+    for body in [
+        json!({"from_ms":MIDNIGHT}),
+        json!({"to_ms":MIDNIGHT,"from_ms":MIDNIGHT}),
+        json!({"from_ms":MIDNIGHT,"to_ms":MIDNIGHT+86_400_001}),
+        json!({"unknown":true}),
+    ] {
+        client.call(Method::POST, &path, Some(body), 400).await;
+    }
+    client.call(Method::POST, &path, Some(json!({})), 409).await;
+    assert_eq!(client.get(JOBS).await["jobs"], json!([]));
+    client.close().await;
+}
+
+#[tokio::test]
+async fn archive_check_support_follows_okx_feed_and_quote_restrictions() {
+    let dir = tempdir().unwrap();
+    let mut saved = Vec::new();
+    let mut cases = Vec::new();
+    for market in ["spot", "futures"] {
+        for (symbol, feed, supported) in [
+            ("BTCUSDT", "trades", true),
+            ("BTCUSDT", "agg_trades", false),
+            ("BTCUSDC", "trades", false),
+        ] {
+            let mut config = subscription();
+            config["exchange"] = json!("okx");
+            config["market"] = json!(market);
+            config["symbol"] = json!(symbol);
+            config["feed"] = json!(feed);
+            saved.push(json!({"config":config,"enabled":false}));
+            cases.push((
+                format!("/subscriptions/okx-{market}-{symbol}-{feed}/archive-check"),
+                supported,
+            ));
+        }
+    }
+    fs::write(
+        dir.path().join("subscriptions.json"),
+        serde_json::to_vec(&saved).unwrap(),
+    )
+    .unwrap();
+    let client = Client::open(dir.path()).await;
+    for (path, supported) in cases {
+        let report = client.get(&path).await;
+        assert_eq!(report["supported"], supported, "{path}");
+        if supported {
+            assert_eq!(report["state"], "unchecked");
+        } else {
+            assert_eq!(report["state"], "unverifiable");
+            client.call(Method::POST, &path, Some(json!({})), 409).await;
+        }
+    }
+    assert_eq!(client.get(JOBS).await["jobs"], json!([]));
+    client.close().await;
+}
+
+#[tokio::test]
+#[ignore = "Downloads public Binance Vision trades and compares them with sealed receipt files"]
+async fn live_archive_check_detects_an_omitted_trade_and_invalidates_after_clear() {
+    use crate::{
+        model::{IdPolicy, Trade},
+        storage::Store,
+    };
+    let dir = tempdir().unwrap();
+    let client = Client::open(dir.path()).await;
+    let range = json!({"from_ms":MIDNIGHT,"to_ms":MIDNIGHT+60_000});
+    let mut query = request("sequential");
+    query["from_ms"] = json!(MIDNIGHT);
+    query["feed"] = json!("trades");
+    let job = json_body(client.call(Method::POST, JOBS, Some(query), 202).await).await;
+    let path = format!("{JOBS}/{}", job["id"].as_str().unwrap());
+    timeout(Duration::from_secs(120), async {
+        loop {
+            let state = client.get(&path).await;
+            match state["state"].as_str() {
+                Some("ready") => break,
+                Some("running" | "queued") => sleep(Duration::from_millis(200)).await,
+                _ => panic!("History failed {state}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let compressed = bytes(
+        client
+            .call(Method::GET, &format!("{path}/download"), None, 200)
+            .await,
+    )
+    .await;
+    let mut raw = String::new();
+    MultiGzDecoder::new(&compressed[..])
+        .read_to_string(&mut raw)
+        .unwrap();
+    let trades: Vec<Trade> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(trades.len() >= 3);
+    client.close().await;
+    let cfg: Subscription = serde_json::from_value(subscription()).unwrap();
+    let base = trades[0].received_ms / cfg.interval_ms() * cfg.interval_ms();
+    let root = dir.path().join("streams").join(ID);
+    fs::create_dir_all(&root).unwrap();
+    let mut store = Store::open(&root, &cfg, base, IdPolicy::Sequential).unwrap();
+    for (i, row) in trades.iter().enumerate() {
+        if i != 1 {
+            assert!(store.append(row).unwrap())
+        }
+    }
+    store
+        .tick(trades.last().unwrap().received_ms + cfg.interval_ms())
+        .unwrap();
+    drop(store);
+    fs::write(
+        dir.path().join("subscriptions.json"),
+        json!([{"config":cfg,"enabled":false}]).to_string(),
+    )
+    .unwrap();
+    let client = Client::open(dir.path()).await;
+    let endpoint = format!("/subscriptions/{ID}/archive-check");
+    let check = json_body(client.call(Method::POST, &endpoint, Some(range), 202).await).await;
+    assert_eq!(check["job_id"], job["id"]);
+    let result = timeout(Duration::from_secs(15), async {
+        loop {
+            let r = client.get(&endpoint).await;
+            if !matches!(r["state"].as_str(), Some("queued" | "checking")) {
+                break r;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(result["state"], "incomplete", "{result}");
+    assert_eq!(result["counts"]["missing"], 1);
+    assert_eq!(result["counts"]["matched"], trades.len() - 1);
+    client
+        .call(Method::DELETE, &format!("/cache/{ID}"), None, 204)
+        .await;
+    assert_eq!(client.get(&endpoint).await["state"], "stale");
     client.close().await;
 }

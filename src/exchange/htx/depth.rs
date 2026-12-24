@@ -13,10 +13,42 @@ struct Tick<'a> {
     prev: Option<u64>,
     event: Option<&'a str>,
     ts: Option<u64>,
-    #[serde(borrow, default)]
-    bids: Vec<[&'a RawValue; 2]>,
-    #[serde(borrow, default)]
-    asks: Vec<[&'a RawValue; 2]>,
+    #[serde(default, deserialize_with = "levels")]
+    bids: Vec<[String; 2]>,
+    #[serde(default, deserialize_with = "levels")]
+    asks: Vec<[String; 2]>,
+}
+
+// Preserve exchange decimal text without materializing an intermediate
+// list of borrowed prices or parsing the whole tick a second time.
+fn levels<'de, D>(deserializer: D) -> std::result::Result<Vec<[String; 2]>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{Error, SeqAccess, Visitor};
+    struct Levels;
+    impl<'de> Visitor<'de> for Levels {
+        type Value = Vec<[String; 2]>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("HTX price and quantity pairs")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut rows = Vec::new();
+            while let Some([p, q]) = seq.next_element::<[&'de RawValue; 2]>()? {
+                rows.push([
+                    decimal(p.get()).map_err(A::Error::custom)?,
+                    decimal(q.get()).map_err(A::Error::custom)?,
+                ]);
+            }
+            Ok(rows)
+        }
+    }
+    deserializer.deserialize_seq(Levels)
 }
 
 struct Update {
@@ -29,15 +61,15 @@ struct Update {
 }
 
 impl Update {
-    fn decode(frame: Frame<'_>, market: Market) -> Result<(bool, Self)> {
+    fn decode(frame: Frame<'_, Tick<'_>>, market: Market) -> Result<(bool, Self)> {
         let publication = frame.ts.context("Missing HTX publication time")?;
         let event = epoch_ms(publication.get().trim_matches('"').parse()?)?;
-        let raw = if frame.rep.is_some() {
+        let payload = if frame.rep.is_some() {
             frame.data
         } else {
             frame.tick
         };
-        let tick: Tick<'_> = serde_json::from_str(raw.context("Missing HTX depth")?.get())?;
+        let tick = payload.context("Missing HTX depth")?;
         let (snapshot, prev, source_ms, event_ms) = match market {
             Market::Spot => (frame.rep.is_some(), tick.prev, event, None),
             Market::Futures => {
@@ -58,11 +90,6 @@ impl Update {
         } else {
             ensure!(prev.is_some_and(|p| p < tick.seq), BookFault::Sequence);
         }
-        let levels = |rows: Vec<[&RawValue; 2]>| -> Result<Vec<[String; 2]>> {
-            rows.into_iter()
-                .map(|[p, q]| Ok([decimal(p.get())?, decimal(q.get())?]))
-                .collect()
-        };
         Ok((
             snapshot,
             Self {
@@ -70,8 +97,8 @@ impl Update {
                 prev,
                 source_ms,
                 event_ms,
-                bids: levels(tick.bids)?,
-                asks: levels(tick.asks)?,
+                bids: tick.bids,
+                asks: tick.asks,
             },
         ))
     }
@@ -195,7 +222,7 @@ impl Connection {
         })
     }
 
-    async fn next(&mut self) -> Result<(bool, Observation, Instant)> {
+    async fn next(&mut self) -> Result<(bool, Observation, Instant, Option<Instant>)> {
         let mut acknowledged = self.sequence.is_some();
         loop {
             let deadline = if self.sequence.is_none() {
@@ -203,10 +230,11 @@ impl Connection {
             } else {
                 Deadline::now() + Duration::from_secs(25)
             };
-            let (text, received, received_ms) = timeout_at(deadline, self.socket.receive_gzip())
-                .await
-                .context("HTX depth sync or heartbeat timed out")??;
-            let frame: Frame<'_> = serde_json::from_str(text.as_str())?;
+            let (text, received, received_ms, inflated) =
+                timeout_at(deadline, self.socket.receive_gzip())
+                    .await
+                    .context("HTX depth sync or heartbeat timed out")??;
+            let frame: Frame<'_, Tick<'_>> = serde_json::from_str(text)?;
             if let Some(ping) = frame.ping {
                 self.socket.send(json!({"pong":ping}).to_string()).await?;
                 continue;
@@ -262,6 +290,7 @@ impl Connection {
                 snapshot,
                 update.observation(self.market, received_ms),
                 received,
+                inflated,
             ));
         }
     }
@@ -270,12 +299,50 @@ impl Connection {
 pub(super) async fn stream(cfg: &Subscription, wire: &str, sink: &mut Sink) -> Result<()> {
     let mut connection = Connection::open(cfg.market, wire, cfg.depth.unwrap_or(5)).await?;
     loop {
-        let (snapshot, row, received) = connection.next().await?;
+        let (snapshot, row, received, inflated) = connection.next().await?;
+        sink.compressed_frame(received, inflated);
         sink.l2(snapshot, row, None, received).await?;
         if snapshot {
             sink.connected();
         }
     }
+}
+
+#[test]
+fn captured_spot_and_swap_levels_preserve_decimal_lexemes() -> Result<()> {
+    use serde_json::Value;
+    let captures: Value = serde_json::from_str(include_str!("../../../web/schemas.json"))?;
+    for (market, key) in [
+        (Market::Spot, "spot.order_book_l2"),
+        (Market::Futures, "futures.order_book_l2"),
+    ] {
+        let capture = &captures["htx"][key]["example"];
+        let raw = capture["original"].as_str().unwrap();
+        let expected: Value = serde_json::from_str(capture["row"].as_str().unwrap())?;
+        let (snapshot, update) = Update::decode(serde_json::from_str(raw)?, market)?;
+        assert!(!snapshot);
+        assert_eq!(update.seq.to_string(), expected["id"].as_str().unwrap());
+        assert_eq!(json!(update.source_ms), expected["source_ms"]);
+        assert_eq!(json!(update.event_ms), expected["event_ms"]);
+        // The normalized spot capture is depth-limited. Compare every
+        // wire level before projection, including removals beyond depth.
+        #[derive(Deserialize)]
+        struct Original<'a> {
+            #[serde(borrow)]
+            bids: Vec<[&'a RawValue; 2]>,
+            #[serde(borrow)]
+            asks: Vec<[&'a RawValue; 2]>,
+        }
+        let envelope: Frame<'_> = serde_json::from_str(raw)?;
+        let book: Original<'_> = serde_json::from_str(envelope.tick.unwrap().get())?;
+        for (levels, source) in [(update.bids, book.bids), (update.asks, book.asks)] {
+            assert_eq!(levels.len(), source.len());
+            for (pair, [p, q]) in levels.into_iter().zip(source) {
+                assert_eq!(pair, [decimal(p.get())?, decimal(q.get())?]);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -287,16 +354,16 @@ async fn live_htx_l2_continuity() -> Result<()> {
         (Market::Futures, "BTC-USDT", 150),
     ] {
         let mut connection = Connection::open(market, wire, depth).await?;
-        let (snapshot, seed, _) = connection.next().await?;
+        let (snapshot, seed, _, _) = connection.next().await?;
         assert!(snapshot);
         assert!(seed.source_ms.is_some());
         for _ in 0..10 {
-            let (snapshot, _, _) = connection.next().await?;
+            let (snapshot, _, _, _) = connection.next().await?;
             assert!(!snapshot);
         }
         // Keep the previous cursor to deliberately skip one real frame.
         let before = connection.sequence;
-        let (snapshot, _, _) = connection.next().await?;
+        let (snapshot, _, _, _) = connection.next().await?;
         assert!(!snapshot);
         connection.sequence = before;
         let err = connection.next().await.unwrap_err();

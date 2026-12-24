@@ -1,14 +1,84 @@
 //! One keyless REST request per page. Missing IDs stay missing when the
 //! selected endpoint cannot return them. Aggregates never stand in for fills.
-use super::{Binance, check_amount, deserialize_ms, pace, recent, validate_page};
+use super::{Binance, check_trade_amount, deserialize_ms, recent, validate_page};
 use crate::model::{Feed, Market, Subscription, Trade, TradeId, normalize_symbol, now_ms};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SPOT_HISTORY: &str = "https://api.binance.com/api/v3/historicalTrades";
+const SPOT_RECENT: &str = "https://data-api.binance.vision/api/v3/trades";
 const SPOT_AGG: &str = "https://data-api.binance.vision/api/v3/aggTrades";
 const FUTURES_AGG: &str = "https://fapi.binance.com/fapi/v1/aggTrades";
+
+// Across all recovery jobs, reserve at most 3750 Spot and 600 USD-M
+// weight/minute. Live USD-M polling retains its separate 1500 budget.
+fn spacing(market: Market) -> Duration {
+    match market {
+        Market::Spot => Duration::from_millis(400),
+        Market::Futures => Duration::from_secs(2),
+    }
+}
+
+// A stalled WebSocket can still answer pings. Ask for one fully validated
+// native trade, without enqueueing it or taking a place in the recovery FIFO.
+pub(super) async fn head(
+    client: &Binance,
+    config: &Subscription,
+) -> Result<Option<crate::model::TradeKey>> {
+    let endpoint = match (config.market, config.feed) {
+        (Market::Spot, Feed::Trades) => SPOT_RECENT,
+        (Market::Spot, Feed::AggTrades) => SPOT_AGG,
+        (Market::Futures, Feed::AggTrades) => FUTURES_AGG,
+        _ => return Ok(None),
+    };
+    let symbol = &config.symbol;
+    ensure!(
+        normalize_symbol(symbol)? == *symbol,
+        "Expected a canonical Binance symbol"
+    );
+    let budget = client.state(config.market);
+    {
+        let Ok(mut next) = budget.next_recovery.try_lock() else {
+            return Ok(None);
+        };
+        let now = Instant::now();
+        if *next > now || budget.cooldown.until().is_some() {
+            return Ok(None);
+        }
+        *next = now + spacing(config.market);
+    }
+    let url = format!("{endpoint}?symbol={symbol}&limit=1");
+    let body = client.get(config.market, &url, 4096).await?;
+    let rows = if config.feed == Feed::Trades {
+        recent::recover(&body, 1, 0, u64::MAX, now_ms())?
+    } else {
+        aggregates(&body, 1, 0, u64::MAX, now_ms())?
+    };
+    Ok(rows.first().map(Trade::key))
+}
+
+// USD-M historicalTrades requires credentials. Keep the complete, validated
+// recent response so the worker can establish a real lower bound for retry.
+pub(super) async fn tail(client: &Binance, config: &Subscription) -> Result<Vec<Trade>> {
+    ensure!(
+        config.market == Market::Futures
+            && config.feed == Feed::Trades
+            && normalize_symbol(&config.symbol)? == config.symbol,
+        "Expected a canonical Binance USD-M individual trade stream"
+    );
+    let limit = recent::MAX_PAGE;
+    let url = format!("{}?symbol={}&limit={limit}", recent::RECENT, config.symbol);
+    let state = client.state(config.market);
+    state
+        .cooldown
+        .pace(&state.next_recovery, spacing(config.market))
+        .await?;
+    let body = client.get(config.market, &url, 512 << 10).await?;
+    let received_ms = now_ms();
+    tokio::task::spawn_blocking(move || recent::recover(&body, limit, 0, u64::MAX, received_ms))
+        .await?
+}
 
 pub(super) async fn page(
     client: &Binance,
@@ -30,30 +100,26 @@ pub(super) async fn page(
     let endpoint = match (market, feed) {
         (Market::Spot, Feed::Trades) => SPOT_HISTORY,
         (Market::Spot, Feed::AggTrades) => SPOT_AGG,
-        (Market::Futures, Feed::Trades) => recent::RECENT,
+        (Market::Futures, Feed::Trades) => {
+            let mut rows = tail(client, config).await?;
+            rows.retain(|row| {
+                row.id
+                    .number()
+                    .is_some_and(|id| (first..=last).contains(&id))
+            });
+            return Ok(rows);
+        }
         (Market::Futures, Feed::AggTrades) => FUTURES_AGG,
         _ => anyhow::bail!("Binance recovery requires a trade feed"),
     };
-    // USD-M historicalTrades requires an API key. Only the tail of
-    // recent trades is accessible without credentials.
-    let (url, limit) = if market == Market::Futures && feed == Feed::Trades {
-        let limit = recent::MAX_PAGE;
-        (format!("{endpoint}?symbol={symbol}&limit={limit}"), limit)
-    } else {
-        let limit = (last - first + 1) as usize;
-        (
-            format!("{endpoint}?symbol={symbol}&fromId={first}&limit={limit}"),
-            limit,
-        )
-    };
+    let limit = (last - first + 1) as usize;
+    let url = format!("{endpoint}?symbol={symbol}&fromId={first}&limit={limit}");
 
-    // Across all recovery jobs, reserve at most 3750 Spot and 600 USD-M
-    // weight/minute. Live USD-M polling retains its separate 1500 budget.
-    let spacing = match market {
-        Market::Spot => Duration::from_millis(400),
-        Market::Futures => Duration::from_secs(2),
-    };
-    pace(&client.state(market).next_recovery, spacing).await;
+    let state = client.state(market);
+    state
+        .cooldown
+        .pace(&state.next_recovery, spacing(market))
+        .await?;
     let body = client.get(market, &url, 512 << 10).await?;
     let received_ms = now_ms();
     tokio::task::spawn_blocking(move || {
@@ -92,8 +158,8 @@ fn aggregates(
         .filter(|row| (first..=last).contains(&row.a))
         .map(|row| {
             ensure!(row.f <= row.l, "Invalid Binance aggregate trade range");
-            check_amount(&row.p)?;
-            check_amount(&row.q)?;
+            check_trade_amount(&row.p)?;
+            check_trade_amount(&row.q)?;
             Ok(Trade {
                 id: TradeId::Numeric(row.a),
                 recovered: true,
@@ -117,23 +183,75 @@ fn aggregates(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Exchange;
 
-    #[tokio::test]
-    #[ignore = "Queries live Binance USD-M SOLUSDT aggregates twice, including recovery by ID"]
-    async fn live_aggregate_backfill_roundtrip() -> Result<()> {
-        use crate::model::Exchange;
-
-        let client = Binance::new()?;
-        let config = Subscription {
+    fn config(market: Market, feed: Feed) -> Subscription {
+        Subscription {
             exchange: "binance".into(),
-            market: Market::Futures,
+            market,
             symbol: "SOLUSDT".into(),
-            feed: Feed::AggTrades,
+            feed,
+            kline_interval: None,
             interval_minutes: 15,
             retention_hours: 48,
             depth: None,
             update_ms: None,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn trade_watchdog_yields_to_recovery_and_skips_polling() -> Result<()> {
+        let client = Binance::new()?;
+        assert!(
+            client
+                .trade_head(&config(Market::Futures, Feed::Trades))
+                .await?
+                .is_none()
+        );
+        for market in [Market::Spot, Market::Futures] {
+            let cfg = config(market, Feed::AggTrades);
+            let mut next = client.state(market).next_recovery.lock().await;
+            let busy =
+                tokio::time::timeout(Duration::from_secs(1), client.trade_head(&cfg)).await??;
+            assert!(busy.is_none());
+            let reserved = Instant::now() + spacing(market);
+            *next = reserved;
+            drop(next);
+            assert!(client.trade_head(&cfg).await?.is_none());
+            assert_eq!(*client.state(market).next_recovery.lock().await, reserved);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "Queries public Binance trade heads and checks the native IDs"]
+    async fn live_trade_watchdog_heads() -> Result<()> {
+        let client = Binance::new()?;
+        for (market, feed) in [
+            (Market::Spot, Feed::Trades),
+            (Market::Spot, Feed::AggTrades),
+            (Market::Futures, Feed::AggTrades),
+        ] {
+            let cfg = config(market, feed);
+            let next = *client.state(market).next_recovery.lock().await;
+            tokio::time::sleep_until(next.into()).await;
+            let head = client.trade_head(&cfg).await?.context("Empty trade head")?;
+            let id = head.id.number().context("Expected a numeric trade ID")?;
+            let page = client.backfill(&cfg, id, id).await?;
+            ensure!(
+                page.len() == 1 && page[0].key() == head,
+                "Watchdog and recovery trade keys differ for {}",
+                cfg.id()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "Queries live Binance USD-M SOLUSDT aggregates twice, including recovery by ID"]
+    async fn live_aggregate_backfill_roundtrip() -> Result<()> {
+        let client = Binance::new()?;
+        let config = config(Market::Futures, Feed::AggTrades);
         let url = format!("{FUTURES_AGG}?symbol={}&limit=24", config.symbol);
         let body = client.get(config.market, &url, 512 << 10).await?;
         let rows: Vec<serde_json::Value> = serde_json::from_slice(&body)?;

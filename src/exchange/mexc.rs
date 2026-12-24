@@ -5,14 +5,13 @@ mod futures;
 mod spot;
 
 use super::common::{
-    Catalog, Client, Instruments, Pairs, Socket, check_amount, decimal, epoch_ms, pace,
+    Catalog, Client, Instruments, Pairs, Socket, check_trade_amount, decimal, epoch_ms, pace,
 };
 use super::ticker::{Channels, Output, SocketStream};
 use crate::{
     engine::Sink,
     model::{
         Exchange, Feed, HistoryMode, Market, MarketData, Observation, Subscription, Trade, TradeId,
-        now_ms,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -23,7 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::Mutex,
+    sync::{Mutex, Semaphore},
     time::{MissedTickBehavior, interval_at, sleep},
 };
 use tokio_tungstenite::tungstenite::Message;
@@ -31,6 +30,7 @@ use tokio_tungstenite::tungstenite::Message;
 const SPOT: &str = "https://api.mexc.com/api/v3/exchangeInfo";
 const PERPS: &str = "https://api.mexc.com/api/v1/contract/detail";
 const DEALS: &str = "https://api.mexc.com/api/v1/contract/deals";
+const REST_SPACING: Duration = Duration::from_millis(150);
 
 pub struct Mexc {
     client: Client,
@@ -38,22 +38,24 @@ pub struct Mexc {
     futures: Catalog,
     channels: Channels,
     next_rest: Mutex<Instant>,
+    refill: Semaphore,
 }
 
 impl Mexc {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            client: Client::new()?,
+            client: Client::new("mexc")?,
             spot: Catalog::default(),
             futures: Catalog::default(),
             channels: Channels::default(),
             next_rest: Mutex::new(Instant::now()),
+            refill: Semaphore::new(1),
         })
     }
 
-    async fn get(&self, url: &str) -> Result<Vec<u8>> {
-        pace(&self.next_rest, Duration::from_millis(150)).await;
-        self.client.get(url).await
+    async fn get(&self, url: &str, max_bytes: usize) -> Result<(Vec<u8>, Instant, u64)> {
+        pace(&self.next_rest, REST_SPACING).await;
+        self.client.get_timed(url, max_bytes).await
     }
 
     async fn catalog(&self, market: Market) -> Result<Arc<Instruments>> {
@@ -67,7 +69,7 @@ impl Mexc {
                 // timeout. Request gzip and allow one paced transport retry.
                 let body = self
                     .client
-                    .get_catalog(url, &self.next_rest, Duration::from_millis(150))
+                    .get_catalog(url, &self.next_rest, REST_SPACING)
                     .await?;
                 tokio::task::spawn_blocking(move || match market {
                     Market::Spot => spot::pairs(&body),
@@ -105,8 +107,8 @@ impl Print {
     ) -> Result<Trade> {
         ensure!((1..=128).contains(&self.id.len()), "Invalid MEXC trade ID");
         ensure!(matches!(self.side, 1 | 2), "Unknown MEXC taker side");
-        check_amount(&self.price)?;
-        check_amount(&self.quantity)?;
+        check_trade_amount(&self.price)?;
+        check_trade_amount(&self.quantity)?;
         Ok(Trade {
             id: TradeId::Text(self.id),
             recovered,
@@ -134,7 +136,12 @@ impl Exchange for Mexc {
             Feed::OrderBook,
             Feed::OpenInterest,
             Feed::MarkPrice,
+            Feed::Kline,
         ]
+    }
+
+    async fn kline_symbol(&self, config: &Subscription) -> Result<String> {
+        self.instrument(config).await
     }
 
     async fn pairs(&self, market: Market) -> Result<Vec<String>> {
@@ -157,8 +164,10 @@ impl Exchange for Mexc {
             "MEXC recovery requires recent perpetual trades"
         );
         let instrument = self.instrument(config).await?;
-        let body = self.get(&format!("{DEALS}/{instrument}?limit=100")).await?;
-        futures::history(&body, now_ms())
+        let (body, _, at) = self
+            .get(&format!("{DEALS}/{instrument}?limit=100"), 128 << 10)
+            .await?;
+        futures::history(&body, at)
     }
 
     async fn stream(&self, config: &Subscription, sink: &mut Sink) -> Result<()> {
@@ -265,7 +274,7 @@ impl Mexc {
                     deadline.as_mut().reset((Instant::now()+DEADLINE).into());
                     continue;
                 }
-                frame = socket.receive_raw() => frame?,
+                frame = depth::receive(&mut bridge, &mut socket) => frame?,
             };
             match (config.market, msg) {
                 (Market::Spot, Message::Text(text)) => {
@@ -293,6 +302,8 @@ impl Mexc {
                     if let Some(join) = &mut bridge {
                         join.publish(
                             spot::diff(&bytes, wire, &channel)?,
+                            bytes,
+                            &channel,
                             received,
                             received_ms,
                             sink,
@@ -320,8 +331,15 @@ impl Mexc {
                     }
                     if frame.channel.strip_prefix("push.") == Some(&channel) && connected {
                         if let (Some(join), Output::Direct(sink)) = (&mut bridge, &mut output) {
-                            join.publish(frame.diff(wire)?, received, received_ms, sink)
-                                .await?;
+                            join.publish(
+                                frame.diff(wire)?,
+                                text.into(),
+                                &channel,
+                                received,
+                                received_ms,
+                                sink,
+                            )
+                            .await?;
                         } else {
                             frame
                                 .publish(wire, config, received, received_ms, &mut output)

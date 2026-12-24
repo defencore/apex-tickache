@@ -4,7 +4,7 @@
 // origin, query strings, paths with IDs, and any JSON supplied to curl.
 const shellWord = value => "'" + value.replaceAll("'", "'\\''") + "'";
 
-function curlCommand({path, method, body, filename, live, sha256}, token) {
+function curlCommand({path, method, body, filename, live, ifMatch, createOnly}, token) {
   const args = [(live ? "curl -N" : "curl") + " --globoff --silent --show-error " + (filename ? "--fail" : "--fail-with-body")];
   if (method !== "GET") args.push("--include --request " + method);
   if (path !== "/healthz") {
@@ -16,60 +16,91 @@ function curlCommand({path, method, body, filename, live, sha256}, token) {
     args.push("--header 'Content-Type: application/json'");
     args.push("--data-raw " + shellWord(JSON.stringify(body, null, 2)));
   }
-  if (sha256) args.push("--header " + shellWord('If-Match: "' + sha256 + '"'));
+  if (ifMatch) args.push("--header " + shellWord('If-Match: "' + ifMatch + '"'));
+  if (createOnly) args.push("--header 'If-None-Match: *'");
   // Streaming downloads can fail after the server has sent its headers.
-  if (filename && path.endsWith("/open")) args.push("--dump-header -");
-  if (filename && (path.includes("/download?") || path.endsWith("/download") || path.endsWith("/open"))) args.push("--remove-on-error");
+  if (filename && (path.endsWith("/open") || path.includes("/replay/stream?") || path.startsWith("/history/"))) args.push("--dump-header -");
+  if (filename) args.push("--remove-on-error");
   if (filename) args.push("--output " + shellWord(filename));
   args.push(shellWord(apiUrl(path)));
   return args.join(" \\\n  ");
+}
+
+// Bound memory even for a chunked or compressed response. Only a complete
+// response can be copied as JSON. Curl downloads remain unrestricted.
+async function apiPreviewText(response, limit = 256 * 1024) {
+  if (!response.body) return {text: "", truncated: false};
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  try {
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) return {text: text + decoder.decode(), truncated: false};
+      text += decoder.decode(value.subarray(0, limit), {stream: true});
+      if (value.byteLength > limit) {
+        await reader.cancel().catch(() => {});
+        return {text, truncated: true};
+      }
+      limit -= value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 const apiGuide = (() => {
   const groups = [
     ["Explore", [
       ["status", "GET", "Service status", "/status", "Check your role, CPU, memory, disk allocation, stream health and snapshot integrity. All timestamps are Unix milliseconds in UTC. Latencies are in milliseconds, including fractional values for local delays."],
+      ["metrics", "GET", "Prometheus metrics", "/metrics", "Authenticated Prometheus text format. Use a reader token for monitoring. Each stream reports freshness, queues, live reader lag and latency in milliseconds when measured."],
       ["readiness", "GET", "Stream readiness", "/readiness", "HTTP 503 means at least one stream is unready or storage suspended capture. Check each required ID, its ready flag and ages on both HTTP 200 and 503. Paused streams are excluded. An empty list can return 200. Check snapshot coverage separately."],
-      ["venues", "GET", "Exchanges", "/exchanges", "Use market_feeds to find valid feeds for each exchange and market. Look up books[exchange][market][feed] for delivery mode, depths per side and update_ms choices. Cadences listed in snapshot_diff_update_ms use sampled differences. The first entry in depths or update_ms is the default. Omit options with an empty list."],
+      ["venues", "GET", "Exchanges", "/exchanges", "Use market_feeds to find valid feeds for each exchange and market. Choose candle lengths from kline_intervals[exchange][market]. Look up books[exchange][market][feed] for delivery mode, depths per side and update_ms choices. Cadences listed in snapshot_diff_update_ms use sampled differences. The first entry in depths or update_ms is the default. Omit options with an empty list."],
       ["pairs", "GET", "Trading pairs", "/pairs", "List active symbols in a market. Use a symbol from the response when subscribing."],
       ["streams", "GET", "List streams", "/subscriptions", "Find saved streams, including paused ones. Use id to access snapshots. Check recovery_mode and recovery.state for automatic trade recovery. For L2, inspect book_sync for the current state, sequence gaps, resynchronizations and checksum errors."],
-      ["live", "GET", "Live records", "/subscriptions/{id}/live", "Read one JSON event per line. Live rows are provisional and can arrive before disk sync. Save the cursor after processing each event. Reconcile sealed and revised windows against the snapshot list. On reset or an expired cursor, reconnect without a cursor and check retained snapshots for missed data."],
+      ["streamDetails", "GET", "Stream details", "/subscriptions/{id}", "Check freshness.ready for the latest data and quality.assessment for recent timing. A ready stream can still have warnings. Inspect quality.clock_skew_details when timestamps are out of order. For Kline, quality.last_poll_ms tracks successful current candle polls and quality.last_received_ms tracks changed current candles."],
+      ["live", "GET", "Live records", "/subscriptions/{id}/live", "Read one JSON event per line. Live rows are provisional and can arrive before disk sync. Save the cursor after processing each event. Reconcile sealed and revised windows against the snapshot list. Discard withdrawn windows and recheck coverage. A stalled connection can expire after 60 seconds. On reset or a cursor conflict (409), use recovery.live_path first and buffer new data. Reconcile with the supplied snapshots_path and open_path if available. For Binance trades, pass your last processed trade ID as after_id to replay_path. An L2 reset requires a fresh snapshot. Paths are relative to /api/v1."],
       ["health", "GET", "Health check", "/healthz", "Probe the service and its writers without a token. HTTP 503 signals a problem. Use Stream readiness to check exchange data."],
     ]],
     ["Cold / warm start", [
+      ["archiveCheck", "GET", "Archive check status", "/subscriptions/{id}/archive-check", "Read the latest result for this stream since recorder startup. Check the exact period and counts. Verified and repaired apply only to that period. Stale means the selected files changed. Unverifiable means compatible IDs are unavailable or duplicated."],
+      ["archiveCheckStart", "POST", "Compare with archive", "/subscriptions/{id}/archive-check", "Compare closed trades with a public exchange archive by native ID and execution time. HTTP 202 starts a comparison linked to a new or reused History export. Poll Archive check status. The comparison never changes recorded trades."],
+      ["rangeCoverage", "GET", "Period coverage", "/coverage", "Select any saved stream. Compare live_ready with sealed_complete. The receipt ranges describe closed files. For Kline, candles counts final values by opening time, even when the final arrived in a later file. Missing or uncertain receipt ranges do not prove a data gap. Refresh the manifest on HTTP 409."],
       ["coverage", "GET", "Trade coverage", "/subscriptions/{id}/coverage", "Check closed windows by receipt time. Review warning_ranges for partial or uncertain coverage. An open, empty or expired window can appear in missing_ranges. Zero known gaps cannot prove that every trade was captured."],
-      ["bootstrap", "GET", "Bootstrap plan", "/subscriptions/{id}/bootstrap", "Buffer Live records first. This plan combines History, closed snapshots and the open window without starting downloads. Within a stream, match overlaps by trade_ms and native ID. Missing IDs make exact matching uncertain."],
-      ["open", "GET", "Open window", "/subscriptions/{id}/open", "Download plain NDJSON from the start of the current trade window through a fixed cutoff. HTTP 204 means there are no rows. Check X-Window-Start-Ms and X-Window-Rows, then reconcile provisional rows with the closed snapshot."],
-      ["replay", "GET", "Replay by ID", "/subscriptions/{id}/replay", "Resume after the last processed Binance trade or aggregate trade ID. Each consecutive record includes window_start_ms, provisional and data. While has_more is true, pass next_after_id as after_id. HTTP 409 means the page crosses a gap or falls outside retention. Check Trade coverage before resuming."],
+      ["continuity", "GET", "Trade continuity", "/subscriptions/{id}/continuity", "Check the longest verified span of sealed receipt windows before replay. Missing ranges have no sealed window. Uncertain ranges include opaque IDs and partial windows. Check expired_ranges for known expired Binance Futures trade gaps. Use manifest_version when listing files."],
+      ["bootstrap", "GET", "Bootstrap plan", "/subscriptions/{id}/bootstrap", "Buffer Live records first. This plan combines History, closed snapshots and the open window without starting downloads. Within one stream, follow merge_strategy for archive and recent. Match by native ID or trade_ms and ID as specified. If either side requires single_source, use one source for the overlap. Check deferred_archive_ranges for postponed coverage. Try recent_fallbacks within recent_limits and verify every join. Refresh the plan on HTTP 409."],
+      ["open", "GET", "Open window", "/subscriptions/{id}/open", "Download trade or Kline updates from the current file through a fixed cutoff as plain NDJSON. HTTP 204 means there are no rows. Check X-Window-Start-Ms and X-Window-Rows, then reconcile provisional rows with the closed snapshot."],
+      ["replayStream", "GET", "Stream sealed trades", "/subscriptions/{id}/replay/stream", "Download closed Binance trade windows as NDJSON. Stage each record until a checkpoint verifies its window. Save next_after_id with the verified rows. Require a complete event and a clean end of the response. After interruption, resume from the last saved checkpoint. On HTTP 409, refresh the plan and check for missing IDs."],
+      ["replay", "GET", "Replay by ID", "/subscriptions/{id}/replay", "Resume after the last processed Binance trade or aggregate trade ID. Each consecutive record includes window_start_ms, provisional and data. While has_more is true, pass next_after_id as after_id. Pages of 100 rows or fewer can use an extra slot during long transfers. HTTP 409 means the page crosses a gap or falls outside retention. Check Trade coverage before resuming."],
     ]],
     ["Snapshots", [
-      ["list", "GET", "List snapshots", "/subscriptions/{id}/snapshots", "List closed windows in chronological order. A partial flag warns that collection may be incomplete. Compare the opaque revision for each start_ms to detect changes to metadata or file contents. On revision changes, download again unless sha256 confirms identical bytes."],
-      ["preview", "GET", "Preview records", "/subscriptions/{id}/snapshots/{start_ms}/preview", "Read up to ten rows from a closed window. Prices and quantities are decimal strings."],
-      ["file", "GET", "Download file", "/subscriptions/{id}/snapshots/{start_ms}", "Save one closed window as gzip-compressed JSON Lines. The filename includes its UTC start in milliseconds."],
+      ["list", "GET", "List snapshots", "/subscriptions/{id}/snapshots", "List closed windows, oldest first by default. A partial flag warns that collection may be incomplete. Reuse the list ETag in If-None-Match to check for changes. HTTP 304 means the list has not changed. Compare each window’s revision and download changed files unless sha256 confirms identical bytes."],
+      ["preview", "GET", "Preview records", "/subscriptions/{id}/snapshots/{start_ms}/preview", "Read up to ten rows from a closed window. Prices and quantities are decimal strings. Use the quoted revision from List snapshots as If-Match. Refresh on HTTP 412. Only a complete download can verify the full gzip digest."],
+      ["file", "GET", "Download file", "/subscriptions/{id}/snapshots/{start_ms}", "Save one closed window as gzip-compressed JSON Lines. Daily Kline filenames start with the UTC receipt date (YYYY-MM-DD). Other filenames include the start in milliseconds."],
       ["range", "GET", "Download range", "/subscriptions/{id}/download", "Save matching windows as a single file with multiple gzip members. Use gzip -dc to read every member."],
     ]],
     ["History", [
-      ["historySources", "GET", "History sources", "/history/sources", "Find a feed and source in options for the selected exchange and market. Check quotes, max_files and utc_offset_minutes. Open Data schemas → History to compare original rows and normalized exports. Use List snapshots for recorder data."],
-      ["historyArchives", "GET", "List archives", "/history/archives", "Check the exchange calendar before downloading. Missing can mean a period is still open. Unknown means the metadata check was inconclusive. For Bitget the link and size cover the first part. Fetch originals without your Tickache token."],
+      ["historySources", "GET", "History sources", "/history/sources", "Find a feed and source in options for the selected exchange and market. Check quotes, max_files, utc_offset_minutes, recent_limits and merge_strategy. For Kline, check kline_intervals and max_days. Match by open_ms only within one stream and candle interval. Open Data schemas → History to compare original rows and normalized exports."],
+      ["historyArchives", "GET", "List archives", "/history/archives", "Check the exchange calendar before downloading. For OKX trades, inspect required_neighbors near UTC+8 day boundaries. Missing can mean a period is still open. Unknown means the metadata check was inconclusive. If probe_timed_out is true, retry a shorter range. For Bitget the link and size cover the first part. Fetch originals without your Tickache token."],
       ["historyDownload", "GET", "Download history", "/history/download", "Keep the connection open and verify the file with gzip -t. Normalized NDJSON.gz includes the UTC start and excludes the end. Trades use trade_ms and observations use source_ms. Cached rows retain the original retrieval time in received_ms."],
-      ["historyJobs", "GET", "Export queue", "/history/jobs", "One export runs at a time. Up to 12 more can wait, including paused jobs. Inspect limits.pressure, effective_download_bps, effective_cpu_percent and output_bps. At critical pressure, input and conversion wait for load to fall."],
+      ["historyJobs", "GET", "Export queue", "/history/jobs", "When history_ready is false, jobs and downloads return HTTP 503. Wait for Retry-After before retrying. One export runs at a time. Up to 12 more can wait, including paused jobs. Check limits for pressure, pressure_age_ms, pending_removals, effective_download_bps, effective_cpu_percent and output_bps. When pressure is critical or the latest measurement is at least 3 seconds old, new input and conversion wait for recovery."],
       ["historyEnqueue", "POST", "Add to queue", "/history/jobs", "Save the id from HTTP 202 and poll Job status. If reused is true, updates and cancellation affect everyone sharing this export. Sequential archive jobs can reuse matching periods and resume from checkpoints after a restart."],
-      ["historyJob", "GET", "Job status", "/history/jobs/{job_id}", "Check position, file counts, rows and errors. downloaded_bytes and cached_bytes track network and cached archive input. reused_periods and reused_bytes track normalized output copied from ready exports. Both downloaded and converted include reused_files."],
+      ["historyJob", "GET", "Job status", "/history/jobs/{job_id}", "Inspect coverage for recent and sampled data. For Kline, compare effective_to_ms with the requested end and check missing_bars. downloaded_bytes tracks network input and cached_bytes tracks archive cache reads. reused_periods and reused_bytes track normalized output copied from ready exports. Both downloaded and converted include reused_files."],
       ["historyResult", "GET", "Download result", "/history/jobs/{job_id}/download", "Download a ready file promptly. The queue retains up to 16 finished jobs for 30 minutes, so a file can disappear before expires_ms. Use gzip -dc to read every member. Retry an interrupted transfer in full."],
       ["historyPriority", "POST", "Change priority", "/history/jobs/{job_id}/priority", "Change the priority of a waiting or paused export. Changing priority does not resume paused work."],
-      ["historyPause", "POST", "Pause export", "/history/jobs/{job_id}/pause", "Pause a waiting or running background export. Sequential exports can keep completed periods. Use Job status to check checkpoint_files."],
-      ["historyResume", "POST", "Resume export", "/history/jobs/{job_id}/resume", "Sequential archive jobs continue at the first unfinished period. Other exports start over. If HTTP 409 follows a pause, let the worker finish stopping and refresh Job status."],
-      ["historyRetry", "POST", "Retry export", "/history/jobs/{job_id}/retry", "Requeue a failed background export after checking its error and available disk space."],
+      ["historyPause", "POST", "Pause export", "/history/jobs/{job_id}/pause", "Pause a waiting or running background export. Check checkpoint_files for saved archive periods or checkpoint_next_ms for the next Kline open time."],
+      ["historyResume", "POST", "Resume export", "/history/jobs/{job_id}/resume", "Sequential archive and Kline jobs continue from the last saved checkpoint. Other exports start over. If HTTP 409 follows a pause, let the worker finish stopping and refresh Job status."],
+      ["historyRetry", "POST", "Retry export", "/history/jobs/{job_id}/retry", "Requeue a failed background export after checking its error and available disk space. Only jobs past retry_at_ms on the server are eligible. Refresh jobs when the wait ends."],
       ["historyDelete", "DELETE", "Cancel or remove", "/history/jobs/{job_id}", "Cancel an active export or remove a completed job and its temporary files. This affects all users, including anyone waiting for a direct download."],
     ]],
     ["Manage streams", [
-      ["create", "POST", "Create or resume", "/subscriptions", "Start caching market data. An identical active subscription is unchanged. Pause a stream before changing retention and clear its cache before changing the window."],
+      ["create", "POST", "Create or resume", "/subscriptions", "Start caching market data. Pause before editing retention or cache_policy. Clear the cache before changing the window. The server can limit each stream with max_bytes, priority and optional auto_trim. Enabling auto_trim allows early deletion of closed files."],
       ["pause", "DELETE", "Pause stream", "/subscriptions/{id}", "Stop collecting records for this stream. Existing snapshots remain subject to retention."],
       ["forget", "DELETE", "Forget stream", "/subscriptions/{id}?forget=true", "Remove the saved configuration. The stream must already be paused and its cache empty."],
-      ["clear", "DELETE", "Clear stream cache", "/cache/{id}", "Permanently delete all open and closed data for the selected stream. An enabled stream starts collecting again."],
+      ["clear", "DELETE", "Clear stream cache", "/cache/{id}", "Permanently delete all open and closed data for the selected stream. An enabled stream starts collecting again. To track a lost reply, include clear_id with If-Match and check cache_clears in admin status."],
     ]],
     ["Administration", [
-      ["clearAll", "DELETE", "Clear all caches", "/cache", "Permanently delete the open and closed data of every stream. Enabled streams start collecting again."],
+      ["clearAll", "DELETE", "Clear all caches", "/cache", "Permanently delete the open and closed data of every stream. Enabled streams start collecting again. To track a lost reply, include clear_id with If-Match and check cache_clears in admin status."],
       ["rotate", "POST", "Rotate admin token", "/token", "Replace the admin token. The response contains the new token. Reconnect the dashboard and update other admin clients."],
       ["reader", "POST", "Issue reader token", "/reader-token", "Create or replace the single read-only token in data/reader-token. The response contains the new token. Only GET and HEAD requests are allowed. Rotation disconnects live clients using the previous reader token."],
       ["revoke", "DELETE", "Revoke reader token", "/reader-token", "Remove the read-only token and close live streams using it. Admin access stays active."],
@@ -158,6 +189,16 @@ const apiGuide = (() => {
     renderCurl();
   }
 
+  function setMutation(path, stream) {
+    try {
+      const conditions = mutationConditions(stream);
+      setRequest({method: "DELETE", path, ...conditions}, conditions.ifMatch
+        ? "If-Match checks the cache revision. On HTTP 412, refresh the dashboard and review the changes before retrying." : "");
+    } catch (e) {
+      setRequest(null, e.message);
+    }
+  }
+
   function select(key) {
     const revision = ++generation;
     operation = picker.value = key;
@@ -165,7 +206,7 @@ const apiGuide = (() => {
     const {method, title, path, description} = spec;
     for (const item of menu.querySelectorAll("button")) item.removeAttribute("aria-current");
     spec.item.setAttribute("aria-current", "true");
-    const download = ["file", "range", "open", "historyDownload", "historyResult"].includes(key);
+    const download = ["file", "range", "open", "replayStream", "historyDownload", "historyResult"].includes(key);
     const warning = $("#api-warning");
     warning.hidden = method === "GET" && !download;
     warning.textContent = download
@@ -177,19 +218,30 @@ const apiGuide = (() => {
     $("#api-route").textContent = method + " " + (key === "health" ? "" : api) + path;
     $("#api-description").textContent = description;
     const guide = $("#api-storage-guide");
-    guide.hidden = key !== "status" && key !== "streams";
+    guide.hidden = !["status", "streams", "streamDetails"].includes(key);
     if (guide.hidden) guide.open = false;
     inputs.replaceChildren();
     selectionKey = "";
 
-    if (key === "pairs" || key === "create") {
+    if (key === "status") {
+      const bins = control(inputs, "Receive latency", "histogram");
+      bins.add(new Option("Summary", "false"));
+      bins.add(new Option("Include histogram bins", "true"));
+      bins.onchange = () => setRequest({method, path: path + (bins.value === "true" ? "?receive_histogram=true" : "")},
+        bins.value === "true" ? "Subtract bin counts from an earlier response with the same epoch to measure a period. The first number in each pair is the upper bound in milliseconds." : "");
+      bins.onchange();
+    } else if (key === "pairs" || key === "create") {
       marketFields(spec);
     } else if (key === "historyArchives" || key === "historyDownload" || key === "historyEnqueue") {
       historyFields(spec, revision);
     } else if (path.includes("{job_id}")) {
       jobFields(spec, revision);
-    } else if (path.includes("{id}")) {
+    } else if (key === "archiveCheckStart") {
+      archiveCheckStreams(spec, revision);
+    } else if (path.includes("{id}") || key === "rangeCoverage") {
       streamFields(spec, revision);
+    } else if (key === "clearAll") {
+      setMutation(path);
     } else {
       setRequest({method, path});
     }
@@ -223,6 +275,7 @@ const apiGuide = (() => {
       const available = jobs.filter(job => {
         if (download) return job.state === "ready";
         if (edit) return historyGuide.canPrioritize(job);
+        if (action === "retry" && historyGuide.waitingToRetry(job)) return false;
         return method !== "POST" || historyGuide.nextAction(job) === action;
       });
       if (!available.length) {
@@ -231,7 +284,7 @@ const apiGuide = (() => {
       const input = control(inputs, "Export", "job");
       for (const job of available) {
         const label = [capitalize(job.state), exchangeName(job.exchange), marketName(job.exchange, job.market),
-          job.symbol, feedName(job.feed), stamp(job.from_ms) + " UTC", job.id].join(" · ");
+          job.symbol, feedName(job.feed), job.kline_interval, stamp(job.from_ms) + " UTC", job.id].filter(Boolean).join(" · ");
         input.add(new Option(label, job.id));
       }
       const priority = edit && control(inputs, "New priority", "job-priority");
@@ -275,14 +328,20 @@ const apiGuide = (() => {
       const symbol = control(instrument, "Trading pair", "symbol", "text");
       Object.assign(symbol, {value: previous?.symbol ?? "SOLUSDT", maxLength: 80, spellcheck: false, autocomplete: "off"});
       const feed = control(instrument, "Data type", "feed");
-      const provider = control(inputs, "Source", "history-source");
-      provider.parentElement.hidden = list;
+      const sourceRow = pair();
+      sourceRow.classList.add("feed-options");
+      const provider = control(sourceRow, "Source", "history-source");
+      const candle = control(sourceRow, "Candle interval", "kline-interval");
+      sourceRow.hidden = list;
       const period = pair();
       const from = control(period, "From (UTC)", "from", "datetime-local");
       const to = control(period, "To (UTC, exclusive)", "to", "datetime-local");
       from.step = to.step = "0.001";
-      let priority, conversion;
+      let priority, conversion, afterId;
       if (!list) {
+        afterId = control(inputs, "After aggregate ID (optional)", "history-after-id", "text");
+        Object.assign(afterId, {inputMode: "numeric", spellcheck: false, autocomplete: "off"});
+        afterId.oninput = build;
         const scheduling = pair();
         priority = control(scheduling, "Priority", "history-priority");
         conversion = control(scheduling, "Archive conversion", "history-conversion");
@@ -293,26 +352,33 @@ const apiGuide = (() => {
       let option;
       function build() {
         const s = sources[market.selectedIndex];
-        archiveSelection = {market: market.value, symbol: symbol.value, feed: feed.value,
+        archiveSelection = {market: market.value, symbol: symbol.value, feed: feed.value, candle: candle.value,
           priority: priority?.value ?? previous?.priority, conversion: conversion?.value ?? previous?.conversion,
           source: option.source, mode: historyGuide.dateMode(option), from: from.value, to: to.value};
         try {
           const query = historyGuide.buildQuery(s.exchange, s.market, option, symbol.value,
-            from.valueAsNumber, to);
+            from.valueAsNumber, to, candle.value);
           let note = historyGuide.description(option);
           if (list) return setRequest({method, path: path + "?" + query}, note);
+          if (historyGuide.supportsCursor(s.exchange, option)) {
+            historyGuide.addCursor(query, afterId.value);
+            note += method === "GET" ? " Check X-History-Stop-Reason and X-History-Id-Gap. Continue with X-History-Next-After-Id when present."
+              : " On the completed job check stop_reason, id_gap and next_after_id before continuing.";
+          }
           const params = historyGuide.withOptions(query, priority.value, conversion.value);
           if (option.source === "archive") {
             if (conversion.value === "after_download") note += " Allow space for all compressed inputs. Each Bitget part counts toward the 64-file limit.";
             else if (conversion.value === "parallel") note += " Allow space for two inputs while the next file downloads during conversion.";
             else note += " One source file at a time minimizes temporary disk use.";
+          } else if (option.feed === "kline") {
+            note += method === "GET" ? " Check X-History-Missing for gaps and X-History-Rows for the actual count."
+              : " Check effective_to_ms and missing_bars on the ready job. A gap can mean no trades or unavailable data.";
           } else if (method === "GET") {
-            note += " Add --dump-header - to curl to see the row count and exchange time bounds in the X-History-* headers. Gaps are possible.";
+            note += " Use --dump-header - to inspect X-History-Coverage, row count and time bounds. Partial means a known limit or gap. Unverified means the venue cannot confirm full coverage. On HTTP 429 respect Retry-After when present.";
           }
           if (method === "GET" && priority.value === "high") note += " High priority requires an admin token.";
           if (method === "POST") return setRequest({method, path, body: historyGuide.jobBody(params)}, note);
-          const filename = ["history", market.value, params.get("symbol"), feed.value, option.source, from.valueAsNumber, params.get("to_ms") ?? "latest"]
-            .join("-").replace(/[^a-zA-Z0-9_-]/g, "_") + ".ndjson.gz";
+          const filename = historyGuide.downloadName(params);
           setRequest({method, path: path + "?" + params, filename}, note);
         } catch (e) {
           setRequest(null, e.message);
@@ -320,13 +386,21 @@ const apiGuide = (() => {
       }
       function chooseSource() {
         option = sources[market.selectedIndex].options.find(o => o.feed === feed.value && o.source === provider.value);
-        if (!list) conversion.parentElement.hidden = option.source !== "archive";
+        configureCandles(candle, option.kline_intervals, candle.value || previous?.candle);
+        if (!list) {
+          conversion.parentElement.hidden = option.source !== "archive";
+          afterId.parentElement.hidden = !historyGuide.supportsCursor(sources[market.selectedIndex].exchange, option);
+          afterId.value = "";
+        }
         const mode = historyGuide.dateMode(option);
         historyGuide.configureEnd(option, to);
-        if (!archiveSelection || archiveSelection.mode !== mode) historyGuide.setDates(option, from, to);
+        if (!archiveSelection || archiveSelection.mode !== mode) historyGuide.setDates(option, from, to, candle.value);
         else {
           from.value = archiveSelection.from;
           to.value = archiveSelection.to;
+          if (option.feed === "kline" && archiveSelection.candle !== candle.value) {
+            historyGuide.adjustCandleDates(option, from, to, candle.value);
+          }
         }
         build();
       }
@@ -349,7 +423,14 @@ const apiGuide = (() => {
       market.onchange = changeMarket;
       feed.onchange = chooseFeed;
       provider.onchange = chooseSource;
-      symbol.oninput = from.oninput = to.oninput = build;
+      candle.onchange = () => {
+        historyGuide.adjustCandleDates(option, from, to, candle.value);
+        build();
+      };
+      symbol.oninput = from.oninput = to.oninput = () => {
+        if (afterId) afterId.value = "";
+        build();
+      };
       changeMarket();
     } catch (e) {
       if (revision === generation) setRequest(null, e.message);
@@ -368,7 +449,22 @@ const apiGuide = (() => {
     let update = () => setRequest({method, path: pairsPath()});
     if (operation === "create") {
       const instruments = pair();
-      const symbol = control(instruments, "Trading pair", "symbol");
+      const symbol = control(instruments, "Trading pair", "symbol", "search");
+      Object.assign(symbol, {autocomplete: "off", spellcheck: false, placeholder: "Search pairs"});
+      const suggestions = element("datalist");
+      suggestions.id = "api-symbols";
+      symbol.setAttribute("list", suggestions.id);
+      symbol.after(suggestions);
+      let symbols = [];
+      function suggest() {
+        const query = normalize(symbol.value);
+        const matches = [];
+        for (const name of symbols) {
+          if (name.includes(query)) matches.push(new Option(name, name));
+          if (matches.length >= pairPageSize) break;
+        }
+        suggestions.replaceChildren(...matches);
+      }
       const feed = control(instruments, "Feed", "feed");
       const description = element("p", "hint");
       description.id = "api-feed-info";
@@ -378,47 +474,73 @@ const apiGuide = (() => {
       bookRow.classList.add("book-options");
       const depth = control(bookRow, "Depth per side", "depth");
       const speed = control(bookRow, "Update interval", "update-ms");
-      const book = bookPickers(depth, speed);
-      const selectedFeed = () => ({...params(), feed: feed.value, ...book.values()});
+      const candle = control(inputs, "Candle interval", "kline-interval");
+      const options = feedPickers(depth, speed, candle);
+      const selectedFeed = () => ({...params(), feed: feed.value, ...options.values()});
       const settings = pair();
       const interval = control(settings, "Window (minutes)", "interval", "number");
       const retention = control(settings, "Retention (hours)", "retention", "number");
       Object.assign(interval, {min: 1, max: 1440, value: 15});
       Object.assign(retention, {min: 1, max: 720, value: 48});
+      const estimate = element("p", "hint");
+      estimate.setAttribute("aria-live", "polite");
+      inputs.append(estimate);
+      let saved;
       function build() {
-        description.textContent = feedInfo(selectedFeed());
-        if (!symbol.value) return;
+        const selected = {...selectedFeed(), symbol: normalize(symbol.value)};
+        const match = savedSubscription(selected);
+        // Pin the same configuration version as the displayed settings, even
+        // when an automatic status refresh replaces the stream list.
+        if (match?.id !== saved?.id) {
+          saved = match;
+          interval.value = saved?.interval_minutes ?? 15;
+          retention.value = saved?.retention_hours ?? 48;
+        }
+        const body = config({...selected, cache_policy: saved?.cache_policy,
+          interval_minutes: interval.valueAsNumber, retention_hours: retention.valueAsNumber});
+        description.textContent = feedInfo(body);
+        const info = fileWindowInfo(body, interval, retention);
+        estimate.textContent = candle.value ? info.estimate ?? "" : "";
+        estimate.hidden = !estimate.textContent;
+        if (symbol.disabled) return;
+        if (!symbols.includes(body.symbol)) return setRequest(null, "Enter a trading pair available on this market.");
         if (!supportsFeed(exchange.value, market.value, feed.value)) {
           return setRequest(null, "Choose a supported feed for this market.");
         }
-        const minutes = interval.valueAsNumber;
-        const hours = retention.valueAsNumber;
-        if (!interval.checkValidity() || !Number.isInteger(minutes) || 1440 % minutes !== 0)
-          return setRequest(null, "The window must be a positive whole number of minutes that divides 1,440 evenly.");
-        if (!retention.checkValidity() || !Number.isInteger(hours) || hours * 60 < minutes || hours * 60 > 10000 * minutes)
-          return setRequest(null, "Use 1 to 720 whole hours covering at least one window and at most 10,000 windows.");
-        const body = {...selectedFeed(), symbol: symbol.value, interval_minutes: minutes, retention_hours: hours};
-        setRequest({method, path, body}, "HTTP 204 confirms the subscription. Check List streams for its ID and connection state.");
+        if (info.error) return setRequest(null, info.error);
+        if (info.migration) body.interval_minutes = info.migration;
+        try {
+          const conditions = subscriptionConditions(saved);
+          const safety = conditions.ifMatch || conditions.createOnly
+            ? " On HTTP 412, reload the settings before retrying." : "";
+          setRequest({method, path, body, ...conditions}, "HTTP 204 confirms the subscription. Check List streams for its ID and connection state." + safety);
+        } catch (e) {
+          setRequest(null, e.message);
+        }
       }
-      for (const node of [symbol, depth, speed, interval, retention]) node.oninput = build;
+      symbol.oninput = () => { suggest(); build(); };
+      for (const node of [depth, speed, candle, interval, retention]) node.oninput = build;
       feed.oninput = () => {
-        book.configure(exchange.value, market.value, feed.value);
+        options.configure(exchange.value, market.value, feed.value);
         build();
       };
       update = async () => {
         const revision = ++generation;
         configureFeedPicker(exchange.value, market.value, feed, feed.value || "trades");
-        book.configure(exchange.value, market.value, feed.value);
-        description.textContent = feedInfo(selectedFeed());
-        symbol.replaceChildren();
+        options.configure(exchange.value, market.value, feed.value);
+        symbols = [];
+        suggestions.replaceChildren();
+        symbol.value = "";
         symbol.disabled = true;
+        build();
         setRequest(null, "Loading available pairs…");
         try {
           const data = await request(pairsPath());
           if (revision !== generation) return;
-          if (!data.symbols?.length) return setRequest(null, "No tradable pairs are available.");
-          symbol.replaceChildren(...data.symbols.map(s => new Option(s, s)));
-          symbol.value = ["SOLUSDT", "BTCUSD", "HYPEUSDC"].find(s => data.symbols.includes(s)) || data.symbols[0];
+          if (!Array.isArray(data.symbols) || !data.symbols.length) return setRequest(null, "No tradable pairs are available.");
+          symbols = data.symbols;
+          symbol.value = ["SOLUSDT", "BTCUSD", "HYPEUSDC"].find(s => symbols.includes(s)) || symbols[0];
+          suggest();
           symbol.disabled = false;
           build();
         } catch (e) {
@@ -438,19 +560,39 @@ const apiGuide = (() => {
     return JSON.stringify(streams.map(s => [s.id, s.interval_minutes]));
   }
 
-  function streamFields({method, path}, revision) {
+  async function archiveCheckStreams(spec, revision) {
+    selectionKey = streamKey();
+    setRequest(null, "Checking available trade archives…");
+    try {
+      const {sources} = await historyGuide.getSources();
+      if (revision !== generation) return;
+      const available = streams.filter(s => isTradeFeed(s.feed) && sources.some(market =>
+        market.exchange === s.exchange && market.market === s.market && market.options.some(option =>
+          option.feed === s.feed && option.source === "archive" && option.merge_strategy === "native_id" &&
+          historyGuide.accepts(option, s.symbol))));
+      if (!available.length) return setRequest(null, "No saved trade stream has an archive with matching native IDs.");
+      streamFields(spec, revision, available);
+    } catch (error) {
+      if (revision === generation) setRequest(null, error.message);
+    }
+  }
+
+  function streamFields({method, path}, revision, candidates = streams) {
     selectionKey = streamKey();
     if (!streams.length) {
       return setRequest(null, canManage() ? "No saved streams. Use Streams → New stream to start collecting data."
         : "No saved streams. An administrator can add streams to this server.");
     }
-    const plan = operation === "coverage" || operation === "bootstrap";
-    const replay = operation === "replay";
-    const available = plan || replay || operation === "open"
-      ? streams.filter(s => isTradeFeed(s.feed) && (!replay || s.exchange === "binance"))
-      : streams;
+    const plan = ["rangeCoverage", "coverage", "continuity", "bootstrap", "archiveCheckStart"].includes(operation);
+    const streaming = operation === "replayStream";
+    const replay = streaming || operation === "replay";
+    const available = (plan && operation !== "rangeCoverage") || replay || operation === "open"
+      ? candidates.filter(s => (isTradeFeed(s.feed) && (!replay || s.exchange === "binance")) ||
+          (operation === "open" && s.feed === "kline"))
+      : candidates;
     if (!available.length) {
       return setRequest(null, replay ? "Replay requires a saved Binance trade or aggregate trade stream."
+        : operation === "open" ? "Choose a server with a saved trade or Kline stream."
         : "Choose a server with a saved trade or aggregate trade stream.");
     }
     const stream = control(inputs, "Stream", "stream");
@@ -462,9 +604,12 @@ const apiGuide = (() => {
       select(operation);
     };
     const id = stream.value;
+    if (selectedStream.feed === "kline" && ["live", "file", "range", "preview", "list", "open"].includes(operation)) {
+      $("#api-description").textContent += " A recorder window can include several updates to the same candle. Keep the latest row per stream and open_ms. The closed flag marks a completed candle.";
+    }
     if (selectedStream.feed === "order_book_l2" && ["live", "file", "range", "preview"].includes(operation)) {
       $("#api-description").textContent += " Replace both sides on a snapshot. Apply each delta in order by price. Size is absolute and zero removes a level. After any gap, wait for a fresh snapshot.";
-      if (operation === "live") $("#api-description").textContent += " Connecting without a cursor requests a checkpoint. Start with data.kind=snapshot. An event with type=snapshot only announces a closed file.";
+      if (operation === "live") $("#api-description").textContent += " Start with data.kind=snapshot or resume with after and the matching local book. If ready.awaiting_snapshot is true, wait for a baseline. On either path, process all events through ready.replay_through when present before using the book. Discard the book on interruption. An event with type=snapshot only announces a file change.";
     }
     if (operation === "preview") {
       const key = isTradeFeed(selectedStream.feed) ? "trades" : "records";
@@ -472,6 +617,9 @@ const apiGuide = (() => {
         ? "For rows with recovered set to true, received_ms records when the server fetched the historical trade."
         : feedInfo(selectedStream);
       $("#api-description").textContent += " The " + key + " array contains the preview. " + note;
+    }
+    if (operation === "list" && isBookFeed(selectedStream.feed)) {
+      $("#api-description").textContent += " Inspect book_freshness for stale_ms, idle_ms and UTC warning intervals with exclusive ends. If truncated, the totals still include all intervals. Missing metadata means freshness was not evaluated.";
     }
     if (operation === "list" && canRecover(selectedStream)) {
       const note = hasSequence(selectedStream)
@@ -487,21 +635,52 @@ const apiGuide = (() => {
       const row = pair();
       const after = control(row, "After ID (exclusive)", "after-id", "text");
       Object.assign(after, {inputMode: "numeric", spellcheck: false, autocomplete: "off"});
-      const limit = control(row, "Record limit (optional)", "limit", "number");
-      Object.assign(limit, {min: 1, max: 4000, placeholder: "1000"});
-      function build() {
-        const id = after.value.trim();
-        if (!/^(0|[1-9]\d{0,19})$/.test(id) || BigInt(id) > 18446744073709551615n) {
-          return setRequest(null, "Enter the last processed ID as an unsigned 64-bit integer.");
-        }
-        if (!limit.checkValidity()) return setRequest(null, "Choose a whole number from 1 to 4,000 or leave the limit blank.");
-        const params = new URLSearchParams({after_id: id});
-        if (limit.value) params.set("limit", limit.valueAsNumber);
-        setRequest({method, path: route + "?" + params});
+      const end = streaming
+        ? control(row, "Through ID (inclusive, optional)", "through-id", "text")
+        : control(row, "Record limit (optional)", "limit", "number");
+      let version, verification;
+      if (streaming) {
+        Object.assign(end, {inputMode: "numeric", spellcheck: false, autocomplete: "off"});
+        version = control(inputs, "Manifest version (optional)", "manifest-version", "text");
+        Object.assign(version, {placeholder: "manifest_version from Trade coverage", autocomplete: "off", spellcheck: false});
+        version.oninput = build;
+      } else {
+        Object.assign(end, {min: 1, max: 4000, placeholder: "1000"});
+        verification = control(inputs, "Replay verification", "verify");
+        verification.add(new Option("Full file on every page", "full"));
+        verification.add(new Option("Verified blocks after the first scan", "blocks"));
+        verification.onchange = build;
       }
-      after.oninput = limit.oninput = build;
+      function build() {
+        const validId = value => /^(0|[1-9]\d{0,19})$/.test(value) && BigInt(value) <= 18446744073709551615n;
+        const id = after.value.trim();
+        if (!validId(id)) return setRequest(null, "Enter the last processed ID as an unsigned 64-bit integer.");
+        const params = new URLSearchParams({after_id: id});
+        if (streaming) {
+          const through = end.value.trim();
+          const pin = version.value.trim();
+          if (through && (!validId(through) || BigInt(through) <= BigInt(id))) {
+            return setRequest(null, "Through ID must be an unsigned 64-bit integer greater than After ID.");
+          }
+          if (pin && !/^[0-9a-f]{32}$/.test(pin)) return setRequest(null, "Paste the 32 lowercase hexadecimal digits of manifest_version.");
+          if (through) params.set("through_id", through);
+          if (pin) params.set("manifest_version", pin);
+          return setRequest({method, path: route + "?" + params, filename: filename + "-after-" + id + ".ndjson"},
+            "Omit Through ID to read up to the last closed window. Compare X-Manifest-Version with your snapshot list.");
+        }
+        if (!end.checkValidity()) return setRequest(null, "Choose a whole number from 1 to 4,000 or leave the limit blank.");
+        if (end.value) params.set("limit", end.valueAsNumber);
+        const indexed = verification.value === "blocks";
+        if (indexed) params.set("verify", "blocks");
+        setRequest({method, path: route + "?" + params}, indexed
+          ? "Fast sequential pages. Changes outside the blocks read may go undetected until a full scan." : "");
+      }
+      after.oninput = end.oninput = build;
       build();
     } else if (operation === "live") {
+      const delivery = control(inputs, "Delivery", "delivery");
+      delivery.add(new Option("Written · after storage accepts the row", "written"));
+      delivery.add(new Option("Admitted · before storage, provisional", "admitted"));
       const row = pair();
       const after = control(row, "Resume cursor (optional)", "after", "text");
       Object.assign(after, {placeholder: "Start now", spellcheck: false, autocomplete: "off"});
@@ -509,6 +688,8 @@ const apiGuide = (() => {
       Object.assign(limit, {min: 1, max: 1000, placeholder: "Continuous"});
       function build() {
         const params = new URLSearchParams();
+        const early = delivery.value === "admitted";
+        if (early) params.set("delivery", "admitted");
         const cursor = after.value.trim();
         if (cursor) {
           if (!/^[0-9a-f]{32}:(0|[1-9]\d{0,19})$/.test(cursor) || BigInt(cursor.split(":")[1]) > 18446744073709551615n) {
@@ -519,26 +700,54 @@ const apiGuide = (() => {
         if (!limit.checkValidity()) return setRequest(null, "Choose a whole number from 1 to 1,000 or leave the limit blank.");
         if (limit.value) params.set("limit", limit.valueAsNumber);
         setRequest({method, path: route + (params.size ? "?" + params : ""), live: true},
+          (early ? "Admitted rows can include duplicates or late arrivals. Reconcile with sealed windows and resume in the same delivery mode. " : "") +
           "The preview stops after 10 events, 15 seconds or 256 KiB. In curl the limit counts only records. Leave it blank to stream until Ctrl+C.");
       }
+      delivery.onchange = () => { after.value = ""; build(); };
       after.oninput = limit.oninput = build;
       build();
     } else if (path.includes("{start_ms}")) {
-      windowField(route, filename, id, revision);
+      windowField(route, filename, selectedStream, revision);
     } else if (plan || operation === "list" || operation === "range") {
       const basis = plan ? null : control(inputs, "Filter windows by", "time-basis");
       if (basis) {
         basis.add(new Option("Receipt time", "received_ms"));
-        basis.add(new Option("Exchange source time", "source_ms"));
-        basis.onchange = build;
+        basis.add(new Option(selectedStream.feed === "kline" ? "Candle open time" : "Exchange source time", "source_ms"));
+        basis.onchange = filterChanged;
       }
       const row = pair();
       const from = control(row, "From (UTC, optional)", "from", "datetime-local");
       const to = control(row, "To (UTC, optional)", "to", "datetime-local");
       from.step = to.step = "0.001";
       if (plan) from.min = to.min = "2017-01-01T00:00";
+      let limit, after, version, order, summary;
+      if (operation === "list") {
+        const page = pair();
+        limit = control(page, "Windows per page (optional)", "limit", "number");
+        Object.assign(limit, {min: 1, max: 10000, value: "50", placeholder: "50"});
+        after = control(page, "After start (ms, optional)", "after-start", "number");
+        Object.assign(after, {min: 0, max: Number.MAX_SAFE_INTEGER, placeholder: "next_after_start_ms"});
+        limit.oninput = after.oninput = build;
+        if (session.cacheVersion) {
+          const options = pair();
+          order = control(options, "Window order", "order");
+          order.add(new Option("Oldest first", "asc"));
+          order.add(new Option("Newest first", "desc"));
+          order.onchange = filterChanged;
+          summary = control(options, "Window totals", "summary");
+          summary.add(new Option("Skip", "false"));
+          summary.add(new Option("All matching windows", "true"));
+          summary.onchange = build;
+        }
+      }
+      if (!plan || operation === "rangeCoverage") {
+        version = control(inputs, "Manifest version (optional)", "manifest-version", "text");
+        Object.assign(version, {placeholder: "manifest_version from the first page", autocomplete: "off", spellcheck: false});
+        version.oninput = build;
+      }
       function build() {
         const params = new URLSearchParams();
+        if (operation === "rangeCoverage") params.set("id", id);
         const bySource = basis?.value === "source_ms";
         if (bySource) params.set("time_basis", basis.value);
         for (const [input, name] of [[from, "from_ms"], [to, "to_ms"]]) {
@@ -550,6 +759,30 @@ const apiGuide = (() => {
           params.set(name, ms);
         }
         if (from.valueAsNumber >= to.valueAsNumber) return setRequest(null, "From must be earlier than To.");
+        if (operation === "archiveCheckStart") {
+          if (!params.size) return setRequest({method, path: route, body: {}}, "Leave both dates blank for the previous UTC day.");
+          if (params.size !== 2) return setRequest(null, "Enter both UTC bounds or leave both blank.");
+          const body = {from_ms: from.valueAsNumber, to_ms: to.valueAsNumber};
+          if (body.to_ms - body.from_ms > 86400000) return setRequest(null, "Choose at most 24 hours.");
+          const interval = selectedStream.interval_minutes * 60000;
+          if (body.to_ms > Math.floor(serverNow() / interval) * interval) {
+            return setRequest(null, "Select a period ending at or before the last closed window.");
+          }
+          return setRequest({method, path: route, body}, "From is inclusive and To is exclusive. The server needs matching closed windows and a published exchange archive.");
+        }
+        if (limit) {
+          if (!limit.validity.valid) return setRequest(null, "Choose a whole number from 1 to 10,000 or leave blank for 50.");
+          if (!after.validity.valid) return setRequest(null, "Use the previous page’s next_after_start_ms value or leave the cursor blank.");
+          if (order?.value === "desc") params.set("order", "desc");
+          if (summary?.value === "true") params.set("summary", "true");
+          params.set("limit", limit.value ? limit.valueAsNumber : 50);
+          if (after.value) params.set("after_start_ms", after.valueAsNumber);
+        }
+        if (version) {
+          const pin = version.value.trim();
+          if (pin && !/^[0-9a-f]{32}$/.test(pin)) return setRequest(null, "Paste the 32 lowercase hexadecimal digits of manifest_version.");
+          if (pin) params.set("manifest_version", pin);
+        }
         const path = route + (params.size ? "?" + params : "");
         if (plan) {
           if (to.valueAsNumber - from.valueAsNumber > 30 * 86400000) {
@@ -561,44 +794,69 @@ const apiGuide = (() => {
           "-" + (params.get("to_ms") || "latest") + ".ndjson.gz" : undefined;
         const note = bySource
           ? "Returns whole windows whose source times overlap the range, plus windows with incomplete or unknown coverage. Filter rows locally by " +
-            (isTradeFeed(selectedStream.feed) ? "trade_ms." : "source_ms and handle missing timestamps separately.")
+            (isTradeFeed(selectedStream.feed) ? "trade_ms." : selectedStream.feed === "kline" ? "open_ms." : "source_ms and handle missing timestamps separately.")
           : "Leave both dates blank for all retained windows. Overlapping windows are returned whole.";
-        setRequest({method, path, filename: file}, note + " The end is exclusive.");
+        setRequest({method, path, filename: file}, note + " The end is exclusive." +
+          (limit ? " Reuse manifest_version and the same filters. Copy next_after_start_ms into After start. If the list changes, HTTP 409 means restart from page one." : " Pin the version from the snapshot list. On HTTP 409, refresh the list before downloading."));
       }
-      from.oninput = to.oninput = build;
+      function filterChanged() {
+        if (after) after.value = "";
+        build();
+      }
+      from.oninput = to.oninput = filterChanged;
       build();
+    } else if (method === "DELETE") {
+      setMutation(route, selectedStream);
     } else {
       setRequest({method, path: route});
     }
   }
 
-  async function windowField(route, filename, id, revision) {
-    setRequest(null, "Looking up closed snapshots…");
+  function windowField(route, filename, stream, revision) {
     const field = control(inputs, "Closed window (UTC)", "window");
-    field.disabled = true;
-    inputs.append(button("Refresh windows", () => select(operation), "link"));
-    try {
-      const data = await request("/subscriptions/" + encodeURIComponent(id) + "/snapshots");
-      if (generation !== revision) return;
-      if (!data.snapshots.length) {
-        return setRequest(null, "No closed windows yet. Refresh windows after a window with records closes.");
+    const cursors = [];
+    let page = 0, version;
+    const newer = button("Newer", () => load(page - 1), "link");
+    const older = button("Older", () => load(page + 1), "link");
+    newer.hidden = older.hidden = true;
+    inputs.append(element("div", "row", newer, older, button("Refresh windows", () => select(operation), "link")));
+    async function load(index) {
+      setRequest(null, "Looking up closed snapshots…");
+      field.disabled = newer.disabled = older.disabled = true;
+      try {
+        const data = await request(snapshotPath(stream, {cursor: cursors[index], version}));
+        if (generation !== revision) return;
+        if (!data.snapshots.length) {
+          return setRequest(null, "No closed windows yet. Refresh windows after a window with records closes.");
+        }
+        if (session.cacheVersion) {
+          version = data.manifest_version;
+          page = index;
+          cursors[index + 1] = data.next_after_start_ms;
+          newer.hidden = older.hidden = !index && data.next_after_start_ms == null;
+          newer.disabled = !index;
+          older.disabled = data.next_after_start_ms == null;
+        } else {
+          data.snapshots.reverse();
+        }
+        field.replaceChildren(...data.snapshots.map(f => new Option(
+          (dailyKline(stream) ? stamp(f.start_ms).slice(0, 10) : stamp(f.start_ms) + " to " + stamp(f.end_ms)) + (f.partial ? " · Partial" : "") +
+          (f.recovered ? " · " + number(f.recovered) + " recovered" : ""), f.start_ms)));
+        field.disabled = false;
+        field.onchange = () => {
+          const {start_ms: start, end_ms: end, sha256, revision} = data.snapshots[field.selectedIndex];
+          const file = operation === "file" ? dailyKlineFilename(stream, start, end) ?? filename + "-" + start + ".ndjson.gz" : undefined;
+          const digest = file ? sha256 : revision;
+          const ifMatch = /^[0-9a-f]{64}$/.test(digest) ? digest : undefined;
+          setRequest({method: "GET", path: route.replace("{start_ms}", start), filename: file, ifMatch},
+            ifMatch ? "If-Match pins the " + (file ? "gzip SHA-256" : "preview revision") + ". Refresh windows on HTTP 412." : "");
+        };
+        field.onchange();
+      } catch (e) {
+        if (revision === generation) setRequest(null, e.status === 409 ? "Snapshots changed. Refresh windows to start over." : e.message);
       }
-      field.replaceChildren(...data.snapshots.reverse().map(f => new Option(
-        stamp(f.start_ms) + " to " + stamp(f.end_ms) + (f.partial ? " · Partial" : "") +
-        (f.recovered ? " · " + number(f.recovered) + " recovered" : ""), f.start_ms)));
-      field.disabled = false;
-      field.onchange = () => {
-        const start = field.value;
-        const file = operation === "file" ? filename + "-" + start + ".ndjson.gz" : undefined;
-        const digest = data.snapshots[field.selectedIndex].sha256;
-        const sha256 = file && /^[0-9a-f]{64}$/.test(digest) ? digest : undefined;
-        setRequest({method: "GET", path: route.replace("{start_ms}", start), filename: file, sha256},
-          sha256 ? "If-Match pins this download to the listed SHA-256. Refresh windows if the server returns HTTP 412." : "");
-      };
-      field.onchange();
-    } catch (e) {
-      if (revision === generation) setRequest(null, e.message);
     }
+    load(0);
   }
 
   async function copyText(value, success) {
@@ -678,33 +936,35 @@ const apiGuide = (() => {
     status.textContent = "Sending…";
     const start = performance.now();
     try {
-      const response = await apiResponse(current.path, "GET", undefined, false, controller.signal);
+      const response = await apiResponse(current.path, "GET", undefined, false, controller.signal, {ifMatch: current.ifMatch});
       if (controller.signal.aborted) return;
       if (live && response.ok) {
         await previewLive(response, controller);
         return;
       }
-      const body = await response.text();
+      const {text: body, truncated} = await apiPreviewText(response);
       if (controller.signal.aborted) return;
       const elapsed = Math.round(performance.now() - start);
       status.className = response.ok ? "sub live" : "sub failed";
       status.textContent = "HTTP " + response.status + " · " + elapsed + " ms";
-      raw = body;
+      raw = truncated ? "" : body;
+      if (truncated) status.textContent += " · Preview limited to 256 KiB. Use curl for the complete response.";
       // Copy the exact wire text. Avoid rounding large integers in the preview.
       let formatted = body;
-      if (body.length < 250000) {
+      if (!truncated && body.length < 250000) {
         try {
           const parsed = JSON.parse(body, (_, value) => {
             if (Number.isInteger(value) && !Number.isSafeInteger(value)) throw new RangeError();
             return value;
           });
-          formatted = JSON.stringify(parsed, null, 2);
+          const pretty = JSON.stringify(parsed, null, 2);
+          if (pretty.length <= 256 * 1024) formatted = pretty;
         } catch { /* Keep the original text for large integer IDs and plain text errors. */ }
       }
       output.textContent = formatted || "Empty response";
       output.hidden = false;
       output.scrollTop = 0;
-      copyResult.hidden = !body;
+      copyResult.hidden = !raw;
     } catch (e) {
       if (controller.signal.aborted) return;
       status.className = "sub failed";
@@ -737,7 +997,7 @@ const apiGuide = (() => {
   }
   function sync() {
     if (menuRole !== session.role) return open();
-    if (selectionKey && selectionKey !== streamKey()) select(operation);
+    if ((selectionKey && selectionKey !== streamKey()) || ["pause", "forget", "clear", "clearAll"].includes(operation)) select(operation);
   }
   return {open, sync, reset, cancel, copyText};
 })();

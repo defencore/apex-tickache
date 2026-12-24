@@ -8,6 +8,10 @@ Start with a [low-priority sequential export](../README.md#queue-historical-expo
 
 The kernel applies a single budget to all History processes in the worker subgroup, including any overlapping archive scans. The recorder keeps its own live streams, downloader, checksums, result file writes and HTTP transfers. Those operations still use Tickache's application limits. A worker block I/O cap only affects requests charged to the worker on the selected device. It cannot cap those parent writes, page cache hits or network traffic.
 
+The recorder checks multi-file exports in groups of up to three archives. It yields the execution slot between groups to eligible waiting work. The 30-second preflight budget includes host permit waits and excludes time given to another job. If a job fails with status 504, reduce the range or retry later.
+
+Public REST queries run in the recorder, outside the archive worker subgroup. Follow the [public History request limits](../README.md#download-historical-data) even when cgroup limits are enabled. Split MEXC Spot aggregate intervals at one hour. For Binance recent aggregates, follow `next_after_id` only after committing the returned rows. Check `id_gap` separately from the page limit. A full Bybit page can omit fills at its first millisecond, even with a matching lower bound.
+
 The adaptive governor still backs off under pressure. With this profile it measures any service-wide CPU and memory quotas at the shared parent. A unit-wide `CPUQuota=` or `MemoryMax=` applies to both groups together. Leave enough headroom for live streams, journals, the downloader, page cache and the OS.
 
 | Setting | Profile value | Effect |
@@ -79,13 +83,17 @@ Compare those counters with the queue using **API → History → Export queue**
 
 ```sh
 tickache_read "$API/history/jobs" | jq '{
+  server_ms,
   limits: (.limits | {pressure, effective_cpu_percent, effective_download_bps,
                       output_bps, used_bytes, scratch_bytes}),
-  jobs: [.jobs[] | {id, state, converted, reused_periods, checkpoint_files, error}]
+  jobs: [.jobs[] | {id, state, converted, reused_periods, checkpoint_files,
+                    effective_to_ms, checkpoint_next_ms, error}]
 }'
 ```
 
 The queue reports application targets. The kernel caps remain in force when those targets change. At `critical` pressure the service holds new input and conversion automatically. A job may still say `running`. Wait for pressure to fall. Only a manually paused job needs **Resume**.
+
+For Kline exports, compare `checkpoint_next_ms` with `effective_to_ms` to track the remaining range. Identical requests can share a waiting job before it selects its closing boundary. Once selected, that boundary survives retries and restarts, even if a missing or damaged file forces the download to start over. Submit a new request after rollover to include a newly closed candle. Use the recorder's `server_ms` as the UTC time reference.
 
 If startup fails, inspect `journalctl -u apex-tickache.service -b`. To roll back, move the drop-in outside the unit's drop-in directory, clear the cgroup, memory and device settings from the environment file, reload systemd and restart the unit. The separate worker process can remain enabled without kernel caps.
 

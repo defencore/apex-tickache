@@ -44,7 +44,12 @@ impl Case<'_> {
                 (Liquidations, _) => 4 * 60,
                 _ => 30,
             };
-            return Ok(("BTCUSDT", end - minutes * 60_000, Some(end)));
+            let symbol = match (self.exchange, self.market) {
+                ("hyperliquid", "spot") => "HYPEUSDC",
+                ("hyperliquid", _) => "BTCUSD",
+                _ => "BTCUSDT",
+            };
+            return Ok((symbol, end - minutes * 60_000, Some(end)));
         }
         ensure!(self.source == "archive", "No test for this source");
         let day = "2025-05-05T00:00:00Z";
@@ -100,6 +105,7 @@ impl Case<'_> {
                         "binance" | "bybit",
                         Feed::OrderBook | Feed::OrderBookL2 | Feed::BookTicker,
                     ) => matches!(o.id, TradeId::Numeric(_)),
+                    (_, Feed::Kline) => o.id.number() == o.source_ms,
                     ("gate", Feed::OrderBook | Feed::BookTicker) => {
                         matches!(o.id, TradeId::Absent | TradeId::Text(_))
                     }
@@ -113,6 +119,21 @@ impl Case<'_> {
                     | MarketData::Liquidations { quantity_unit, .. }
                     | MarketData::OpenInterest { quantity_unit, .. } => {
                         ensure!(quantity_unit == unit, "Wrong observation unit")
+                    }
+                    MarketData::Kline {
+                        interval,
+                        open_ms,
+                        close_ms,
+                        closed,
+                        ..
+                    } => {
+                        ensure!(
+                            interval == "1m"
+                                && *closed
+                                && close_ms - open_ms == 59_999
+                                && o.source_ms == Some(*open_ms),
+                            "Expected a closed one-minute candle"
+                        );
                     }
                     MarketData::MarkPrice { .. }
                         if self.exchange != "gate" || self.source != "archive" =>
@@ -232,6 +253,8 @@ async fn verify(client: &Client, case: &Case<'_>, feed: &str) -> Result<usize> {
     let mut count = 0;
     let mut first = None;
     let mut last = 0;
+    let mut last_trade_id = None;
+    let mut earlier_stamps = 0;
     for line in BufReader::new(MultiGzDecoder::new(bytes.as_ref())).lines() {
         let raw: Value = serde_json::from_str(&line?)?;
         let row: Record = serde_json::from_value(raw.clone())?;
@@ -250,15 +273,57 @@ async fn verify(client: &Client, case: &Case<'_>, feed: &str) -> Result<usize> {
             (earliest..=finished).contains(&row.received_ms()),
             "Incorrect retrieval time"
         );
-        ensure!(
-            case.source == "archive" || stamp >= last,
-            "Unordered REST records"
-        );
+        if case.source == "archive" {
+            // Native archive order can differ from timestamp order. Do not
+            // sort away sequence errors or infer an order from opaque keys.
+            earlier_stamps += usize::from(stamp < last);
+            if case.exchange == "binance" && case.feed.is_trade() {
+                let id = row.id().number().context("Missing Binance archive ID")?;
+                ensure!(
+                    last_trade_id.is_none_or(|prev| id > prev),
+                    "Binance archive IDs regressed or repeated at row {}",
+                    count + 1
+                );
+                last_trade_id = Some(id);
+            }
+        } else {
+            ensure!(
+                stamp > last || (stamp == last && case.feed != Feed::Kline),
+                "Unordered REST records"
+            );
+        }
         first.get_or_insert(stamp);
         last = stamp;
         count += 1;
     }
+    if earlier_stamps > 0 {
+        println!(
+            "{} {} {feed} archive had {earlier_stamps} backward source timestamps in {count} records",
+            case.exchange, case.market
+        );
+    }
     let first = first.context("No rows returned")?;
+    let coverage = parts.headers.get("x-history-coverage");
+    if case.source != "archive" && case.feed != Feed::Kline {
+        ensure!(
+            matches!(
+                coverage.and_then(|h| h.to_str().ok()),
+                Some("partial" | "unverified")
+            ),
+            "Missing REST coverage status"
+        );
+    } else {
+        ensure!(coverage.is_none(), "Unexpected REST coverage status");
+    }
+    if case.feed == Feed::Kline {
+        let missing = parts
+            .headers
+            .get("x-history-missing")
+            .context("Missing candle coverage")?
+            .to_str()?
+            .parse::<usize>()?;
+        ensure!(count + missing == 30, "Kline coverage mismatch");
+    }
     if case.source != "archive" {
         for (name, expected) in [
             ("x-history-rows", count as u64),
@@ -280,18 +345,62 @@ async fn verify(client: &Client, case: &Case<'_>, feed: &str) -> Result<usize> {
 #[tokio::test]
 #[ignore = "Downloads real historical data for every public source across all exchanges"]
 async fn live_history_matrix() -> Result<()> {
+    matrix(Matrix::All).await
+}
+
+#[tokio::test]
+#[ignore = "Downloads confirmed native candles for every market, without fetching archive files"]
+async fn live_kline_history_matrix() -> Result<()> {
+    matrix(Matrix::Candles).await
+}
+
+#[tokio::test]
+#[ignore = "Checks live public REST exports and their coverage headers across all venues"]
+async fn live_public_page_matrix() -> Result<()> {
+    matrix(Matrix::PublicPages).await
+}
+
+enum Matrix {
+    All,
+    Candles,
+    PublicPages,
+}
+
+async fn matrix(scope: Matrix) -> Result<()> {
+    // Recheck specific failures without downloading every archive again.
+    // Validate the entire catalog even on a targeted run.
+    let mut requested = HashSet::new();
+    if matches!(scope, Matrix::All)
+        && let Some(cases) = std::env::var_os("TICKACHE_HISTORY_CASES")
+    {
+        let cases = cases.to_str().context("Invalid History case list")?;
+        for case in cases.split(',').map(str::trim) {
+            ensure!(
+                case.split('/').count() == 4 && requested.insert(case.to_owned()),
+                "Expected distinct exchange/market/source/feed cases, got {case:?}"
+            );
+        }
+        println!("Targeted History recheck of {} options", requested.len());
+    }
+    let targeted = !requested.is_empty();
     let dir = tempdir()?;
     let client = Client::open(dir.path()).await;
     let catalog = client.get("/history/sources").await;
     let mut seen = HashSet::new();
     let mut failures = Vec::new();
     let mut rows = 0;
+    let mut checked = 0;
     for venue in catalog["sources"].as_array().context("Missing sources")? {
         let exchange = venue["exchange"].as_str().context("Missing exchange")?;
         let market = venue["market"].as_str().context("Missing market")?;
         for option in venue["options"].as_array().context("Missing options")? {
             let source = option["source"].as_str().context("Missing source")?;
             let feed = option["feed"].as_str().context("Missing feed")?;
+            match scope {
+                Matrix::Candles if feed != "kline" => continue,
+                Matrix::PublicPages if feed == "kline" || source == "archive" => continue,
+                _ => {}
+            }
             let case = Case {
                 exchange,
                 market,
@@ -306,6 +415,10 @@ async fn live_history_matrix() -> Result<()> {
                 option["schema_version"] == if case.feed.is_trade() { 1 } else { 2 },
                 "Wrong schema version"
             );
+            if targeted && !requested.remove(&format!("{exchange}/{market}/{source}/{feed}")) {
+                continue;
+            }
+            checked += 1;
             let result =
                 tokio::time::timeout(Duration::from_secs(180), verify(&client, &case, feed)).await;
             match result {
@@ -320,15 +433,21 @@ async fn live_history_matrix() -> Result<()> {
     let subs = client.get("/subscriptions").await;
     client.close().await;
     println!(
-        "{} / {} options, {rows} records",
-        seen.len() - failures.len(),
-        seen.len()
+        "{} / {checked} options, {rows} records ({} in scope)",
+        checked - failures.len(),
+        seen.len(),
     );
+    ensure!(requested.is_empty(), "Unknown History cases: {requested:?}");
     ensure!(
         subs["subscriptions"] == serde_json::json!([]),
         "Unexpected subscription"
     );
-    for (source, minimum) in [("archive", 43), ("recent", 23), ("samples", 19)] {
+    let minimums: &[(&str, usize)] = match scope {
+        Matrix::Candles => &[("samples", 20)],
+        Matrix::PublicPages => &[("recent", 23), ("samples", 19)],
+        Matrix::All => &[("archive", 43), ("recent", 23), ("samples", 39)],
+    };
+    for &(source, minimum) in minimums {
         let count = seen.iter().filter(|s| s.2 == source).count();
         ensure!(
             count >= minimum,

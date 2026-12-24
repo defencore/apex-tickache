@@ -36,6 +36,7 @@ struct Side {
     scratch: Vec<Level>,
     // Every price is indexed or the whole side uses exact decimal comparisons.
     ticks: Vec<u64>,
+    merged_ticks: Vec<u64>,
     // Recycled only for small batches. Dense snapshots can be much larger.
     batch: Vec<u64>,
     // A finite REST seed leaves prices beyond its last level unknown.
@@ -47,7 +48,14 @@ struct Frame {
     capacity: usize,
     finite_seed: bool,
     snapshot: bool,
-    emit_snapshot: bool,
+    output: Output,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Output {
+    Snapshot,
+    Delta,
+    StateOnly,
 }
 
 impl Depth {
@@ -73,6 +81,45 @@ impl Depth {
         side.levels.get(index).map(|level| level[0].as_str())
     }
 
+    // A short but complete REST side has no unknown edge. Refresh only
+    // sides that can actually run out of verified price levels.
+    fn known_depth(&self) -> usize {
+        [&self.bids, &self.asks]
+            .into_iter()
+            .filter(|side| side.edge.is_some())
+            .map(|side| side.levels.len())
+            .min()
+            .unwrap_or(self.capacity)
+    }
+
+    pub(crate) fn needs_refill(&self) -> bool {
+        self.synced && self.finite_seed && self.known_depth() <= (self.capacity + self.depth) / 2
+    }
+
+    // The caller has joined a second seed to exactly the same exchange ID.
+    // Replace hidden levels only if every published price and size agrees.
+    pub(crate) fn refill(&mut self, bids: Vec<Level>, asks: Vec<Level>) -> Result<bool> {
+        ensure!(
+            self.synced && self.finite_seed,
+            "No live finite book to refresh"
+        );
+        let mut candidate = Self::with_reserve(self.depth as u16, self.capacity, true);
+        candidate.advance(true, bids, asks, None)?;
+        let same = |side: &Side, next: &Side| {
+            side.levels[..side.levels.len().min(self.depth)]
+                == next.levels[..next.levels.len().min(self.depth)]
+        };
+        ensure!(
+            same(&self.bids, &candidate.bids) && same(&self.asks, &candidate.asks),
+            "Refreshed depth does not match the visible book"
+        );
+        if candidate.known_depth() <= self.known_depth() {
+            return Ok(false);
+        }
+        *self = candidate;
+        Ok(true)
+    }
+
     pub(crate) fn apply(
         &mut self,
         snapshot: bool,
@@ -81,6 +128,35 @@ impl Depth {
         checksum: Option<i32>,
         emit_snapshot: bool,
     ) -> Result<Change> {
+        let output = if emit_snapshot {
+            Output::Snapshot
+        } else {
+            Output::Delta
+        };
+        self.project(snapshot, bids, asks, checksum, output)
+            .map(|change| change.expect("visible depth projection"))
+    }
+
+    /// Advance a validated source book without materializing an output row.
+    pub(crate) fn advance(
+        &mut self,
+        snapshot: bool,
+        bids: Vec<Level>,
+        asks: Vec<Level>,
+        checksum: Option<i32>,
+    ) -> Result<()> {
+        self.project(snapshot, bids, asks, checksum, Output::StateOnly)
+            .map(drop)
+    }
+
+    fn project(
+        &mut self,
+        snapshot: bool,
+        bids: Vec<Level>,
+        asks: Vec<Level>,
+        checksum: Option<i32>,
+        output: Output,
+    ) -> Result<Option<Change>> {
         ensure!(
             self.depth > 0 && self.depth <= self.capacity,
             "Invalid depth"
@@ -94,24 +170,27 @@ impl Depth {
             capacity: self.capacity,
             finite_seed: self.finite_seed,
             snapshot,
-            emit_snapshot,
+            output,
         };
         let bids = self.bids.update(bids, &frame, true)?;
         let asks = self.asks.update(asks, &frame, false)?;
         if let Some(expected) = checksum {
             ensure!(self.checksum() == expected, BookFault::Checksum);
         }
+        self.synced = true;
+        if output == Output::StateOnly {
+            return Ok(None);
+        }
         let [best_bid, best_bid_qty] = self.bids.levels[0].clone();
         let [best_ask, best_ask_qty] = self.asks.levels[0].clone();
-        self.synced = true;
-        Ok(Change {
+        Ok(Some(Change {
             bids,
             asks,
             best_bid,
             best_ask,
             best_bid_qty,
             best_ask_qty,
-        })
+        }))
     }
 
     // Use the exact decimal formatting supplied by the venue, including
@@ -294,7 +373,7 @@ impl Side {
 
     fn update(&mut self, mut input: Vec<Level>, frame: &Frame, bids: bool) -> Result<Vec<Level>> {
         self.prepare(&mut input, frame, bids)?;
-        let delta = if frame.snapshot && frame.emit_snapshot {
+        let delta = if frame.snapshot && frame.output != Output::Delta {
             input.retain(|[_, q]| !zero(q));
             self.levels = input;
             self.trim(frame);
@@ -312,21 +391,23 @@ impl Side {
             // Larger changes use the linear merge, even for deep books.
             self.patch(input, frame, bids)
         } else {
-            let delta = self.merge(input, frame, |a, b| price_order(b, bids)(a));
-            if frame.snapshot {
-                // A stream of independent snapshots never needs a search index.
-                self.ticks.clear();
-            } else {
+            let delta = self.merge(input, frame, bids);
+            if !frame.snapshot && self.ticks.is_empty() {
                 self.reindex(frame.capacity);
             }
             delta
         };
         debug_assert!(self.ticks.is_empty() || self.ticks.len() == self.levels.len());
-        ensure!(
-            !self.levels.is_empty() && (self.edge.is_none() || self.levels.len() >= frame.depth),
-            BookFault::Sequence
-        );
-        if frame.emit_snapshot {
+        if self.levels.is_empty() || (self.edge.is_some() && self.levels.len() < frame.depth) {
+            return Err(anyhow::Error::new(BookFault::Sequence).context(format!(
+                "{} depth exhausted (known={}, requested={}, limited={})",
+                if bids { "Bid" } else { "Ask" },
+                self.levels.len(),
+                frame.depth,
+                self.edge.is_some()
+            )));
+        }
+        if frame.output == Output::Snapshot {
             return Ok(self.levels[..self.levels.len().min(frame.depth)].to_vec());
         }
         Ok(delta)
@@ -337,7 +418,11 @@ impl Side {
     // levels crossing the visible boundary join the outgoing price changes.
     fn patch(&mut self, input: Vec<Level>, frame: &Frame, bids: bool) -> Vec<Level> {
         let mut delta = Vec::new();
-        let visible = if frame.emit_snapshot { 0 } else { frame.depth };
+        let visible = if frame.output != Output::Delta {
+            0
+        } else {
+            frame.depth
+        };
         let mut old = 0;
         let mut next = 0;
         let unchanged = |run: &[Level], old: usize, next: usize, delta: &mut Vec<Level>| {
@@ -390,9 +475,11 @@ impl Side {
                     if !self.ticks.is_empty() {
                         self.ticks.remove(next);
                     }
-                    let [p, _] = self.levels.remove(next);
+                    let [p, mut q] = self.levels.remove(next);
                     if was_visible {
-                        delta.push([p, "0".into()]);
+                        q.clear();
+                        q.push('0');
+                        delta.push([p, q]);
                     }
                 }
                 continue;
@@ -445,55 +532,85 @@ impl Side {
 
     // Merge in price order, reusing both vectors and moving unchanged strings
     // without allocating. The old and new rank determine the projected delta.
-    fn merge(
-        &mut self,
-        input: Vec<Level>,
-        frame: &Frame,
-        cmp: impl Fn(&str, &str) -> Ordering,
-    ) -> Vec<Level> {
+    fn merge(&mut self, input: Vec<Level>, frame: &Frame, bids: bool) -> Vec<Level> {
+        // On a dense ordered patch both sides already have exact integer
+        // keys. Merge the keys alongside the levels instead of parsing the
+        // entire retained book again. One unrepresentable price disables
+        // the fast path for the whole merge.
+        let indexed = !frame.snapshot && !self.ticks.is_empty() && self.batch.len() == input.len();
+        if indexed {
+            self.merged_ticks.clear();
+            self.merged_ticks
+                .reserve_exact(frame.capacity + (frame.capacity / 4).min(MAX_PATCH));
+        }
         std::mem::swap(&mut self.levels, &mut self.scratch);
         let mut old = self.scratch.drain(..).enumerate().peekable();
-        let mut updates = input.into_iter().peekable();
+        let mut updates = input.into_iter().enumerate().peekable();
         let next = &mut self.levels;
         let mut delta = Vec::new();
         let mut truncated = false;
         loop {
             let order = match (old.peek(), updates.peek()) {
-                (Some((_, a)), Some(b)) => cmp(&a[0], &b[0]),
+                (Some((i, _)), Some((j, _))) if indexed => {
+                    let order = self.ticks[*i].cmp(&self.batch[*j]);
+                    if bids { order.reverse() } else { order }
+                }
+                (Some((_, a)), Some((_, b))) => price_order(&b[0], bids)(&a[0]),
                 (Some(_), None) => Ordering::Less,
                 (None, Some(_)) => Ordering::Greater,
                 (None, None) => break,
             };
             let prior = if order.is_gt() { None } else { old.next() };
             let was_visible = prior.as_ref().is_some_and(|(rank, _)| *rank < frame.depth);
-            let prior = prior.map(|(_, level)| level);
             let update = if order.is_lt() { None } else { updates.next() };
             let removed = match &update {
-                Some([_, q]) => zero(q),
+                Some((_, [_, q])) => zero(q),
                 None => frame.snapshot,
             };
-            let visible = !removed && next.len() < frame.depth;
-            if !frame.emit_snapshot
+            if removed {
+                if frame.output == Output::Delta
+                    && was_visible
+                    && let Some((_, [price, mut size])) = prior
+                {
+                    size.clear();
+                    size.push('0');
+                    delta.push([price, size]);
+                }
+                continue;
+            }
+            let visible = next.len() < frame.depth;
+            if frame.output == Output::Delta
                 && was_visible
                 && !visible
-                && let Some([p, _]) = &prior
+                && let Some((_, [p, _])) = &prior
             {
                 delta.push([p.clone(), "0".into()]);
-            }
-            if removed {
-                continue;
             }
             if next.len() == frame.capacity {
                 truncated = true;
                 continue;
             }
-            let changed = update.is_some() && update != prior;
-            if let Some(level) = update.or(prior) {
-                if visible && !frame.emit_snapshot && (!was_visible || changed) {
+            let changed = update.as_ref().is_some_and(|(_, level)| {
+                prior.as_ref().is_none_or(|(_, previous)| previous != level)
+            });
+            if let Some((index, level)) = update.or(prior) {
+                if indexed {
+                    self.merged_ticks.push(if order.is_lt() {
+                        self.ticks[index]
+                    } else {
+                        self.batch[index]
+                    });
+                }
+                if visible && frame.output == Output::Delta && (!was_visible || changed) {
                     delta.push(level.clone());
                 }
                 next.push(level);
             }
+        }
+        if indexed {
+            std::mem::swap(&mut self.ticks, &mut self.merged_ticks);
+        } else {
+            self.ticks.clear();
         }
         if truncated && frame.finite_seed {
             self.edge = Some(next[frame.capacity - 1][0].clone());
@@ -521,6 +638,25 @@ mod tests {
             .find(|g| g["config"]["feed"] == "order_book" && g["config"]["market"] == "spot")
             .unwrap();
         serde_json::from_value(books["records"].clone()).unwrap()
+    }
+
+    #[test]
+    fn refill_requires_matching_visible_levels_and_a_deeper_reserve() -> Result<()> {
+        let [first, second] = spot();
+        let mut book = Depth::new(3, 5);
+        book.apply(true, first.bids.clone(), first.asks.clone(), None, true)?;
+        assert!(!book.needs_refill());
+        assert!(!book.refill(first.bids.clone(), first.asks.clone())?);
+        book.bids.levels.truncate(3);
+        book.bids.ticks.truncate(3);
+        assert!(book.needs_refill());
+        assert!(book.refill(second.bids, second.asks).is_err());
+        assert_eq!(book.bids.levels, first.bids[..3]);
+        assert!(book.synced && book.needs_refill());
+        assert!(book.refill(first.bids, first.asks)?);
+        assert!(!book.needs_refill());
+        assert_eq!(book.known_depth(), 5);
+        Ok(())
     }
 
     #[test]
@@ -584,6 +720,24 @@ mod tests {
     }
 
     #[test]
+    fn archive_state_only_replay_matches_materialized_book() -> Result<()> {
+        let [one, two] = spot();
+        let mut emitted = Depth::new(4, 5);
+        let mut skipped = Depth::new(4, 5);
+        for (snapshot, row) in [(true, one), (false, two)] {
+            emitted.apply(snapshot, row.bids.clone(), row.asks.clone(), None, snapshot)?;
+            skipped.advance(snapshot, row.bids, row.asks, Some(emitted.checksum()))?;
+            assert_eq!(emitted.bids.levels, skipped.bids.levels);
+            assert_eq!(emitted.asks.levels, skipped.asks.levels);
+        }
+        let next = skipped.apply(false, vec![], vec![], None, true)?;
+        let expected = emitted.apply(false, vec![], vec![], None, true)?;
+        assert_eq!(next.bids, expected.bids);
+        assert_eq!(next.asks, expected.asks);
+        Ok(())
+    }
+
+    #[test]
     fn sparse_insertion_tightens_the_finite_seed_boundary() -> Result<()> {
         let [other, seed] = spot();
         let mut side = Side::default();
@@ -592,11 +746,11 @@ mod tests {
             capacity: seed.bids.len(),
             finite_seed: true,
             snapshot: true,
-            emit_snapshot: true,
+            output: Output::Snapshot,
         };
         side.update(seed.bids.clone(), &frame, true)?;
         frame.snapshot = false;
-        frame.emit_snapshot = false;
+        frame.output = Output::Delta;
         // The fourth bid in the other capture falls between the last two
         // seed prices. It pushes the old tail beyond the known range.
         let insert = other.bids[3].clone();
@@ -605,8 +759,7 @@ mod tests {
             edge: side.edge.clone(),
             ..Side::default()
         };
-        let expected =
-            reference.merge(vec![insert.clone()], &frame, |a, b| price(b).cmp(&price(a)));
+        let expected = reference.merge(vec![insert.clone()], &frame, true);
         assert_eq!(side.update(vec![insert], &frame, true)?, expected);
         assert_eq!(side.levels, reference.levels);
         assert_eq!(side.edge.as_ref(), Some(&seed.bids[3][0]));
@@ -673,7 +826,7 @@ mod tests {
                     capacity: initial.len(),
                     finite_seed: false,
                     snapshot: false,
-                    emit_snapshot: false,
+                    output: Output::Delta,
                 };
                 let mut sparse = Side {
                     levels: initial.clone(),
@@ -683,10 +836,24 @@ mod tests {
                     levels: initial.clone(),
                     ..Side::default()
                 };
-                let reference = dense.merge(updates.clone(), &frame, |a, b| {
-                    let order = price(a).cmp(&price(b));
-                    if bids { order.reverse() } else { order }
-                });
+                let reference = dense.merge(updates.clone(), &frame, bids);
+                let mut indexed = Side {
+                    levels: initial.clone(),
+                    ..Side::default()
+                };
+                indexed.reindex(frame.capacity);
+                let mut ordered = updates.clone();
+                indexed.prepare(&mut ordered, &frame, bids)?;
+                assert_eq!(indexed.batch.len(), ordered.len());
+                assert_eq!(indexed.merge(ordered, &frame, bids), reference);
+                assert_eq!(indexed.levels, expected);
+                assert_eq!(
+                    indexed.ticks,
+                    expected
+                        .iter()
+                        .map(|[p, _]| price_ticks(p))
+                        .collect::<Vec<_>>()
+                );
                 assert_eq!(sparse.patch(updates.clone(), &frame, bids), reference);
                 assert_eq!(sparse.levels, expected);
                 // Exchange decimal formatting can differ between frames.

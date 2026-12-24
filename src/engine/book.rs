@@ -1,12 +1,13 @@
 //! One book per subscription. Only validated projections cross the writer queue.
 //! A reconnect invalidates the entire local book, even if IDs appear adjacent.
 use super::depth::Depth;
-use crate::model::{
-    BookKind, BookReason, MarketData, Observation, Subscription, books::Mode, price,
-};
+use crate::model::{BookKind, BookReason, MarketData, Observation, Subscription, books::Mode};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 #[derive(Debug)]
 pub(crate) enum BookFault {
@@ -26,15 +27,40 @@ impl std::error::Error for BookFault {}
 #[derive(Default)]
 pub(super) struct SyncStats {
     synced: AtomicBool,
+    queued: AtomicU64,
+    written: AtomicU64,
+    retired: AtomicU64,
     resyncs: AtomicU64,
+    refills: AtomicU64,
     sequence_gaps: AtomicU64,
     checksum_errors: AtomicU64,
     pub request_checkpoint: AtomicBool,
 }
 
+pub(super) struct Publication<'a> {
+    stats: &'a SyncStats,
+    sequence: u64,
+}
+
+impl Publication<'_> {
+    pub fn can_seed(&self) -> bool {
+        self.sequence > self.stats.retired.load(Acquire)
+    }
+}
+
+impl Drop for Publication<'_> {
+    fn drop(&mut self) {
+        self.stats.written.store(self.sequence, Release);
+    }
+}
+
 impl SyncStats {
     pub fn invalidate(&self, fault: Option<&BookFault>) {
-        self.synced.store(false, Relaxed);
+        // Retire the entire old FIFO prefix, including any row blocked on
+        // disk. This remains valid if the interrupt send is cancelled or
+        // several connections fail before the writer catches up.
+        self.retired.store(self.queued.load(Relaxed), Release);
+        self.synced.store(false, Release);
         match fault {
             Some(BookFault::Sequence) => self.sequence_gaps.fetch_add(1, Relaxed),
             Some(BookFault::Checksum) => self.checksum_errors.fetch_add(1, Relaxed),
@@ -46,11 +72,34 @@ impl SyncStats {
         if gap {
             self.resyncs.fetch_add(1, Relaxed);
         }
-        self.synced.store(true, Relaxed);
+        self.synced.store(true, Release);
+    }
+
+    // A producer may have resynchronized while the writer still holds
+    // frames from the previous connection. Never seed a new written
+    // reader from that older book. Admitted delivery has its own ring.
+    pub fn enqueued(&self) {
+        self.queued.fetch_add(1, Relaxed);
+    }
+
+    // One writer handles these rows in exactly the enqueue order.
+    pub fn writing(&self) -> Publication<'_> {
+        Publication {
+            stats: self,
+            sequence: self.written.load(Relaxed) + 1,
+        }
+    }
+
+    pub fn can_replay(&self, written: bool) -> bool {
+        self.synced() && (!written || self.written.load(Acquire) == self.queued.load(Relaxed))
+    }
+
+    pub fn refilled(&self) {
+        self.refills.fetch_add(1, Relaxed);
     }
 
     pub fn synced(&self) -> bool {
-        self.synced.load(Relaxed)
+        self.synced.load(Acquire)
     }
 
     pub fn report(&self, state: &str) -> Value {
@@ -62,6 +111,7 @@ impl SyncStats {
         json!({
             "sync_state":sync_state,
             "resync_count":self.resyncs.load(Relaxed),
+            "reserve_refills":self.refills.load(Relaxed),
             "sequence_gaps":self.sequence_gaps.load(Relaxed),
             "checksum_errors":self.checksum_errors.load(Relaxed),
         })
@@ -81,7 +131,7 @@ impl Book {
     pub fn new(config: &Subscription, prior: bool) -> Self {
         let depth = config.depth.expect("normalized L2 subscription");
         let capacity = match config.exchange.as_str() {
-            "binance" | "mexc" => 1000,
+            "binance" | "mexc" => crate::model::books::REST_SEED_DEPTH,
             "hyperliquid" => 20,
             "bitget" if depth == 200 => 1000,
             "gate" => 400,
@@ -108,6 +158,10 @@ impl Book {
     pub(crate) fn book_price(&self, bid: bool, index: usize) -> Option<&str> {
         self.last_full?;
         self.levels.book_price(bid, index)
+    }
+
+    pub(super) fn live_depth(&mut self) -> Option<&mut Depth> {
+        self.last_full.map(|_| &mut self.levels)
     }
 
     pub fn disconnected(&mut self) {
@@ -197,7 +251,8 @@ pub(super) fn ticker(row: &mut Observation) -> Result<()> {
     if matches!(row.data, MarketData::BookTicker { .. }) {
         return Ok(());
     }
-    row.validate(crate::model::Feed::OrderBook)?;
+    row.validate_source(crate::model::Feed::OrderBook)?;
+    row.sort_snapshot()?;
     let MarketData::OrderBook {
         bids,
         asks,
@@ -208,11 +263,11 @@ pub(super) fn ticker(row: &mut Observation) -> Result<()> {
     };
     let [best_bid, best_bid_qty] = std::mem::take(bids)
         .into_iter()
-        .max_by(|a, b| price(&a[0]).cmp(&price(&b[0])))
+        .next()
         .context("Missing bid")?;
     let [best_ask, best_ask_qty] = std::mem::take(asks)
         .into_iter()
-        .min_by(|a, b| price(&a[0]).cmp(&price(&b[0])))
+        .next()
         .context("Missing ask")?;
     row.data = MarketData::BookTicker {
         best_bid,
@@ -243,6 +298,86 @@ mod tests {
             cfg.normalized().unwrap(),
             serde_json::from_value(sample["records"].clone()).unwrap(),
         )
+    }
+
+    #[test]
+    fn reversed_snapshots_retain_source_warning_and_publish_best_first() -> Result<()> {
+        use crate::metrics::quality::BookCheck;
+        let (_, mut rows) = captured();
+        let mut row = rows.remove(0);
+        let expected = serde_json::to_value(&row)?;
+        let MarketData::OrderBook { bids, asks, .. } = &mut row.data else {
+            unreachable!()
+        };
+        bids.reverse();
+        asks.reverse();
+        row.validate_source(Feed::OrderBook)?;
+        assert!(row.validate(Feed::OrderBook).is_err());
+        let quality = BookCheck::inspect(&row.data);
+        let mut quote = row.clone();
+        ticker(&mut quote)?;
+        row.sort_snapshot()?;
+        row.validate(Feed::OrderBook)?;
+        assert_eq!(serde_json::to_value(&row)?, expected);
+        assert!(quality.unordered());
+        assert!(!BookCheck::inspect(&row.data).unordered());
+        let MarketData::OrderBook { bids, asks, .. } = row.data else {
+            unreachable!()
+        };
+        let MarketData::BookTicker {
+            best_bid, best_ask, ..
+        } = quote.data
+        else {
+            unreachable!()
+        };
+        assert_eq!(best_bid, bids[0][0]);
+        assert_eq!(best_ask, asks[0][0]);
+        Ok(())
+    }
+
+    #[test]
+    fn differently_scaled_duplicate_levels_are_ambiguous() -> Result<()> {
+        let (_, mut rows) = captured();
+        let mut row = rows.remove(0);
+        let MarketData::OrderBook { bids, .. } = &mut row.data else {
+            unreachable!()
+        };
+        let [mut price, qty] = bids[0].clone();
+        if !price.contains('.') {
+            price.push('.');
+        }
+        price.push('0');
+        bids.push([price, qty]);
+        row.validate_source(Feed::OrderBook)?;
+        assert!(row.validate(Feed::OrderBook).is_err());
+        assert!(row.sort_snapshot().is_err());
+        assert!(ticker(&mut row).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_reconnecting_writer_must_catch_up_before_book_replay() {
+        let stats = SyncStats::default();
+        assert!(!stats.can_replay(false));
+        stats.accepted(false);
+        stats.enqueued();
+        stats.enqueued();
+        stats.invalidate(Some(&BookFault::Sequence));
+        assert!(!stats.can_replay(false));
+        // Another connection can fail while the writer still has both
+        // previous generations in its FIFO, even if a marker was cancelled.
+        stats.enqueued();
+        stats.accepted(true);
+        stats.invalidate(None);
+        stats.enqueued();
+        stats.accepted(true);
+        assert!(stats.can_replay(false));
+        for _ in 0..3 {
+            assert!(!stats.can_replay(true));
+            assert!(!stats.writing().can_seed());
+        }
+        assert!(stats.writing().can_seed());
+        assert!(stats.can_replay(true));
     }
 
     #[test]

@@ -7,10 +7,14 @@ use crate::{
 use anyhow::{Result, bail};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, RwLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 use tokio::{sync::broadcast, task::AbortHandle};
+use tokio_util::sync::CancellationToken;
 
 // Only decoded, bounded ticker updates cross this channel. Each reader has
 // its own cursor, so a stalled writer cannot delay the other subscription.
@@ -48,11 +52,19 @@ impl Tick {
 
 type Event = Result<Arc<Tick>, Arc<str>>;
 
-pub(super) struct Publisher(broadcast::Sender<Event>);
+pub(super) struct Publisher {
+    sender: broadcast::Sender<Event>,
+    published: Arc<RwLock<u64>>,
+}
 
 impl Publisher {
     pub fn publish(&self, tick: Tick) {
-        let _ = self.0.send(Ok(Arc::new(tick)));
+        let tick = Arc::new(tick);
+        // A subscriber must join at exactly the cursor it observes.
+        let mut published = self.published.write().unwrap();
+        if self.sender.send(Ok(tick)).is_ok() {
+            *published = published.wrapping_add(1);
+        }
     }
 }
 
@@ -73,8 +85,10 @@ impl Output<'_> {
 
 struct Source {
     sender: broadcast::WeakSender<Event>,
+    published: Arc<RwLock<u64>>,
     producer: AbortHandle,
     fence: Arc<RotationFence>,
+    retired: CancellationToken,
 }
 
 impl Drop for Source {
@@ -86,15 +100,37 @@ impl Drop for Source {
 struct Reader {
     source: Arc<Source>,
     incoming: broadcast::Receiver<Event>,
+    consumed: Arc<AtomicU64>,
     joined: Instant,
 }
 
 impl Reader {
+    fn pending(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        // The broadcast sender's queue includes every reader. Only this
+        // reader's unread ticks should delay its writer's rotation.
+        let fence = self.source.fence.clone();
+        let published = self.source.published.clone();
+        let consumed = self.consumed.clone();
+        move || {
+            fence.busy()
+                || match published.try_read() {
+                    Ok(tail) => *tail != consumed.load(Ordering::Acquire),
+                    Err(_) => true,
+                }
+        }
+    }
+
     async fn next(&mut self) -> Result<Arc<Tick>> {
         loop {
             match self.incoming.recv().await {
-                Ok(Ok(tick)) if tick.received < self.joined => continue,
-                Ok(Ok(tick)) => return Ok(tick),
+                Ok(Ok(tick)) => {
+                    // The reader's own rotation fence protects projection
+                    // and admission after this handoff, including queue waits.
+                    self.consumed.fetch_add(1, Ordering::Release);
+                    if tick.received >= self.joined {
+                        return Ok(tick);
+                    }
+                }
                 Ok(Err(error)) => bail!("{error}"),
                 Err(broadcast::error::RecvError::Closed) => bail!("Ticker connection ended"),
                 Err(broadcast::error::RecvError::Lagged(count)) => {
@@ -118,35 +154,55 @@ impl Tickers {
         let key = (market, wire.to_owned());
         let joined = Instant::now();
         if let Some(source) = sources.get(&key).and_then(Weak::upgrade)
+            && !source.retired.is_cancelled()
             && let Some(sender) = source.sender.upgrade()
         {
+            let (incoming, consumed) = {
+                let tail = source.published.read().unwrap();
+                (sender.subscribe(), Arc::new(AtomicU64::new(*tail)))
+            };
             return Reader {
                 source,
-                incoming: sender.subscribe(),
+                incoming,
+                consumed,
                 joined,
             };
         }
         let (sender, incoming) = broadcast::channel(CAPACITY);
         let weak = sender.downgrade();
-        let run = start(Publisher(sender.clone()));
+        let published = Arc::new(RwLock::new(0));
+        let run = start(Publisher {
+            sender: sender.clone(),
+            published: published.clone(),
+        });
         // The task owns the only strong senders. Exiting for any reason
         // wakes all readers, whose supervisors handle retries and backoff.
         let fence = Arc::new(RotationFence::default());
         let decoding = fence.clone();
+        let retired = CancellationToken::new();
+        let invalidated = retired.clone();
         let producer = tokio::spawn(async move {
-            if let Err(error) = decoding.protect(run).await {
+            let result = tokio::select! {
+                biased;
+                _ = invalidated.cancelled() => Err(anyhow::anyhow!("Ticker freshness watchdog retired the connection")),
+                result = decoding.protect(run) => result,
+            };
+            if let Err(error) = result {
                 let _ = sender.send(Err(format!("{error:#}").into()));
             }
         });
         let source = Arc::new(Source {
             sender: weak,
+            published,
             producer: producer.abort_handle(),
             fence,
+            retired,
         });
         sources.insert(key, Arc::downgrade(&source));
         Reader {
             source,
             incoming,
+            consumed: Arc::default(),
             joined,
         }
     }
@@ -164,16 +220,12 @@ impl Tickers {
         let mut reader = self.join(config.market, wire, start);
         // A tick carries the publisher's receipt time. Keep that interval
         // open while a shared frame is being decoded or awaits a reader.
-        let upstream = Arc::downgrade(&reader.source);
-        sink.track_upstream(move || {
-            upstream.upgrade().is_some_and(|source| {
-                source.fence.busy() || source.sender.upgrade().is_some_and(|tx| !tx.is_empty())
-            })
-        });
+        sink.track_upstream(reader.pending(), Some(reader.source.retired.clone()));
         let mut first = true;
         loop {
             let tick = reader.next().await?;
             let received = tick.received;
+            sink.shared_frame(received);
             let observation = tick.project(config.feed)?;
             if first {
                 sink.connected();

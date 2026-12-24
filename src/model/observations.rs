@@ -1,8 +1,9 @@
 //! Trade archives keep their original schema. Other feeds carry an explicit
 //! discriminator so consumers can identify a row without its stream filename.
-use super::{Feed, Trade, TradeId, check_amount};
+use super::{Feed, Trade, TradeId, check_amount, check_trade_amount};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -53,6 +54,10 @@ impl Record {
                     o.event_ms.is_none_or(millis),
                     "Invalid publication timestamp"
                 );
+                ensure!(
+                    !matches!(o.data, MarketData::Kline { closed: false, .. }),
+                    "Historical candle is still open"
+                );
                 o.validate(feed)
             }
             Self::Trade(t) => {
@@ -77,8 +82,8 @@ impl Record {
                     (Some(first), Some(last)) if feed == Feed::AggTrades && first <= last => (),
                     _ => anyhow::bail!("Invalid aggregate ID range"),
                 }
-                check_amount(&t.price)?;
-                check_amount(&t.quantity)?;
+                check_trade_amount(&t.price)?;
+                check_trade_amount(&t.quantity)?;
                 if let Some(quote) = &t.quote_quantity {
                     check_amount(quote)?;
                 }
@@ -95,7 +100,7 @@ impl Record {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Observation {
     pub id: TradeId,
     pub source_ms: Option<u64>,
@@ -169,6 +174,22 @@ pub enum MarketData {
         open_interest: String,
         quantity_unit: String,
     },
+    Kline {
+        interval: String,
+        open_ms: u64,
+        close_ms: u64,
+        open: String,
+        high: String,
+        low: String,
+        close: String,
+        volume: String,
+        volume_unit: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        quote_volume: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        trade_count: Option<u64>,
+        closed: bool,
+    },
     MarkPrice {
         mark_price: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -203,9 +224,64 @@ fn quotes(bid: &str, ask: &str, bid_qty: &str, ask_qty: &str) -> Result<()> {
     Ok(())
 }
 
+// All prices have passed check_amount. Equal prices with different decimal
+// scales are the same level and cannot be merged without guessing quantity.
+fn ordered(levels: &[[String; 2]], direction: Ordering) -> bool {
+    let mut prices = levels.iter().map(|[price, _]| super::price(price));
+    let Some(mut prior) = prices.next() else {
+        return true;
+    };
+    for next in prices {
+        if prior.cmp(&next) != direction {
+            return false;
+        }
+        prior = next;
+    }
+    true
+}
+
 impl Observation {
     pub fn validate(&self, feed: Feed) -> Result<()> {
+        self.validate_source(feed)?;
+        if let MarketData::OrderBook { bids, asks, .. } = &self.data {
+            ensure!(
+                ordered(bids, Ordering::Greater) && ordered(asks, Ordering::Less),
+                "Unordered or duplicate snapshot levels"
+            );
+        }
+        Ok(())
+    }
+
+    /// Source snapshots may still need sorting. Live checks their original
+    /// ordering for quality metrics before canonicalizing the published row.
+    pub(crate) fn validate_source(&self, feed: Feed) -> Result<()> {
         self.validate_inner::<false>(feed)
+    }
+
+    /// Call after validating incoming amounts. L2 changes have independent
+    /// ordering and deletion rules and must never be sorted here. Report a
+    /// change so journal replay can keep borrowing already ordered rows.
+    pub(crate) fn sort_snapshot(&mut self) -> Result<bool> {
+        let MarketData::OrderBook { bids, asks, .. } = &mut self.data else {
+            anyhow::bail!("Expected an order book snapshot");
+        };
+        let mut changed = false;
+        for (levels, direction) in [(bids, Ordering::Greater), (asks, Ordering::Less)] {
+            if ordered(levels, direction) {
+                continue;
+            }
+            changed = true;
+            levels.sort_unstable_by(|[left, _], [right, _]| {
+                let order = super::price(left).cmp(&super::price(right));
+                if direction == Ordering::Greater {
+                    order.reverse()
+                } else {
+                    order
+                }
+            });
+            ensure!(ordered(levels, direction), "Duplicate snapshot price");
+        }
+        Ok(changed)
     }
 
     /// Depth::apply already validated the incoming levels and prices retained
@@ -224,6 +300,54 @@ impl Observation {
         }
         match (&self.data, feed) {
             (
+                MarketData::Kline {
+                    interval,
+                    open_ms,
+                    close_ms,
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume,
+                    volume_unit,
+                    quote_volume,
+                    closed,
+                    ..
+                },
+                Feed::Kline,
+            ) => {
+                let step = super::candle_ms(interval)?;
+                ensure!(
+                    self.id.number() == Some(*open_ms)
+                        && self.source_ms == Some(*open_ms)
+                        && open_ms.is_multiple_of(step)
+                        && open_ms.checked_add(step - 1) == Some(*close_ms)
+                        && (!*closed || *close_ms < self.received_ms),
+                    "Invalid candle time or identity"
+                );
+                for value in [open, high, low, close] {
+                    check_amount(value)?;
+                    ensure!(
+                        value.bytes().any(|b| b.is_ascii_digit() && b != b'0'),
+                        "Zero candle price"
+                    );
+                }
+                let bounds = super::price(low)..=super::price(high);
+                ensure!(
+                    bounds.contains(&super::price(open)) && bounds.contains(&super::price(close)),
+                    "Invalid OHLC bounds"
+                );
+                check_amount(volume)?;
+                if let Some(quote) = quote_volume {
+                    check_amount(quote)?;
+                }
+                ensure!(
+                    matches!(volume_unit.as_str(), "base" | "contracts" | "quote"),
+                    "Invalid candle volume unit"
+                );
+                Ok(())
+            }
+            (
                 MarketData::OrderBook {
                     bids,
                     asks,
@@ -236,8 +360,13 @@ impl Observation {
                     "Unexpected book depth"
                 );
                 for [price, quantity] in bids.iter().chain(asks) {
-                    check_amount(price)?;
-                    check_amount(quantity)?;
+                    for value in [price, quantity] {
+                        check_amount(value)?;
+                        ensure!(
+                            value.bytes().any(|b| matches!(b, b'1'..=b'9')),
+                            "Empty snapshot level"
+                        );
+                    }
                 }
                 unit(feed, quantity_unit)
             }

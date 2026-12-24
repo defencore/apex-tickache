@@ -1,8 +1,8 @@
 //! Protect short-lived sequential history until the receive window is sealed.
 //! The writer owns file publication and rotation. Compression, checksums and
 //! decoding run off the writer thread and live rows never include this data.
-use super::{CURRENT, IdPolicy, Snapshot, Store};
-use crate::model::{Feed, Subscription, Trade, check_amount};
+use super::{CURRENT, IdPolicy, SnapshotData, Store};
+use crate::model::{Feed, Subscription, Trade, check_amount, check_trade_amount};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,7 +13,7 @@ use std::{
 
 pub(crate) const MAX_FILLS: usize = 4_000;
 const MAX_BYTES: usize = MAX_FILLS * 1024;
-const NAME: &str = ".numeric-stage.lz4";
+pub(super) const NAME: &str = ".numeric-stage.lz4";
 
 #[derive(Serialize, Deserialize)]
 struct Batch {
@@ -48,8 +48,8 @@ impl Batch {
                     },
                 "Invalid numeric recovery row"
             );
-            check_amount(&row.price)?;
-            check_amount(&row.quantity)?;
+            check_trade_amount(&row.price)?;
+            check_trade_amount(&row.quantity)?;
             if let Some(value) = &row.quote_quantity {
                 check_amount(value)?;
             }
@@ -68,6 +68,12 @@ pub(crate) struct Encoded {
     interval_ms: u64,
     ids: Vec<u64>,
     bytes: Vec<u8>,
+}
+
+impl Encoded {
+    pub(crate) fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
 }
 
 pub(crate) fn encode(
@@ -104,17 +110,13 @@ pub(crate) fn encode(
 // These bounds include leading gaps against the previous receive window.
 // Older holes may have rolled off the writer's 64-range index. The archive
 // scan in repair::prepare rechecks exact membership before inserting any row.
-fn check_ids(snapshot: &Snapshot, ids: &[u64]) -> Result<()> {
+fn check_ids(snapshot: &SnapshotData, ids: &[u64]) -> Result<()> {
     let last = snapshot
         .last_id
         .number()
         .context("Expected sequential ID")?;
-    let lower = snapshot
-        .rows
-        .checked_sub(1)
-        .and_then(|n| last.checked_sub(n))
-        .and_then(|n| n.checked_sub(snapshot.gaps))
-        .context("Invalid numeric recovery bounds")?;
+    let lower =
+        super::integrity::lower_bound(snapshot).context("Invalid numeric recovery bounds")?;
     ensure!(
         ids.len() as u64 <= snapshot.gaps
             && ids
@@ -126,10 +128,11 @@ fn check_ids(snapshot: &Snapshot, ids: &[u64]) -> Result<()> {
 }
 
 pub(crate) type Load = (u64, Option<Source>);
+pub(crate) type Index = (u64, std::collections::BTreeSet<u64>);
 
 pub(crate) struct Source {
     file: File,
-    snapshot: Snapshot,
+    snapshot: SnapshotData,
 }
 
 impl Source {
@@ -166,7 +169,7 @@ impl Source {
 }
 
 impl Store {
-    fn numeric_target(&self, start: u64) -> Option<(PathBuf, &Snapshot)> {
+    fn numeric_target(&self, start: u64) -> Option<(PathBuf, &SnapshotData)> {
         if self.policy != IdPolicy::Sequential {
             return None;
         }
@@ -178,7 +181,7 @@ impl Store {
                     .snapshots
                     .binary_search_by_key(&start, |s| s.start_ms)
                     .ok()?;
-                (self.dir.join(start.to_string()), &self.snapshots[index])
+                (self.dir.join(start.to_string()), &*self.snapshots[index])
             };
         (snapshot.gaps > 0 && snapshot.recovered == 0).then_some((folder.join(NAME), snapshot))
     }
@@ -203,7 +206,11 @@ impl Store {
         }
     }
 
-    pub(crate) fn stage_numeric(&self, batch: Encoded) -> Result<()> {
+    pub(crate) fn numeric_stage_index(&self) -> Index {
+        (self.integrity.generation, self.numeric_stages.clone())
+    }
+
+    pub(crate) fn stage_numeric(&mut self, batch: Encoded) -> Result<()> {
         ensure!(
             batch.generation == self.integrity.generation,
             "Discarded recovery reply after cache clear"
@@ -228,6 +235,9 @@ impl Store {
                 );
             }
         }
+        // A late directory sync error may follow a visible rename. A
+        // conservative extra lookup is safer than hiding durable fills.
+        self.numeric_stages.insert(batch.start_ms);
         crate::files::replace(&path, &batch.bytes)
     }
 }
@@ -257,6 +267,7 @@ mod tests {
             market: Market::Futures,
             symbol: "SOLUSDT".into(),
             feed: Feed::Trades,
+            kline_interval: None,
             interval_minutes: 1,
             retention_hours: 1,
             depth: None,
@@ -283,6 +294,7 @@ mod tests {
         wrong_stream.stream.clear();
         assert!(store.stage_numeric(wrong_stream).is_err());
         store.stage_numeric(page(1)?)?;
+        assert!(store.numeric_stage_index().1.contains(&start));
         let mut other = cfg.clone();
         other.market = Market::Spot;
         assert!(
@@ -324,11 +336,13 @@ mod tests {
         store.tick(start + cfg.interval_ms() + cfg.retention_ms())?;
         store.stage_numeric(page(3)?)?;
         assert!(!root.path().join(start.to_string()).exists());
+        assert!(store.numeric_stage_index().1.is_empty());
         assert!(store.open_numeric_stage(start)?.is_none());
 
         // Even when a clear is followed by the same window and IDs, a stale
         // response from the old producer cannot enter the new cache.
         store.clear(now)?;
+        assert!(store.numeric_stage_index().1.is_empty());
         for i in [0, 2, 4] {
             store.append(&rows[i])?;
         }

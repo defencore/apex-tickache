@@ -5,6 +5,8 @@ use super::{
     Feed, Instant, Instruments, Market, MarketData, Observation, Output, Pairs, Print, Result,
     Subscription, Trade, TradeId, decimal, epoch_ms,
 };
+use crate::exchange::depth::Seed;
+use crate::model::books::REST_SEED_DEPTH;
 use anyhow::{Context, ensure};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
@@ -129,12 +131,12 @@ struct Ticker<'a> {
     funding_rate: Option<&'a RawValue>,
 }
 
-pub(super) fn seed(body: &[u8]) -> Result<super::depth::Seed> {
+pub(super) fn seed(body: &[u8]) -> Result<Seed> {
     let book: Book<'_> = response(body)?;
-    Ok(super::depth::Seed {
+    Ok(Seed {
         version: book.version,
-        bids: levels(book.bids, 1000)?,
-        asks: levels(book.asks, 1000)?,
+        bids: levels(book.bids, REST_SEED_DEPTH)?,
+        asks: levels(book.asks, REST_SEED_DEPTH)?,
     })
 }
 

@@ -4,9 +4,9 @@
 mod index;
 mod open;
 
-pub(crate) use open::OpenTrades;
+pub(crate) use open::OpenWindow;
 
-use super::{JOURNAL, LEGACY_JOURNAL, MAX_ROW};
+use super::{JOURNAL, LEGACY_JOURNAL, MAX_ROW, activity::timed_sync};
 use anyhow::{Context, Result, ensure};
 use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
 use std::{
@@ -61,6 +61,7 @@ fn name(dir: &Path) -> Result<&'static str> {
 
 pub(super) struct Writer {
     file: File,
+    generation: std::sync::Arc<()>,
     archive: Option<File>,
     pub name: &'static str,
     pub written: u64,
@@ -70,6 +71,7 @@ pub(super) struct Writer {
     unsynced_dir: Option<PathBuf>,
     pub(super) synced: u64,
     last_sync: Instant,
+    pub(super) sync_time: Duration,
 }
 
 impl Writer {
@@ -98,6 +100,7 @@ impl Writer {
     fn from_file(file: File, dir: &Path, name: &'static str, zstd: bool) -> Result<Self> {
         Ok(Self {
             file,
+            generation: Default::default(),
             archive: None,
             name,
             written: 0,
@@ -111,6 +114,7 @@ impl Writer {
             unsynced_dir: Some(dir.to_owned()),
             synced: 0,
             last_sync: Instant::now(),
+            sync_time: Duration::ZERO,
         })
     }
 
@@ -154,11 +158,15 @@ impl Writer {
             }
             let (header, payload) = self.frame.split_at_mut(HEADER);
             let (magic, compressed) = if let Some(codec) = &mut self.compressor {
-                (ZSTD, codec.compress_to_buffer(rows, payload)?)
+                (
+                    ZSTD,
+                    crate::metrics::barrier::encode(|| codec.compress_to_buffer(rows, payload))?,
+                )
             } else {
                 (
                     MAGIC,
-                    compress_into(rows, payload).context("compress journal block")?,
+                    crate::metrics::barrier::encode(|| compress_into(rows, payload))
+                        .context("compress journal block")?,
                 )
             };
             let stored = compressed.min(rows.len());
@@ -173,40 +181,79 @@ impl Writer {
             header[16..].copy_from_slice(&checksum.to_le_bytes());
             &self.frame[..HEADER + stored]
         };
-        self.file.write_all(bytes)?;
+        crate::metrics::barrier::write(|| self.file.write_all(bytes))?;
         self.written += bytes.len() as u64;
         Ok(())
     }
 
-    pub fn sync_due(&self, interval_ms: u64, stream: &str) -> bool {
+    #[cfg(test)]
+    fn sync_due(&self, interval_ms: u64, stream: &str) -> bool {
+        self.periodic_deadline(interval_ms, stream, Instant::now())
+            .is_some()
+    }
+
+    // Plan from a monotonic deadline, before the blocking queue and fsync.
+    // A small allowance keeps a slightly early 1 s tick from losing a full
+    // second. Re-anchor after a prolonged stall instead of catching up.
+    pub(super) fn periodic_deadline(
+        &self,
+        interval_ms: u64,
+        stream: &str,
+        now: Instant,
+    ) -> Option<Instant> {
         if interval_ms == 0 {
-            return false;
+            return None;
         }
-        // New windows begin together at UTC boundaries. Spread their first
-        // barrier over the existing one-second ticks without extending the
-        // configured period. Subsequent syncs keep the normal cadence.
-        let delay = if self.unsynced_dir.is_some() && interval_ms >= 2000 {
+        let initial = self.unsynced_dir.is_some();
+        let delay = if initial && interval_ms >= 2000 {
             u64::from(crc32fast::hash(stream.as_bytes())) % (interval_ms / 1000) * 1000
         } else {
             interval_ms
         };
-        self.last_sync.elapsed() >= Duration::from_millis(delay)
+        let deadline = self.last_sync + Duration::from_millis(delay);
+        (now + Duration::from_millis(25) >= deadline).then(|| {
+            if initial || now.saturating_duration_since(deadline) >= Duration::from_millis(1000) {
+                now
+            } else {
+                deadline
+            }
+        })
+    }
+
+    pub(super) fn anchor_periodic_sync(&mut self, scheduled: Instant) {
+        self.last_sync = scheduled;
     }
 
     pub fn sync(&mut self) -> Result<()> {
-        // The journal has a single writer. A seal or pause just after a
-        // periodic sync can reuse it only when the names are durable too.
-        // Reopened journals always take the first sync, even after replay.
-        if self.written == self.synced && self.unsynced_dir.is_none() && self.pending_index() == 0 {
+        self.sync_inner(false)
+    }
+
+    // Only the final seal uses this path, after Archive::publish has
+    // persisted the complete gzip file (including its trailer and index).
+    pub(super) fn sync_after_archive(&mut self) -> Result<()> {
+        debug_assert!(self.indexed());
+        self.sync_inner(true)
+    }
+
+    // Reopened journals need the first directory sync even when replay
+    // restored every row and the writer has not appended anything yet.
+    pub(super) fn clean(&self) -> bool {
+        self.written == self.synced && self.unsynced_dir.is_none() && self.pending_index() == 0
+    }
+
+    fn sync_inner(&mut self, archive_synced: bool) -> Result<()> {
+        if self.clean() {
             return Ok(());
         }
         if let Some(archive) = &self.archive {
             // Sync data and names before writing *any* reference to them.
             // A crash may leave a newer unreferenced gzip suffix.
-            sync_file(archive)?;
+            if !archive_synced {
+                self.sync_time += timed_sync(archive, sync_file)?;
+            }
             self.sync_names()?;
             while !self.frame.is_empty() {
-                match self.file.write(&self.frame) {
+                match crate::metrics::barrier::write(|| self.file.write(&self.frame)) {
                     Ok(0) => return Err(std::io::Error::from(ErrorKind::WriteZero).into()),
                     Ok(n) => {
                         self.written += n as u64;
@@ -217,7 +264,7 @@ impl Writer {
                 }
             }
         }
-        sync_file(&self.file)?;
+        self.sync_time += timed_sync(&self.file, sync_file)?;
         self.sync_names()?;
         self.synced = self.written;
         self.last_sync = Instant::now();
@@ -228,8 +275,9 @@ impl Writer {
         if let Some(dir) = &self.unsynced_dir {
             #[cfg(unix)]
             {
-                File::open(dir)?.sync_all()?;
-                File::open(dir.parent().context("Missing stream folder")?)?.sync_all()?;
+                self.sync_time += timed_sync(&File::open(dir)?, File::sync_all)?;
+                let parent = dir.parent().context("Missing stream folder")?;
+                self.sync_time += timed_sync(&File::open(parent)?, File::sync_all)?;
             }
             self.unsynced_dir = None;
         }
@@ -258,7 +306,32 @@ fn check_row(line: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn recover(dir: &Path, mut accept: impl FnMut(&[u8]) -> Result<()>) -> Result<u64> {
+// A crash can leave an empty directory, a zero-length journal or just
+// part of its first checkpoint. Gzip bytes without any trusted checkpoint
+// cannot seed recovery. Preserve them in quarantine before another append
+// can discard the payload or an empty stream can be forgotten.
+fn check_empty_window(dir: &Path) -> Result<()> {
+    for file in [
+        super::ARCHIVE,
+        super::packed::FILE,
+        super::META,
+        super::REPLAY_ARCHIVE,
+    ] {
+        match fs::symlink_metadata(dir.join(file)) {
+            Ok(meta) => ensure!(
+                meta.is_file() && meta.len() == 0,
+                Corrupt("active payload without a committed journal record")
+            ),
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+// The caller validates every row, including expired intervals. A false
+// return suppresses writes for the entire window, never the remaining checks.
+pub(super) fn recover(dir: &Path, mut accept: impl FnMut(&[u8]) -> Result<bool>) -> Result<u64> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => ensure!(meta.is_dir(), "Invalid active directory"),
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
@@ -271,7 +344,10 @@ pub(super) fn recover(dir: &Path, mut accept: impl FnMut(&[u8]) -> Result<()>) -
         .open(dir.join(name))
     {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            check_empty_window(dir)?;
+            return Ok(0);
+        }
         Err(e) => return Err(e.into()),
     };
     let mut reader = BufReader::new(file);
@@ -279,19 +355,30 @@ pub(super) fn recover(dir: &Path, mut accept: impl FnMut(&[u8]) -> Result<()>) -
         return index::restore(dir, reader, &mut accept);
     }
     let len = reader.get_ref().metadata()?.len();
-    let valid = read_blocks(&mut reader, name, len, accept)?;
-    if valid < len {
+    let mut retain = true;
+    let valid = read_blocks(&mut reader, name, len, |batch| {
+        for line in batch.split_inclusive(|b| *b == b'\n') {
+            retain = accept(line)?;
+        }
+        Ok(true)
+    })?;
+    if valid == 0 {
+        check_empty_window(dir)?;
+    }
+    if retain && valid < len {
         // All validation and callback errors return before this point.
         reader.get_ref().set_len(valid)?;
     }
     Ok(valid)
 }
 
+// Stop only after a complete, validated block. The returned offset is a
+// valid continuation point even when the callback ends the scan early.
 fn read_blocks(
     mut reader: impl BufRead,
     name: &str,
     len: u64,
-    mut accept: impl FnMut(&[u8]) -> Result<()>,
+    mut accept: impl FnMut(&[u8]) -> Result<bool>,
 ) -> Result<u64> {
     let mut valid = 0;
     let mut payload = Vec::new();
@@ -309,8 +396,10 @@ fn read_blocks(
             if !payload.ends_with(b"\n") {
                 break;
             }
-            accept(&payload)?;
             valid += size as u64;
+            if !accept(&payload)? {
+                break;
+            }
             continue;
         }
 
@@ -374,9 +463,11 @@ fn read_blocks(
         );
         for line in rows.split_inclusive(|b| *b == b'\n') {
             check_row(line)?;
-            accept(line)?;
         }
         valid += size;
+        if !accept(rows)? {
+            break;
+        }
     }
     Ok(valid)
 }
@@ -386,6 +477,37 @@ mod tests {
     use super::*;
     use crate::exchange::recorded_trades;
     use std::fs;
+
+    #[test]
+    fn sync_cadence_ignores_dispatch_and_disk_latency() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut writer = Writer::open(dir.path(), true)?;
+        let mut line = serde_json::to_vec(&recorded_trades()[0])?;
+        line.push(b'\n');
+        writer.append(&line)?;
+        writer.sync()?;
+        let start = writer.last_sync;
+        let deadline = |ms| start + Duration::from_millis(ms);
+        let anchor = writer
+            .periodic_deadline(5000, "SOLUSDT", deadline(5080))
+            .unwrap();
+        assert_eq!(anchor, deadline(5000));
+        writer.anchor_periodic_sync(anchor);
+        assert!(
+            writer
+                .periodic_deadline(5000, "SOLUSDT", deadline(9000))
+                .is_none()
+        );
+        assert_eq!(
+            writer.periodic_deadline(5000, "SOLUSDT", deadline(9999)),
+            Some(deadline(10000))
+        );
+        assert_eq!(
+            writer.periodic_deadline(5000, "SOLUSDT", deadline(22000)),
+            Some(deadline(22000))
+        );
+        Ok(())
+    }
 
     #[test]
     fn only_the_initial_periodic_sync_is_staggered() -> Result<()> {
@@ -418,8 +540,10 @@ mod tests {
         drop(writer);
         let mut reopened = Writer::open(dir.path(), true)?;
         assert!(reopened.unsynced_dir.is_some());
+        assert!(!reopened.clean());
         reopened.sync()?;
         assert!(reopened.unsynced_dir.is_none());
+        assert!(reopened.clean());
         Ok(())
     }
 
@@ -452,7 +576,7 @@ mod tests {
             assert_eq!(
                 recover(dir.path(), |line| {
                     decoded.extend_from_slice(line);
-                    Ok(())
+                    Ok(true)
                 })?,
                 data.len() as u64
             );
@@ -462,12 +586,12 @@ mod tests {
         let len = fs::metadata(&path)?.len();
         let mut file = OpenOptions::new().append(true).open(&path)?;
         file.write_all(&ZSTD[..3])?;
-        assert_eq!(recover(dir.path(), |_| Ok(()))?, len);
+        assert_eq!(recover(dir.path(), |_| Ok(true))?, len);
         assert_eq!(fs::metadata(&path)?.len(), len);
         let mut bytes = fs::read(&path)?;
         bytes[HEADER] ^= 1;
         fs::write(&path, &bytes)?;
-        assert!(recover(dir.path(), |_| Ok(())).is_err());
+        assert!(recover(dir.path(), |_| Ok(true)).is_err());
         assert_eq!(fs::read(path)?, bytes);
         Ok(())
     }

@@ -1,6 +1,6 @@
 //! Immutable windows can fit in a single file. The public member starts at
 //! byte zero. A bounded, checksummed index follows it and never goes on wire.
-use super::Snapshot;
+use super::{Snapshot, SnapshotData};
 use anyhow::{Result, ensure};
 use std::{
     fs::{self, File},
@@ -13,11 +13,11 @@ const MAGIC: &[u8; 4] = b"ATC1";
 const TRAILER: usize = 12;
 const MAX_META: usize = 16 * 1024;
 
-pub(super) fn eligible(s: &Snapshot) -> bool {
+pub(super) fn eligible(s: &SnapshotData) -> bool {
     s.gaps == 0 && s.interruptions.is_empty() && s.recovered == 0
 }
 
-pub(super) fn append(out: &mut impl Write, s: &Snapshot, metadata: &mut Vec<u8>) -> Result<()> {
+pub(super) fn append(out: &mut impl Write, s: &SnapshotData, metadata: &mut Vec<u8>) -> Result<()> {
     ensure!(
         eligible(s) && s.sha256.is_some(),
         "Cannot pack a mutable window"

@@ -4,22 +4,25 @@ mod samples;
 #[cfg(test)]
 pub(super) use samples::ticker as captured_ticker;
 
-use super::common::{Catalog, Client, Socket, check_amount, deserialize_ms, epoch_ms, pace};
+use super::common::{
+    Catalog, Cooldown, RestThrottle, Socket, catalog_page, check_trade_amount, deserialize_ms,
+    epoch_ms, fetch_guarded, http_client, pace,
+};
 use super::shared;
 use super::ticker::Tickers;
 use crate::{
     engine::{BookFault, Sink},
     model::{
         Exchange, Feed, HistoryMode, Market, MarketData, Observation, Subscription, Trade, TradeId,
-        normalize_symbol, now_ms,
+        normalize_symbol,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use serde_json::{json, value::RawValue};
+use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 use tokio::{
@@ -30,6 +33,29 @@ use tokio::{
 const INSTRUMENTS: &str = "https://api.bybit.com/v5/market/instruments-info";
 const RECENT_TRADES: &str = "https://api.bybit.com/v5/market/recent-trade";
 const MAX_PAGES: usize = 32;
+
+// Spot and linear requests, including public History and live Kline, use
+// the same REST host. Archive files and websocket connections are separate.
+pub(super) fn cooldown() -> &'static Cooldown {
+    static HOST: LazyLock<Cooldown> =
+        LazyLock::new(|| Cooldown::named("bybit").with_forbidden_wait(Duration::from_secs(600)));
+    &HOST
+}
+
+pub(super) async fn pace_rest() {
+    static NEXT: LazyLock<Mutex<std::time::Instant>> =
+        LazyLock::new(|| Mutex::new(std::time::Instant::now()));
+    // Keep the combined REST pace at 200 starts per five seconds.
+    pace(&NEXT, Duration::from_millis(25)).await;
+}
+
+pub(super) fn check_quota(code: i64) -> Result<()> {
+    if matches!(code, 10006 | 10429 | 429) {
+        let until = cooldown().extend(Duration::from_secs(60));
+        return Err(RestThrottle(until).into());
+    }
+    Ok(())
+}
 
 fn category(market: Market) -> &'static str {
     match market {
@@ -68,8 +94,17 @@ struct Instrument {
 }
 
 fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<(T, Option<u64>)> {
-    let response: Response<T> =
-        serde_json::from_slice(bytes).context("Invalid Bybit market response")?;
+    let response: Response<T> = match serde_json::from_slice(bytes) {
+        Ok(response) => response,
+        Err(error) => {
+            // Error envelopes can contain a result with no market fields.
+            if let Ok(failure) = serde_json::from_slice::<Response<serde::de::IgnoredAny>>(bytes) {
+                check_quota(failure.ret_code)?;
+            }
+            return Err(error).context("Invalid Bybit market response");
+        }
+    };
+    check_quota(response.ret_code)?;
     ensure!(
         response.ret_code == 0,
         "Bybit market request failed ({}): {}",
@@ -117,8 +152,8 @@ impl Fill<'_> {
         ensure!(self.symbol == wire, "Unexpected Bybit trade symbol");
         let id = self.id.context("Missing Bybit trade ID")?;
         ensure!(!id.is_empty() && id.len() <= 128, "Invalid Bybit trade ID");
-        check_amount(&self.price)?;
-        check_amount(&self.quantity)?;
+        check_trade_amount(&self.price)?;
+        check_trade_amount(&self.quantity)?;
         Ok(Trade {
             // Only the WebSocket has a publication timestamp. REST's top
             // level time is the server response time, not an event time.
@@ -216,8 +251,9 @@ fn recent_trades(
 }
 
 #[derive(Deserialize)]
-struct Frame<'a> {
+struct Frame<'a, T = Payload<'a>> {
     op: Option<&'a str>,
+    req_id: Option<&'a str>,
     success: Option<bool>,
     ret_msg: Option<String>,
     topic: Option<&'a str>,
@@ -225,42 +261,112 @@ struct Frame<'a> {
     kind: Option<&'a str>,
     ts: Option<u64>,
     cts: Option<u64>,
-    #[serde(borrow)]
-    data: Option<&'a RawValue>,
+    data: Option<T>,
 }
 
-impl<'a> Frame<'a> {
+impl<'a, T> Frame<'a, T> {
     fn classify(&self) -> Result<shared::Frame<'a>> {
-        ensure!(
-            self.success != Some(false),
-            "Bybit rejected request: {}",
-            self.ret_msg.as_deref().unwrap_or_default()
-        );
+        if self.success == Some(false) {
+            let reason = self.ret_msg.as_deref().unwrap_or_default();
+            let lower = reason.to_ascii_lowercase();
+            ensure!(
+                self.op == Some("subscribe")
+                    && [
+                        "handler not found",
+                        "invalid topic",
+                        "invalid symbol",
+                        "symbol is invalid",
+                        "symbol does not exist",
+                        "topic does not exist"
+                    ]
+                    .iter()
+                    .any(|s| lower.contains(s)),
+                "Bybit rejected request: {reason}"
+            );
+            return Ok(shared::Frame::Reply(shared::Reply {
+                subscribe: true,
+                id: self.req_id,
+                topic: self.topic,
+                rejection: Some(reason.to_owned()),
+            }));
+        }
         Ok(match self.op {
             Some("ping") if self.ret_msg.as_deref() == Some("pong") => shared::Frame::Pong,
             Some("pong") => shared::Frame::Pong,
             Some(op @ ("subscribe" | "unsubscribe")) if self.success == Some(true) => {
-                shared::Frame::Ack(op == "subscribe", None)
+                shared::Frame::Reply(shared::Reply {
+                    subscribe: op == "subscribe",
+                    id: self.req_id,
+                    topic: self.topic,
+                    rejection: None,
+                })
             }
-            None => shared::Frame::Data(self.topic.context("Missing Bybit topic")?),
+            None => shared::Frame::Data(self.topic.context("Missing Bybit topic")?, None),
             Some(op) => bail!("Unexpected Bybit operation {op}"),
         })
     }
 
-    fn payload(&self, topic: &str) -> Result<(u64, &'a str)> {
+    fn payload(self, topic: &str) -> Result<(u64, T)> {
         ensure!(self.topic == Some(topic), "Unexpected Bybit topic");
         let at = epoch_ms(self.ts.context("Missing Bybit event timestamp")?)?;
-        Ok((at, self.data.context("Missing Bybit stream payload")?.get()))
+        Ok((at, self.data.context("Missing Bybit stream payload")?))
     }
+}
 
-    fn fills(&self, data: &'a str) -> Result<Vec<Fill<'a>>> {
+// Decode the data field once. The wire format distinguishes books (object)
+// from trades and liquidations (array) regardless of JSON field order.
+enum Payload<'a> {
+    Book(Depth<'a>),
+    Fills(Vec<Fill<'a>>),
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for Payload<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer};
+        struct Data;
+        impl<'de> Visitor<'de> for Data {
+            type Value = Payload<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a Bybit depth object or fill array")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                Depth::deserialize(MapAccessDeserializer::new(map)).map(Payload::Book)
+            }
+
+            fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+                let mut fills = Vec::new();
+                while let Some(fill) = seq.next_element()? {
+                    if fills.len() == 1024 {
+                        return Err(S::Error::custom("Oversized Bybit fill batch"));
+                    }
+                    fills.push(fill);
+                }
+                Ok(Payload::Fills(fills))
+            }
+        }
+        decoder.deserialize_any(Data)
+    }
+}
+
+impl<'a> Payload<'a> {
+    fn fills(self, kind: Option<&str>) -> Result<Vec<Fill<'a>>> {
         ensure!(
-            self.kind == Some("snapshot"),
+            kind == Some("snapshot"),
             "Unexpected Bybit fill message type"
         );
-        let fills: Vec<Fill> = serde_json::from_str(data)?;
-        ensure!(fills.len() <= 1024, "Oversized Bybit fill batch");
-        Ok(fills)
+        let Self::Fills(rows) = self else {
+            bail!("Expected a Bybit fill array")
+        };
+        Ok(rows)
+    }
+
+    fn depth(self) -> Result<Depth<'a>> {
+        let Self::Book(book) = self else {
+            bail!("Expected a Bybit depth object")
+        };
+        Ok(book)
     }
 }
 
@@ -329,16 +435,18 @@ impl Instrument {
 }
 
 struct Rest {
-    client: Client,
-    next_request: Mutex<std::time::Instant>,
+    client: reqwest::Client,
 }
 
 impl Rest {
-    async fn request(&self, url: &reqwest::Url) -> Result<Vec<u8>> {
-        // Share the 200 requests per five seconds budget across discovery,
-        // sampling and recovery, below Bybit's 600/5s IP limit.
-        pace(&self.next_request, Duration::from_millis(25)).await;
-        self.client.get(url.as_str()).await
+    async fn request(
+        &self,
+        url: &reqwest::Url,
+        max_bytes: usize,
+        sink: Option<&Sink>,
+    ) -> Result<super::common::TimedBody> {
+        pace_rest().await;
+        fetch_guarded(self.client.get(url.clone()), cooldown(), max_bytes, sink).await
     }
 }
 
@@ -356,17 +464,21 @@ impl shared::Protocol for Bybit {
     const SPACING: Duration = Duration::from_millis(650);
     const PING: &'static str = r#"{"op":"ping"}"#;
 
-    fn command(topic: &str, subscribe: bool) -> String {
+    fn command(topic: &str, subscribe: bool, id: Option<&str>) -> String {
         let op = if subscribe {
             "subscribe"
         } else {
             "unsubscribe"
         };
-        json!({"op":op,"args":[topic]}).to_string()
+        let mut command = json!({"op":op,"args":[topic]});
+        if let Some(id) = id {
+            command["req_id"] = json!(id);
+        }
+        command.to_string()
     }
 
     fn frame<'a>(text: &'a str, _: &'a mut String) -> Result<shared::Frame<'a>> {
-        serde_json::from_str::<Frame>(text)?.classify()
+        serde_json::from_str::<Frame<serde::de::IgnoredAny>>(text)?.classify()
     }
 }
 
@@ -374,8 +486,7 @@ impl Bybit {
     pub fn new() -> Result<Self> {
         Ok(Self {
             rest: Arc::new(Rest {
-                client: Client::new()?,
-                next_request: Mutex::new(std::time::Instant::now()),
+                client: http_client()?,
             }),
             tickers: Tickers::default(),
             spot: Catalog::default(),
@@ -407,7 +518,7 @@ impl Bybit {
         let mut pairs = BTreeMap::new();
         for _ in 0..MAX_PAGES {
             let url = page_url(market, cursor.as_deref())?;
-            let body = self.rest.request(&url).await?;
+            let body = catalog_page(&self.rest.client, cooldown(), url.as_str(), pace_rest).await?;
             let page = tokio::task::spawn_blocking(move || decode_page(&body, market)).await??;
             for (name, wire) in page.list.into_iter().filter_map(|row| row.pair(market)) {
                 // Overlapping pages may contain the same instrument. Exclude
@@ -460,7 +571,16 @@ impl Exchange for Bybit {
             Feed::Liquidations,
             Feed::OpenInterest,
             Feed::MarkPrice,
+            Feed::Kline,
         ]
+    }
+
+    async fn kline_symbol(&self, config: &Subscription) -> Result<String> {
+        self.wire_symbol(config).await
+    }
+
+    async fn reserve_kline(&self, _bars: u64) {
+        pace_rest().await;
     }
 
     async fn pairs(&self, market: Market) -> Result<Vec<String>> {
@@ -490,9 +610,7 @@ impl Exchange for Bybit {
             .append_pair("category", category(market))
             .append_pair("symbol", &wire)
             .append_pair("limit", &limit.to_string());
-        let body = self.rest.request(&url).await?;
-        let received_ms = now_ms();
-        ensure!(body.len() <= limit * 1024, "Oversized Bybit trade history");
+        let (body, _, received_ms) = self.rest.request(&url, limit * 1024, None).await?;
         tokio::task::spawn_blocking(move || recent_trades(&body, market, &wire, limit, received_ms))
             .await?
     }
@@ -519,8 +637,9 @@ impl Exchange for Bybit {
                 loop {
                     let (payload, received, received_ms) = reader.receive(sink).await?;
                     let frame: Frame = serde_json::from_slice(&payload)?;
+                    let kind = frame.kind;
                     let (event_ms, data) = frame.payload(&topic)?;
-                    for fill in frame.fills(data)? {
+                    for fill in data.fills(kind)? {
                         let row = fill.into_liquidation(&wire, event_ms, received_ms)?;
                         sink.observe(row, received).await?;
                     }
@@ -563,25 +682,30 @@ impl Exchange for Bybit {
             let frame: Frame<'_> =
                 serde_json::from_str(&text).context("Invalid Bybit public stream message")?;
             match frame.classify()? {
-                shared::Frame::Ack(true, _) => {
+                shared::Frame::Reply(reply) => {
+                    if let Some(reason) = reply.rejection {
+                        bail!("Bybit rejected subscription: {reason}");
+                    }
+                    ensure!(reply.subscribe, "Unexpected Bybit unsubscribe reply");
                     subscribed = true;
                     sink.connected();
                     continue;
                 }
-                shared::Frame::Ack(false, _) => bail!("Unexpected Bybit unsubscribe reply"),
                 shared::Frame::Pong => {
                     pending_ping = false;
                     continue;
                 }
-                shared::Frame::Data(_) => (),
+                shared::Frame::InvalidData(_, reason) => bail!(reason),
+                shared::Frame::Data(..) => (),
             }
+            let (kind, cts) = (frame.kind, frame.cts);
             let (event_ms, data) = frame.payload(&topic)?;
             if depth > 0 {
-                let book: Depth = serde_json::from_str(data)?;
+                let book = data.depth()?;
                 ensure!(book.s == wire, "Unexpected Bybit order book symbol");
-                let snapshot = book.check(frame.kind, last_update, depth)?;
+                let snapshot = book.check(kind, last_update, depth)?;
                 last_update = Some(book.u);
-                let matching = frame.cts.filter(|&ms| ms != 0).map(epoch_ms).transpose()?;
+                let matching = cts.filter(|&ms| ms != 0).map(epoch_ms).transpose()?;
                 let row = Observation {
                     id: TradeId::Numeric(book.u),
                     source_ms: Some(matching.unwrap_or(event_ms)),
@@ -600,10 +724,14 @@ impl Exchange for Bybit {
                 }
                 continue;
             }
-            for fill in frame.fills(data)? {
+            let fills = data.fills(kind)?;
+            let count = fills.len();
+            for (index, fill) in fills.into_iter().enumerate() {
                 let trade = fill.into_trade(&wire, Some(event_ms), received_ms)?;
-                sink.push(trade, received).await?;
+                sink.push_fill(trade, received, Some((index + 1, count)))
+                    .await?;
             }
+            sink.trade_batch(received, count);
         }
     }
 }
@@ -624,7 +752,7 @@ async fn live_bybit_l2_continuity() -> Result<()> {
         if frame.op.is_some() {
             continue;
         }
-        let book: Depth = serde_json::from_str(frame.data.context("Missing depth")?.get())?;
+        let book = frame.data.context("Missing depth")?.depth()?;
         let snapshot = book.check(frame.kind, current, 50)?;
         if snapshot {
             behind = Some(book.u);
@@ -648,14 +776,15 @@ async fn live_bybit_history() -> Result<()> {
             market,
             symbol: "BTCUSDT".into(),
             feed: Feed::Trades,
+            kline_interval: None,
             interval_minutes: 15,
             retention_hours: 48,
             depth: None,
             update_ms: None,
         };
-        let start = now_ms();
+        let start = crate::model::now_ms();
         let rows = venue.history(&config, None).await?;
-        let end = now_ms();
+        let end = crate::model::now_ms();
         assert!((1..=limit).contains(&rows.len()));
         assert!(rows.is_sorted_by_key(|row| std::cmp::Reverse(row.trade_ms)));
         let mut ids = std::collections::HashSet::new();

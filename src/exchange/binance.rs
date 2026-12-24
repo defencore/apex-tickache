@@ -10,7 +10,8 @@ pub(crate) use recent::recorded_trades;
 mod socket;
 
 use super::common::{
-    CATALOG_TTL, check_amount, deserialize_ms, epoch_ms, fetch, http_client, pace,
+    Catalog, Cooldown, MAX_CATALOG, check_amount, check_trade_amount, deserialize_ms, epoch_ms,
+    fetch, http_client, pace,
 };
 use crate::engine::Sink;
 use crate::model::{Exchange, Feed, Market, Subscription, Trade, normalize_symbol};
@@ -18,7 +19,7 @@ use anyhow::{Context, Result, ensure};
 use reqwest::Client;
 use serde::Deserialize;
 use std::{
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, Semaphore};
@@ -26,18 +27,29 @@ use tokio::sync::{Mutex, Semaphore};
 const SPOT_INFO: &str = "https://data-api.binance.vision/api/v3/exchangeInfo?permissions=SPOT&showPermissionSets=false&symbolStatus=TRADING";
 const FUTURES_INFO: &str = "https://fapi.binance.com/fapi/v1/exchangeInfo";
 
+// A new adapter (including an in-process restart) must respect a cooldown
+// observed by another route. Keep both Spot REST aliases on the same clock.
+pub(super) fn cooldown(market: Market) -> &'static Cooldown {
+    static SPOT: LazyLock<Cooldown> = LazyLock::new(|| Cooldown::named("binance-spot"));
+    static FUTURES: LazyLock<Cooldown> = LazyLock::new(|| Cooldown::named("binance-usdm"));
+    match market {
+        Market::Spot => &SPOT,
+        Market::Futures => &FUTURES,
+    }
+}
+
 struct MarketState {
-    catalog: Mutex<Option<(Instant, Vec<String>)>>,
-    blocked_until: Mutex<Option<Instant>>,
+    catalog: Catalog<Vec<String>>,
+    cooldown: &'static Cooldown,
     next_recovery: Mutex<Instant>,
     depth_joins: Semaphore,
 }
 
-impl Default for MarketState {
-    fn default() -> Self {
+impl MarketState {
+    fn new(cooldown: &'static Cooldown) -> Self {
         Self {
-            catalog: Mutex::default(),
-            blocked_until: Mutex::default(),
+            catalog: Catalog::default(),
+            cooldown,
             next_recovery: Mutex::new(Instant::now()),
             // One REST seed can be in flight while the next socket connects.
             // Trade backfills use the same pacing clock but need no join slot.
@@ -53,6 +65,7 @@ pub struct Binance {
     next_poll: Mutex<Instant>,
     next_interest: Mutex<Instant>,
     next_socket: Arc<Mutex<Instant>>,
+    direct_aggregates: tokio::sync::Semaphore,
     combined: combined::Pool,
 }
 
@@ -60,11 +73,12 @@ impl Binance {
     pub fn new() -> Result<Self> {
         Ok(Self {
             http: http_client()?,
-            spot: MarketState::default(),
-            futures: MarketState::default(),
+            spot: MarketState::new(cooldown(Market::Spot)),
+            futures: MarketState::new(cooldown(Market::Futures)),
             next_poll: Mutex::new(Instant::now()),
             next_interest: Mutex::new(Instant::now()),
             next_socket: Arc::new(Mutex::new(Instant::now())),
+            direct_aggregates: tokio::sync::Semaphore::new(4),
             combined: combined::Pool::default(),
         })
     }
@@ -77,12 +91,7 @@ impl Binance {
     }
 
     async fn get(&self, market: Market, url: &str, max_bytes: usize) -> Result<Vec<u8>> {
-        fetch(
-            self.http.get(url),
-            &self.state(market).blocked_until,
-            max_bytes,
-        )
-        .await
+        fetch(self.http.get(url), self.state(market).cooldown, max_bytes).await
     }
 }
 
@@ -100,6 +109,7 @@ impl Exchange for Binance {
             Feed::Liquidations,
             Feed::OpenInterest,
             Feed::MarkPrice,
+            Feed::Kline,
         ]
     }
     fn id_policy(&self) -> crate::model::IdPolicy {
@@ -115,27 +125,30 @@ impl Exchange for Binance {
         }
     }
 
+    async fn kline_symbol(&self, config: &Subscription) -> Result<String> {
+        Ok(config.symbol.clone())
+    }
+
     async fn pairs(&self, market: Market) -> Result<Vec<String>> {
-        let mut cache = self.state(market).catalog.lock().await;
-        if let Some((updated, symbols)) = cache.as_ref()
-            && updated.elapsed() < CATALOG_TTL
-        {
-            return Ok(symbols.clone());
-        }
-        let url = match market {
-            Market::Spot => SPOT_INFO,
-            Market::Futures => FUTURES_INFO,
-        };
-        let request = self
-            .http
-            .get(url)
-            .header(reqwest::header::ACCEPT_ENCODING, "gzip")
-            .timeout(Duration::from_secs(18));
-        let body = fetch(request, &self.state(market).blocked_until, 16 << 20).await?;
-        // Multi-megabyte catalogs must not stall the WebSocket read loop.
-        let symbols = tokio::task::spawn_blocking(move || pairs_from_info(&body, market)).await??;
-        *cache = Some((Instant::now(), symbols.clone()));
-        Ok(symbols)
+        let state = self.state(market);
+        let symbols = state
+            .catalog
+            .load_checked(async {
+                let url = match market {
+                    Market::Spot => SPOT_INFO,
+                    Market::Futures => FUTURES_INFO,
+                };
+                let request = self
+                    .http
+                    .get(url)
+                    .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+                    .timeout(Duration::from_secs(18));
+                let body = fetch(request, state.cooldown, MAX_CATALOG).await?;
+                // Multi-megabyte catalogs must not stall the WebSocket read loop.
+                tokio::task::spawn_blocking(move || pairs_from_info(&body, market)).await?
+            })
+            .await?;
+        Ok(symbols.as_ref().clone())
     }
 
     async fn stream(&self, config: &Subscription, sink: &mut Sink) -> Result<()> {
@@ -150,8 +163,20 @@ impl Exchange for Binance {
         }
     }
 
+    fn check_backfill(&self, market: Market) -> Result<()> {
+        self.state(market).cooldown.check()
+    }
+
     async fn backfill(&self, config: &Subscription, first: u64, last: u64) -> Result<Vec<Trade>> {
         recovery::page(self, config, first, last).await
+    }
+
+    async fn recent_backfill(&self, config: &Subscription) -> Result<Vec<Trade>> {
+        recovery::tail(self, config).await
+    }
+
+    async fn trade_head(&self, config: &Subscription) -> Result<Option<crate::model::TradeKey>> {
+        recovery::head(self, config).await
     }
 }
 

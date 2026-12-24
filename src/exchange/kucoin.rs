@@ -2,21 +2,20 @@
 //! require server discovery via a public bullet token.
 mod depth;
 use super::common::{
-    Catalog, Client, Instruments, Pairs, Socket, check_amount, decimal, deserialize_ms, epoch_ms,
-    pace,
+    Catalog, Client, Cooldown, Instruments, Pairs, RestThrottle, Socket, check_trade_amount,
+    decimal, deserialize_ms, epoch_ms, pace,
 };
 use crate::{
     engine::Sink,
     model::{
         Exchange, Feed, HistoryMode, Market, MarketData, Observation, Subscription, Trade, TradeId,
-        now_ms,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue};
 use std::{
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -27,6 +26,27 @@ use tokio::{
 const SPOT: &str = "https://api.kucoin.com/api";
 const FUTURES: &str = "https://api-futures.kucoin.com/api";
 const HANDSHAKE: Duration = Duration::from_secs(10);
+
+// Share the existing conservative REST budget across both markets, including
+// adapter discovery, public WebSocket tokens, Live polls and History pages.
+const REST_SPACING: Duration = Duration::from_millis(200);
+static NEXT_REQUEST: LazyLock<Mutex<Instant>> = LazyLock::new(|| Mutex::new(Instant::now()));
+static COOLDOWN: LazyLock<Arc<Cooldown>> = LazyLock::new(|| Arc::new(Cooldown::named("kucoin")));
+
+pub(super) fn cooldown() -> &'static Cooldown {
+    &COOLDOWN
+}
+
+pub(super) async fn pace_rest() {
+    pace(&NEXT_REQUEST, REST_SPACING).await;
+}
+
+pub(super) fn check_quota(code: &str) -> Result<()> {
+    if matches!(code, "429000" | "429") {
+        return Err(RestThrottle(cooldown().extend(Duration::from_secs(60))).into());
+    }
+    Ok(())
+}
 
 fn base(market: Market) -> &'static str {
     match market {
@@ -43,6 +63,7 @@ struct Envelope<T> {
 
 fn decode<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T> {
     let response: Envelope<T> = serde_json::from_slice(body).context("Invalid KuCoin response")?;
+    check_quota(&response.code)?;
     ensure!(
         response.code == "200000",
         "KuCoin request failed ({})",
@@ -142,9 +163,9 @@ impl Fill<'_> {
         };
         // Spot sends quoted nanoseconds. Futures and REST use JSON integers.
         let trade_ms = epoch_ms(self.time.get().trim_matches('"').parse()?)?;
-        check_amount(&self.price)?;
+        check_trade_amount(&self.price)?;
         let quantity = decimal(self.size.get())?;
-        check_amount(&quantity)?;
+        check_trade_amount(&quantity)?;
         Ok(Trade {
             id: TradeId::Text(self.trade_id),
             price: self.price,
@@ -247,34 +268,29 @@ pub struct Kucoin {
     client: Client,
     spot: Catalog,
     futures: Catalog,
-    next_request: Mutex<Instant>,
     next_connection: Mutex<Instant>,
 }
 
 impl Kucoin {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            client: Client::new()?,
+            client: Client::with_cooldown(Arc::clone(&COOLDOWN))?,
             spot: Catalog::default(),
             futures: Catalog::default(),
-            next_request: Mutex::new(Instant::now()),
             next_connection: Mutex::new(Instant::now()),
         })
     }
 
-    async fn reserve(&self) {
-        // Every public request here costs at most 10 weight. Reserve
-        // at most 1,500 of the shared 2,000 weight per 30 seconds.
-        pace(&self.next_request, Duration::from_millis(200)).await;
-    }
-
     async fn fetch(&self, market: Market) -> Result<Instruments> {
-        self.reserve().await;
         let path = match market {
             Market::Spot => "v2/symbols",
             Market::Futures => "v1/contracts/active",
         };
-        let body = self.client.get(&format!("{}/{path}", base(market))).await?;
+        let url = format!("{}/{path}", base(market));
+        let body = self
+            .client
+            .get_catalog(&url, &NEXT_REQUEST, REST_SPACING)
+            .await?;
         tokio::task::spawn_blocking(move || instruments(&body, market)).await?
     }
 
@@ -296,10 +312,14 @@ impl Kucoin {
 
     async fn socket(&self, market: Market) -> Result<(Socket, Duration, Duration)> {
         pace(&self.next_connection, Duration::from_millis(500)).await;
-        self.reserve().await;
+        pace_rest().await;
         let body = self
             .client
-            .post(&format!("{}/v1/bullet-public", base(market)), json!({}))
+            .post(
+                &format!("{}/v1/bullet-public", base(market)),
+                json!({}),
+                64 << 10,
+            )
             .await?;
         let bullet: Bullet = decode(&body)?;
         let endpoint = match market {
@@ -342,10 +362,8 @@ impl Kucoin {
     async fn interest(&self, wire: &str, sink: &mut Sink) -> Result<()> {
         let url = format!("{SPOT}/ua/v1/market/open-interest?symbol={wire}");
         loop {
-            self.reserve().await;
-            let body = self.client.get(&url).await?;
-            let received = Instant::now();
-            let received_ms = now_ms();
+            pace_rest().await;
+            let (body, received, received_ms) = self.client.sample(&url, sink).await?;
             let [row] = decode::<[Interest; 1]>(&body)?;
             ensure!(row.symbol == wire, "Wrong KuCoin open interest symbol");
             sink.connected();
@@ -376,6 +394,7 @@ impl Exchange for Kucoin {
             Feed::OrderBook,
             Feed::OpenInterest,
             Feed::MarkPrice,
+            Feed::Kline,
         ]
     }
 
@@ -385,6 +404,14 @@ impl Exchange for Kucoin {
 
     fn stream_limit(&self, _market: Market, feed: Feed) -> Option<usize> {
         (feed == Feed::OpenInterest).then_some(16)
+    }
+
+    async fn kline_symbol(&self, config: &Subscription) -> Result<String> {
+        self.wire(config).await
+    }
+
+    async fn reserve_kline(&self, _bars: u64) {
+        pace_rest().await;
     }
 
     async fn pairs(&self, market: Market) -> Result<Vec<String>> {
@@ -408,13 +435,14 @@ impl Exchange for Kucoin {
             Market::Spot => "market/histories",
             Market::Futures => "trade/history",
         };
-        self.reserve().await;
-        let body = self
+        pace_rest().await;
+        let (body, _, received_ms) = self
             .client
-            .get(&format!("{}/v1/{path}?symbol={wire}", base(cfg.market)))
+            .get_timed(
+                &format!("{}/v1/{path}?symbol={wire}", base(cfg.market)),
+                256 << 10,
+            )
             .await?;
-        let received_ms = now_ms();
-        ensure!(body.len() <= 256 << 10, "Oversized KuCoin trade history");
         let mut fills = decode::<Vec<Fill>>(&body)?;
         ensure!(fills.len() <= 100, "Unexpected KuCoin history length");
         // Spot sends oldest first, futures newest first. Keep tie order
@@ -516,5 +544,21 @@ impl Exchange for Kucoin {
                 _ => bail!("Unexpected KuCoin message subject"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn candles_and_live_requests_wait_for_the_catalog_budget() -> Result<()> {
+        let venue = Kucoin::new()?;
+        let _held = NEXT_REQUEST.lock().await;
+        let mut candle = std::pin::pin!(venue.reserve_kline(1));
+        let mut live = std::pin::pin!(pace_rest());
+        assert!(futures_util::poll!(&mut candle).is_pending());
+        assert!(futures_util::poll!(&mut live).is_pending());
+        Ok(())
     }
 }

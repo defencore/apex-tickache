@@ -2,12 +2,16 @@
 //! A new socket always requires a new join. The shared L2 engine projects
 //! the resulting price map to the requested number of levels.
 use super::{
-    Binance, MarketState, deserialize_ms, epoch_ms, pace,
+    Binance, MarketState, deserialize_ms, epoch_ms,
     socket::{Socket, receive},
 };
 use crate::{
     engine::{BookFault, Sink},
-    model::{Market, MarketData, Observation, Subscription, TradeId, now_ms},
+    exchange::{
+        common::fetch_timed,
+        depth::{Levels, Seed},
+    },
+    model::{Market, MarketData, Observation, Subscription, TradeId, books::REST_SEED_DEPTH},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -20,20 +24,11 @@ use tokio::{
     time::{sleep_until, timeout},
 };
 
-type Levels = Vec<[String; 2]>;
-const SEED_DEPTH: usize = 1_000;
 const MAX_BUFFER: usize = 2 << 20;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Seed {
-    last_update_id: u64,
-    bids: Levels,
-    asks: Levels,
-}
+mod refill;
 
 // The socket has already validated UTF-8. Borrow the two header strings
-// for routing and keep only owned book changes in the REST join buffer.
+// for routing and take ownership only of decoded price levels.
 #[derive(Deserialize)]
 struct WireDiff<'a> {
     #[serde(borrow)]
@@ -112,19 +107,41 @@ struct Sequence {
 }
 
 impl Sequence {
+    fn at_seed(market: Market, last: u64) -> Self {
+        Self {
+            market,
+            last,
+            joined: false,
+        }
+    }
+
+    // Spot needs the next ID. USD-M permits equality on the first range
+    // only. Initial joins and reserve refills must make the same decision.
+    fn can_advance(&self, end: u64) -> bool {
+        end > self.last || (end == self.last && self.market == Market::Futures && !self.joined)
+    }
+
     fn accept(&mut self, update: &Diff) -> Result<bool> {
-        // Spot needs the next ID. USD-M requires the snapshot ID itself in
-        // the initial range, then links updates by pu across non-dense IDs.
-        let initial_futures = self.market == Market::Futures && !self.joined;
-        if update.last < self.last || (update.last == self.last && !initial_futures) {
+        if !self.can_advance(update.last) {
             return Ok(false);
         }
+        let initial_futures = self.market == Market::Futures && !self.joined;
         let contiguous = match self.market {
             Market::Spot => update.first <= self.last.saturating_add(1),
             Market::Futures if initial_futures => update.first <= self.last,
             Market::Futures => update.pu == Some(self.last),
         };
-        ensure!(contiguous, BookFault::Sequence);
+        if !contiguous {
+            return Err(anyhow::Error::new(BookFault::Sequence).context(format!(
+                "Binance {:?} depth {} mismatch: previous={}, U={}, u={}, pu={:?}",
+                self.market,
+                if self.joined { "link" } else { "seed" },
+                self.last,
+                update.first,
+                update.last,
+                update.pu,
+            )));
+        }
         self.last = update.last;
         self.joined = true;
         Ok(true)
@@ -140,9 +157,14 @@ impl MarketState {
         // Sample the queue once. Rechecking it here could starve books
         // indefinitely under a steady flow of trade recovery requests.
         let next = *self.next_recovery.lock().await;
-        let cooldown = *self.blocked_until.lock().await;
-        let ready = cooldown.map_or(next, |until| next.max(until));
-        if ready > Instant::now() {
+        let mut ready = next;
+        loop {
+            if let Some(until) = self.cooldown.until() {
+                ready = ready.max(until);
+            }
+            if ready <= Instant::now() {
+                break;
+            }
             sleep_until(ready.into()).await;
         }
         Ok(permit)
@@ -150,29 +172,39 @@ impl MarketState {
 
     // Charge each 1,000-level seed, including retries, against the same
     // weight budget as trade history (50 Spot or 20 USD-M).
-    async fn pace_seed(&self, market: Market) {
-        let spacing = match market {
+    fn seed_spacing(market: Market) -> Duration {
+        match market {
             Market::Spot => Duration::from_millis(800),
             Market::Futures => Duration::from_secs(2),
-        };
-        pace(&self.next_recovery, spacing).await;
+        }
+    }
+
+    async fn pace_seed(&self, market: Market) -> Result<()> {
+        self.cooldown
+            .pace(&self.next_recovery, Self::seed_spacing(market))
+            .await
     }
 }
 
 impl Binance {
-    async fn seed(&self, config: &Subscription) -> Result<Seed> {
+    async fn seed(&self, config: &Subscription) -> Result<(Seed, Instant, u64)> {
         let endpoint = match config.market {
             Market::Spot => "https://data-api.binance.vision/api/v3/depth",
             Market::Futures => "https://fapi.binance.com/fapi/v1/depth",
         };
-        let url = format!("{endpoint}?symbol={}&limit={SEED_DEPTH}", config.symbol);
-        let body = self.get(config.market, &url, 512 << 10).await?;
-        let seed: Seed = serde_json::from_slice(&body).context("Invalid Binance REST depth")?;
-        ensure!(
-            seed.bids.len() <= SEED_DEPTH && seed.asks.len() <= SEED_DEPTH,
-            "Excessive Binance REST depth"
+        let url = format!(
+            "{endpoint}?symbol={}&limit={REST_SEED_DEPTH}",
+            config.symbol
         );
-        Ok(seed)
+        let (body, received, at) = fetch_timed(
+            self.http.get(url),
+            self.state(config.market).cooldown,
+            512 << 10,
+        )
+        .await?;
+        let seed: Seed = serde_json::from_slice(&body).context("Invalid Binance REST depth")?;
+        seed.validate("Binance")?;
+        Ok((seed, received, at))
     }
 
     async fn join_depth(
@@ -211,7 +243,7 @@ impl Binance {
                 Some(permit) => permit,
                 None => state.depth_slot().await?,
             };
-            state.pace_seed(config.market).await;
+            state.pace_seed(config.market).await?;
             Ok::<_, anyhow::Error>(slot)
         };
         tokio::pin!(gate);
@@ -225,33 +257,44 @@ impl Binance {
             }
         };
         let mut size = first.len();
-        let mut buffer = vec![Diff::parse(&first, config)?];
+        let anchor = Diff::parse(&first, config)?;
         drop(first);
+        // Keep the bounded backlog in wire format while REST is in flight.
+        // Materialize one frame at a time after obtaining a usable seed.
+        let mut buffer = Vec::new();
         let mut retries = 0;
-        let mut seed = loop {
+        let (mut seed, mut received, mut at) = loop {
             let fetch = async move {
                 if retries != 0 {
-                    state.pace_seed(config.market).await;
+                    state.pace_seed(config.market).await?;
                 }
                 self.seed(config).await
             };
             tokio::pin!(fetch);
-            let seed = loop {
+            let (seed, instant, ms) = loop {
                 tokio::select! {
                     result = &mut fetch => break result?,
                     frame = receive(&mut socket) => {
-                        let (text, _, _) = frame?;
+                        let (text, instant, ms) = frame?;
                         size += text.len();
-                        ensure!(size <= MAX_BUFFER && buffer.len() < 256, BookFault::Sequence);
-                        buffer.push(Diff::parse(&text, config)?);
+                        if size > MAX_BUFFER || buffer.len() >= 255 {
+                            return Err(anyhow::Error::new(BookFault::Sequence)
+                                .context("Binance depth REST join buffer exhausted"));
+                        }
+                        buffer.push((text, instant, ms));
                     }
                 }
             };
-            if seed.last_update_id >= buffer[0].first {
-                break seed;
+            if seed.version >= anchor.first {
+                break (seed, instant, ms);
             }
             retries += 1;
-            ensure!(retries <= 2, BookFault::Sequence);
+            if retries > 2 {
+                return Err(anyhow::Error::new(BookFault::Sequence).context(format!(
+                    "Binance depth REST seed {} behind first update {} after retries",
+                    seed.version, anchor.first
+                )));
+            }
         };
         // A seed newer than the buffer may need another exchange update.
         // Do not hold admission across that unbounded wait or steady state.
@@ -259,29 +302,30 @@ impl Binance {
         if let Some(sink) = sink {
             sink.connected();
         }
-        let mut received = Instant::now();
-        let mut at = now_ms();
-        let mut sequence = Sequence {
-            market: config.market,
-            last: seed.last_update_id,
-            joined: false,
-        };
-        let mut pending = buffer.into_iter();
+        let mut sequence = Sequence::at_seed(config.market, seed.version);
+        let mut pending =
+            std::iter::once(Ok((anchor, received, at))).chain(buffer.into_iter().map(
+                |(text, instant, ms)| Diff::parse(&text, config).map(|diff| (diff, instant, ms)),
+            ));
         let mut latest = None;
         let mut update = loop {
-            let mut diff = if let Some(diff) = pending.next() {
-                diff
+            let (mut diff, instant, ms) = if let Some(diff) = pending.next() {
+                diff?
             } else if let Some(diff) = latest {
                 break diff;
             } else {
                 // The REST response is newer than every buffered update.
                 // Wait for the first range covering the join.
                 let (text, instant, ms) = receive(&mut socket).await?;
-                received = instant;
-                at = ms;
-                Diff::parse(&text, config)?
+                (Diff::parse(&text, config)?, instant, ms)
             };
             if sequence.accept(&diff)? {
+                // Buffered frames can arrive while a compressed REST seed
+                // is being decoded. Use the last input needed by this join.
+                if instant > received {
+                    received = instant;
+                    at = ms;
+                }
                 seed.bids.append(&mut diff.b);
                 seed.asks.append(&mut diff.a);
                 latest = Some(diff);
@@ -297,13 +341,26 @@ impl Binance {
 
     pub(super) async fn depth(&self, config: &Subscription, sink: &mut Sink) -> Result<()> {
         let (mut socket, mut sequence, row, received) = self.join_depth(config, Some(sink)).await?;
-        sink.l2(true, row, None, received).await?;
+        sink.l2(true, row, None, received)
+            .await
+            .with_context(|| format!("Binance depth projection after join at {}", sequence.last))?;
+        let mut refill = refill::Refill::new(self, config);
         loop {
-            let (text, received, ms) = receive(&mut socket).await?;
+            let (text, received, ms) = refill.receive(&mut socket).await?;
             let diff = Diff::parse(&text, config)?;
             if sequence.accept(&diff)? {
-                sink.l2(false, diff.row(ms), None, received).await?;
+                sink.l2(false, diff.row(ms), None, received)
+                    .await
+                    .with_context(|| format!("Binance depth projection at {}", sequence.last))?;
+                if let Err(error) =
+                    sink.refill_depth(|book| refill.after_update(book, sequence.last, text))
+                {
+                    // A rejected refill leaves the original book and its
+                    // finite boundary intact. Never publish a substitute row.
+                    tracing::debug!(%error, symbol=%config.symbol, last=sequence.last, "Rejected depth refill");
+                }
             }
+            sink.depth_frame_done(received);
         }
     }
 }
@@ -313,17 +370,59 @@ mod tests {
     use super::*;
     use crate::model::Feed;
 
-    fn book(market: Market, symbol: &str) -> Subscription {
+    pub(super) fn book(market: Market, symbol: &str) -> Subscription {
         Subscription {
             exchange: "binance".into(),
             symbol: symbol.into(),
             market,
             feed: Feed::OrderBookL2,
+            kline_interval: None,
             interval_minutes: 1,
             retention_hours: 1,
             depth: Some(500),
             update_ms: Some(100),
         }
+    }
+
+    #[test]
+    fn captured_seed_rejects_disordered_or_repeated_prices() -> Result<()> {
+        let data: serde_json::Value =
+            serde_json::from_str(include_str!("../../../web/schemas.json"))?;
+        let capture = &data["binance"]["spot.order_book"]["example"]["original"];
+        let mut seed: Seed = serde_json::from_str(capture.as_str().unwrap())?;
+        seed.validate("Binance")?;
+        seed.bids.swap(0, 1);
+        assert!(seed.validate("Binance").is_err());
+        seed.bids.swap(0, 1);
+        seed.asks.insert(1, seed.asks[0].clone());
+        assert!(seed.validate("Binance").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn captured_futures_diff_requires_the_previous_link_after_the_seed() -> Result<()> {
+        let data: serde_json::Value =
+            serde_json::from_str(include_str!("../../../web/schemas.json"))?;
+        let capture = &data["binance"]["futures.order_book_l2"]["example"];
+        let cfg = book(Market::Futures, capture["symbol"].as_str().unwrap());
+        let diff = Diff::parse(capture["original"].as_str().unwrap(), &cfg)?;
+        let mut sequence = Sequence {
+            market: cfg.market,
+            last: diff.first,
+            joined: false,
+        };
+        assert!(sequence.accept(&diff)?);
+        assert!(!sequence.accept(&diff)?);
+        // A range containing the cursor is sufficient only on the initial join.
+        sequence.last = diff.first;
+        let error = sequence.accept(&diff).unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(BookFault::Sequence)));
+        assert!(error.to_string().contains("link mismatch"));
+        assert_eq!(sequence.last, diff.first);
+        sequence.last = diff.pu.unwrap();
+        assert!(sequence.accept(&diff)?);
+        assert_eq!(sequence.last, diff.last);
+        Ok(())
     }
 
     #[tokio::test]
@@ -355,19 +454,22 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_a_join_preserves_the_shared_recovery_budget() -> Result<()> {
-        let state = MarketState::default();
-        state.pace_seed(Market::Futures).await;
+        use crate::exchange::common::Cooldown;
+        static TEST_CLOCK: std::sync::LazyLock<Cooldown> =
+            std::sync::LazyLock::new(Cooldown::default);
+        let state = MarketState::new(&TEST_CLOCK);
+        state.pace_seed(Market::Futures).await?;
         let deadline = *state.next_recovery.lock().await;
         for cooldown in [false, true] {
             if cooldown {
                 *state.next_recovery.lock().await = Instant::now();
-                *state.blocked_until.lock().await = Some(deadline);
+                state.cooldown.extend(Duration::from_secs(2));
             }
             let mut join = Box::pin(state.depth_slot());
             assert!(futures_util::poll!(&mut join).is_pending());
             assert_eq!(state.depth_joins.available_permits(), 1);
             // The cooldown and pacing mutexes must remain available.
-            assert!(state.blocked_until.try_lock().is_ok());
+            assert_eq!(state.cooldown.until().is_some(), cooldown);
             assert!(state.next_recovery.try_lock().is_ok());
             drop(join);
             assert_eq!(state.depth_joins.available_permits(), 2);

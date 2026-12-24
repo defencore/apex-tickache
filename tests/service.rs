@@ -1,4 +1,6 @@
 //! Black-box checks against a private, temporary service and data directory.
+#[path = "service/candles.rs"]
+mod candles;
 #[path = "service/depth.rs"]
 mod depth;
 
@@ -567,7 +569,26 @@ async fn live_record_replay_and_clear() -> Result<()> {
         .send()
         .await?
         .error_for_status()?;
-    assert_eq!(resume().send().await?.status(), StatusCode::CONFLICT);
+    let conflict = resume().send().await?;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let body: Value = conflict.json().await?;
+    let recovery = &body["recovery"];
+    for path in ["live", "replay", "open", "bootstrap", "snapshots"] {
+        assert_eq!(
+            recovery[format!("{path}_path")],
+            format!("/subscriptions/{id}/{path}")
+        );
+    }
+    let fresh = live()
+        .query(&[("delivery", "admitted"), ("after", cursor)])
+        .send()
+        .await?;
+    assert_eq!(fresh.status(), StatusCode::CONFLICT);
+    let guidance: Value = fresh.json().await?;
+    assert_eq!(
+        guidance["recovery"]["live_path"],
+        format!("/subscriptions/{id}/live?delivery=admitted")
+    );
     s.stop().await
 }
 
@@ -809,6 +830,80 @@ async fn live_storage_limit() -> Result<()> {
         sleep(Duration::from_millis(250)).await;
     }
     s.stop().await
+}
+
+#[tokio::test]
+#[ignore = "Records public Binance Futures trades in two isolated local caches"]
+async fn live_stream_budget_and_conditional_resume() -> Result<()> {
+    let mut service = Service::start_with_limits("", 0, 0).await?;
+    let mut config = json!({"exchange":"binance","market":"futures","symbol":"SOLUSDT",
+        "feed":"agg_trades","interval_minutes":1,"retention_hours":48});
+    let policy = json!({"max_bytes":1,"priority":"low","auto_trim":false});
+    config["cache_policy"] = policy.clone();
+    service
+        .post("subscriptions")
+        .header("if-none-match", "*")
+        .json(&config)
+        .send()
+        .await?
+        .error_for_status()?;
+    config.as_object_mut().unwrap().remove("cache_policy");
+    let mut other = config.clone();
+    other["symbol"] = json!("BTCUSDT");
+    service
+        .post("subscriptions")
+        .json(&other)
+        .send()
+        .await?
+        .error_for_status()?;
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let stream = loop {
+        let status = service.get("status").await?;
+        assert_eq!(status["storage_pressure"]["suspended"], false);
+        let streams = status["subscriptions"].as_array().unwrap();
+        let capped = streams.iter().find(|s| s["symbol"] == "SOLUSDT").unwrap();
+        let active = streams.iter().find(|s| s["symbol"] == "BTCUSDT").unwrap();
+        if capped["state"] == "suspended" && has_live_samples(active) {
+            assert_eq!(capped["storage"]["budget_pressure"], "stream_limit");
+            break capped.clone();
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "The stream limit did not isolate capture"
+        );
+        sleep(Duration::from_millis(300)).await;
+    };
+    let id = stream["id"].as_str().unwrap();
+    let path = format!("subscriptions/{id}");
+    service.restart().await?;
+    let current = service.get(&path).await?;
+    assert_eq!(current["cache_policy"], policy);
+    assert_eq!(current["config_version"], stream["config_version"]);
+    assert_eq!(current["state"], "suspended");
+    assert_eq!(current["received"], 0);
+    service
+        .client
+        .delete(format!("{}/api/v1/{path}", service.address))
+        .bearer_auth(service.token())
+        .send()
+        .await?
+        .error_for_status()?;
+    let paused = service.get(&path).await?;
+    assert_ne!(paused["config_version"], current["config_version"]);
+    for (version, expected) in [
+        (&current["config_version"], 412),
+        (&paused["config_version"], 204),
+    ] {
+        let response = service
+            .post("subscriptions")
+            .header("if-match", version.to_string())
+            .json(&config)
+            .send()
+            .await?;
+        assert_eq!(response.status(), expected);
+    }
+    assert_eq!(service.get(&path).await?["cache_policy"], policy);
+    service.stop().await
 }
 
 #[tokio::test]

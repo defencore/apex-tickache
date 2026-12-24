@@ -1,39 +1,77 @@
 # Rust builds, local tool output and coverage
 /target/
+/dist/
+node_modules/
 **/*.rs.bk
 *.profraw
 *.profdata
 /coverage/
 __pycache__/
-*.pyc
+*.py[cod]
+
+# Local audits, measurements and Pages previews
+/docs/audit-*.md
+/audit-*.md
+/reports/
+/verification/
+/soak*.json
+/capacity*.json
+/pages/
 
 # Tickache state and credentials, including custom data directories
 /data/
+/history/
+/recovery/
+/captures/
+/exports/
+/archives/
+/snapshots/
 **/service.lock
 **/subscriptions.json
-**/subscriptions.tmp
 **/token
-**/token.tmp
 **/reader-token
-**/reader-token.tmp
 **/streams/
 **/history/queue.json
-**/history/queue.tmp
+**/history-cooldowns.json
+**/rest-cooldowns.json
 **/history.quarantine-*/
-*.ndjson
-*.ndjson.gz
-*.ndjson.gz.part
+**/.history-v1-*.json
+*.tmp
+*.part
+*.bak
 *.atj
 *.atc
+*.ndjson
 *.jsonl
-*.jsonl.gz
+*.csv
+*.gz
+*.zst
+*.zip
+*.tar
+*.tgz
+*.lz4
+*.parquet
 *.log
 *.pid
+
+# Keep only the small exchange responses required by offline regression tests.
+/tests/data/*
+!/tests/data/README.md
+!/tests/data/binance.json
+!/tests/data/futures-trades.json
+!/tests/data/market-records.json
+!/tests/data/venue-trades.json
+
+# Local credentials and deployment overrides
 .env
 .env.*
+*.env
+.envrc
 !.env.example
 *.pem
 *.key
+*.p12
+*.pfx
 
 # Local editor and operating system files
 .DS_Store

@@ -99,6 +99,27 @@ struct Slice<'a> {
     bids: Vec<Level<'a>>,
 }
 
+// Choose the actual extreme without sorting or losing decimal precision.
+fn best_level(levels: &[Level<'_>], bids: bool) -> Result<Option<[String; 2]>> {
+    let mut best: Option<[String; 2]> = None;
+    for level in levels {
+        let [p, q] = level.pair()?;
+        ensure!(
+            [&p, &q]
+                .iter()
+                .all(|v| v.bytes().any(|b| matches!(b, b'1'..=b'9'))),
+            "Empty Gate snapshot level"
+        );
+        if best.as_ref().is_none_or(|[prev, _]| {
+            let order = crate::model::price(&p).cmp(&crate::model::price(prev));
+            if bids { order.is_gt() } else { order.is_lt() }
+        }) {
+            best = Some([p, q]);
+        }
+    }
+    Ok(best)
+}
+
 fn book(line: &str, market: Market, feed: Feed, received_ms: u64) -> Result<Option<Record>> {
     let row: Slice<'_> = serde_json::from_str(line)?;
     ensure!(
@@ -119,11 +140,11 @@ fn book(line: &str, market: Market, feed: Feed, received_ms: u64) -> Result<Opti
         }
     } else {
         // A one-sided book is still a snapshot but supplies no two-sided quote.
-        let (Some(bid), Some(ask)) = (row.bids.first(), row.asks.first()) else {
+        let (Some([best_bid, best_bid_qty]), Some([best_ask, best_ask_qty])) =
+            (best_level(&row.bids, true)?, best_level(&row.asks, false)?)
+        else {
             return Ok(None);
         };
-        let [best_bid, best_bid_qty] = bid.pair()?;
-        let [best_ask, best_ask_qty] = ask.pair()?;
         MarketData::BookTicker {
             best_bid,
             best_ask,
@@ -132,7 +153,7 @@ fn book(line: &str, market: Market, feed: Feed, received_ms: u64) -> Result<Opti
             quantity_unit,
         }
     };
-    let observation = Observation {
+    let mut observation = Observation {
         // Earlier hourly snapshots do not carry a sequence ID.
         id: row
             .id
@@ -142,7 +163,10 @@ fn book(line: &str, market: Market, feed: Feed, received_ms: u64) -> Result<Opti
         received_ms,
         data,
     };
-    observation.validate(feed)?;
+    observation.validate_source(feed)?;
+    if feed == Feed::OrderBook {
+        observation.sort_snapshot()?;
+    }
     Ok(Some(Record::Observation(observation)))
 }
 
@@ -282,9 +306,43 @@ mod tests {
     }
 
     #[test]
-    fn hourly_quotes_use_the_first_level_and_fractional_seconds() -> Result<()> {
+    fn hourly_quotes_use_exact_extremes_and_fractional_seconds() -> Result<()> {
         // First row from https://download.gatedata.org/futures_usdt/orderbooks_slice/202611/BTC_USDT-2026110100.gz
         let line = r#"{"id":129647376205,"current":1793491201.306,"update":1793491201.286,"asks":[{"s":33155,"p":"77508.1"},{"s":229,"p":"77509.5"},{"s":700,"p":"77509.6"},{"s":700,"p":"77510.9"},{"s":1,"p":"77511"},{"s":129,"p":"77511.1"},{"s":1,"p":"77511.3"},{"s":1,"p":"77512.1"},{"s":48,"p":"77512.9"},{"s":20915,"p":"77514.2"}],"bids":[{"s":16092,"p":"77508"},{"s":4422,"p":"77500.5"},{"s":2076,"p":"77500.4"},{"s":2,"p":"77500.1"},{"s":12588,"p":"77500"},{"s":645,"p":"77498.3"},{"s":1,"p":"77498"},{"s":1,"p":"77497.1"},{"s":1,"p":"77497"},{"s":2,"p":"77496.9"}]}"#;
+        let mut raw: Slice<'_> = serde_json::from_str(line)?;
+        raw.bids.reverse();
+        raw.asks.reverse();
+        assert_eq!(best_level(&raw.bids, true)?.unwrap()[0], "77508");
+        assert_eq!(best_level(&raw.asks, false)?.unwrap()[0], "77508.1");
+        let mut reversed: serde_json::Value = serde_json::from_str(line)?;
+        for side in ["bids", "asks"] {
+            reversed[side].as_array_mut().unwrap().reverse();
+        }
+        let Some(Record::Observation(snapshot)) = book(
+            &reversed.to_string(),
+            Market::Futures,
+            Feed::OrderBook,
+            now_ms(),
+        )?
+        else {
+            bail!("Expected snapshot")
+        };
+        snapshot.validate(Feed::OrderBook)?;
+        let MarketData::OrderBook { bids, asks, .. } = snapshot.data else {
+            bail!("Expected a complete snapshot")
+        };
+        assert_eq!(bids[0][0], "77508");
+        assert_eq!(asks[0][0], "77508.1");
+        reversed["asks"][0]["p"] = format!("{}0", asks[0][0]).into();
+        assert!(
+            book(
+                &reversed.to_string(),
+                Market::Futures,
+                Feed::OrderBook,
+                now_ms()
+            )
+            .is_err()
+        );
         let link = url(Market::Futures, Feed::BookTicker, "BTC_USDT", "2026110100")?;
         assert!(link.ends_with("futures_usdt/orderbooks_slice/202611/BTC_USDT-2026110100.gz"));
         let Some(Record::Observation(quote)) =

@@ -3,7 +3,10 @@
 //! in different namespaces, so spotMeta.universe must be joined to tokens.
 mod depth;
 
-use super::common::{Catalog, Client, Socket, check_amount, deserialize_ms, pace};
+use super::common::{
+    Catalog, Cooldown, MAX_CATALOG, Socket, check_trade_amount, deserialize_ms, fetch_guarded,
+    http_client, pace,
+};
 use crate::{
     engine::Sink,
     model::{
@@ -29,8 +32,14 @@ const MAX_IDLE: Duration = Duration::from_secs(30);
 // contains ten rows and offers neither a cursor nor a configurable limit.
 const HISTORY_LIMIT: usize = 100;
 
+pub(super) fn cooldown() -> &'static Cooldown {
+    static INFO_COOLDOWN: std::sync::LazyLock<Cooldown> =
+        std::sync::LazyLock::new(|| Cooldown::named("hyperliquid"));
+    &INFO_COOLDOWN
+}
+
 pub struct Hyperliquid {
-    client: Client,
+    client: reqwest::Client,
     spot: Catalog,
     futures: Catalog,
     next_connect: Mutex<std::time::Instant>,
@@ -40,7 +49,7 @@ pub struct Hyperliquid {
 impl Hyperliquid {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            client: Client::new()?,
+            client: http_client()?,
             spot: Catalog::default(),
             futures: Catalog::default(),
             next_connect: Mutex::new(std::time::Instant::now()),
@@ -60,7 +69,13 @@ impl Hyperliquid {
             Market::Futures => "meta",
         };
         self.reserve(20).await;
-        let body = self.client.post(INFO, json!({"type":kind})).await?;
+        let (body, _, _) = fetch_guarded(
+            self.client.post(INFO).json(&json!({"type":kind})),
+            cooldown(),
+            MAX_CATALOG,
+            None,
+        )
+        .await?;
         tokio::task::spawn_blocking(move || instruments(&body, market)).await?
     }
 
@@ -85,13 +100,15 @@ impl Hyperliquid {
         loop {
             self.reserve(2).await;
             let next = Instant::now() + Duration::from_secs(1);
-            let body = self
-                .client
-                .post(INFO, json!({"type":"l2Book","coin":coin}))
-                .await?;
-            let received = std::time::Instant::now();
-            let received_ms = now_ms();
-            ensure!(body.len() <= 65536, "Oversized Hyperliquid order book");
+            let (body, received, received_ms) = fetch_guarded(
+                self.client
+                    .post(INFO)
+                    .json(&json!({"type":"l2Book","coin":coin})),
+                cooldown(),
+                64 << 10,
+                Some(&*sink),
+            )
+            .await?;
             let book: Book<'_> =
                 serde_json::from_slice(&body).context("Invalid Hyperliquid order book")?;
             ensure!(
@@ -344,8 +361,8 @@ impl Fill<'_> {
             "B" => false,
             _ => bail!("Unexpected Hyperliquid trade side"),
         };
-        check_amount(&self.px)?;
-        check_amount(&self.sz)?;
+        check_trade_amount(&self.px)?;
+        check_trade_amount(&self.sz)?;
         // The exchange defines tid as a hash, unique only in combination
         // with the coin and block timestamp. Never infer a sequence from it.
         Ok(Trade {
@@ -391,11 +408,20 @@ impl Exchange for Hyperliquid {
             Feed::OrderBook,
             Feed::OpenInterest,
             Feed::MarkPrice,
+            Feed::Kline,
         ]
     }
 
     fn exchange_limit(&self) -> Option<usize> {
         Some(10)
+    }
+
+    async fn reserve_kline(&self, bars: u64) {
+        self.reserve(20 + bars.div_ceil(60)).await;
+    }
+
+    async fn kline_symbol(&self, config: &Subscription) -> Result<String> {
+        self.coin(config).await
     }
 
     async fn pairs(&self, market: Market) -> Result<Vec<String>> {
@@ -416,12 +442,15 @@ impl Exchange for Hyperliquid {
         );
         let coin = self.coin(config).await?;
         self.reserve(20 + HISTORY_LIMIT.div_ceil(20) as u64).await;
-        let body = self
-            .client
-            .post(INFO, json!({"type":"recentTrades","coin":coin}))
-            .await?;
-        let received_ms = now_ms();
-        ensure!(body.len() <= 65536, "Oversized Hyperliquid trade history");
+        let (body, _, received_ms) = fetch_guarded(
+            self.client
+                .post(INFO)
+                .json(&json!({"type":"recentTrades","coin":coin})),
+            cooldown(),
+            64 << 10,
+            None,
+        )
+        .await?;
         let mut fills: Vec<Fill<'_>> =
             serde_json::from_slice(&body).context("Invalid Hyperliquid trade history")?;
         ensure!(
@@ -647,6 +676,7 @@ async fn live_hyperliquid_history() -> Result<()> {
             market,
             symbol: symbol.into(),
             feed: Feed::Trades,
+            kline_interval: None,
             interval_minutes: 15,
             retention_hours: 48,
             depth: None,

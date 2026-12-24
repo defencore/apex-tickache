@@ -10,7 +10,7 @@ mod watchdog;
 
 use anyhow::{Context, Result, ensure};
 use api::{Action, App};
-use axum::http::HeaderValue;
+use axum::{http::HeaderValue, serve::ListenerExt};
 use std::{
     env,
     net::SocketAddr,
@@ -55,14 +55,35 @@ async fn termination() {
     let _ = signal::ctrl_c().await;
 }
 
+// Engine::shutdown has joined every writer before returning its first error.
+// During an explicit restart the fresh runtime can recover a failed stream
+// from its journal. An ordinary stop must still report a failed final sync.
+fn drained(action: Action, result: Result<()>) -> Result<Action> {
+    if let Err(error) = result {
+        if action != Action::Restart {
+            return Err(error);
+        }
+        tracing::error!(%error, "Writer failed during drain, restarting with journal recovery");
+    }
+    Ok(action)
+}
+
 async fn run(root: PathBuf, bind: SocketAddr, restarting: bool) -> Result<Action> {
     let notifier = watchdog::Notifier::connect()?;
     let listener = TcpListener::bind(bind)
         .await
         .context("Cannot bind API listener")?;
     let bound = listener.local_addr()?;
+    // Small live frames should not wait for a previous frame's ACK.
+    let listener = listener.tap_io(|socket| {
+        if let Err(error) = socket.set_nodelay(true) {
+            tracing::debug!(%error, "Cannot set TCP_NODELAY on API socket");
+        }
+    });
     let origins = origins(bound)?;
-    let history = api::HistoryQueue::open(&root)?;
+    // Validate configuration now. History storage recovery runs separately
+    // once the recorder has started and the API can report its progress.
+    let history = api::HistoryQueue::deferred(&root)?;
     let tokens = Arc::new(files::Tokens::load(&root)?);
     let adapters = exchange::adapters()?;
     let stop = tokio_util::sync::CancellationToken::new();
@@ -97,6 +118,7 @@ async fn run(root: PathBuf, bind: SocketAddr, restarting: bool) -> Result<Action
         result=&mut server=>{result??;Action::Stop},
     };
     tracing::info!(?action, "Draining HTTP requests and writers");
+    engine.drain_progress();
     stop.cancel();
     if !server.is_finished()
         && tokio::time::timeout(Duration::from_secs(10), &mut server)
@@ -107,9 +129,21 @@ async fn run(root: PathBuf, bind: SocketAddr, restarting: bool) -> Result<Action
         server.abort();
     }
     jobs.close();
-    jobs.wait().await;
-    engine.shutdown().await?;
-    Ok(action)
+    engine.drain_progress();
+    let mut remaining = jobs.len();
+    loop {
+        tokio::select! {
+            _ = jobs.wait() => break,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                let pending = jobs.len();
+                if pending < remaining {
+                    engine.drain_progress();
+                    remaining = pending;
+                }
+            }
+        }
+    }
+    drained(action, engine.shutdown().await)
 }
 
 fn main() -> Result<()> {
@@ -127,6 +161,7 @@ fn main() -> Result<()> {
         .unwrap_or_else(|_| "127.0.0.1:8787".into())
         .parse()?;
     let _lock = files::lock(&root)?;
+    exchange::rest::init(&root)?;
     let mut restarting = false;
     loop {
         // A restart creates a new runtime, including fresh listeners, adapters,

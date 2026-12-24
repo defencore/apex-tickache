@@ -2,10 +2,10 @@
 //! never consults the live catalog, which would exclude delisted symbols.
 mod catalog;
 mod decode;
-use super::{archive_books, gate_files, more_files, vision};
+use super::{archive_books, gate_files, kline, more_files, vision};
 use crate::model::{Feed, Market, exchange_key, normalize_symbol};
 use anyhow::{Context, Result, bail, ensure};
-pub(crate) use catalog::{Kind, sources};
+pub(crate) use catalog::{Kind, MergeStrategy, merge_strategy, sources};
 use catalog::{Offer, Period};
 use chrono::{DateTime, Datelike, Months, NaiveDate};
 pub(crate) use decode::Decoder;
@@ -46,9 +46,13 @@ pub(crate) struct Request {
     pub exchange: String,
     pub market: Market,
     pub feed: Feed,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kline_interval: Option<String>,
     pub symbol: String,
     pub from_ms: u64,
     pub to_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_id: Option<u64>,
 }
 
 #[derive(Serialize, Clone, Copy, Eq, PartialEq, Debug)]
@@ -61,6 +65,15 @@ pub(crate) enum Availability {
 
 #[derive(Serialize, Clone)]
 pub(crate) struct Archive {
+    /// An explicit retry of an empty export must bypass both cache layers.
+    #[serde(skip)]
+    pub refresh: bool,
+    /// Additional sources for OKX trade joins are internal to the export.
+    #[serde(skip)]
+    pub guard: bool,
+    /// Resume rebuilds the preceding ID set without emitting committed rows.
+    #[serde(skip)]
+    pub replay: bool,
     #[serde(skip)]
     pub alternatives: Vec<String>,
     pub date: String,
@@ -82,6 +95,66 @@ pub(crate) struct Plan {
     pub archives: Vec<Archive>,
 }
 
+impl Plan {
+    /// The last hour of an OKX trade file requires the next UTC+8
+    /// day, which cannot be available until that next day closes.
+    pub(crate) fn usable_end(&self, file: &Archive, now: u64) -> u64 {
+        if self.request.exchange == "okx"
+            && self.request.feed == Feed::Trades
+            && file.end_ms + DAY > now
+        {
+            file.end_ms - HOUR
+        } else {
+            file.end_ms
+        }
+    }
+
+    /// Expand only the execution plan. The public calendar and durable
+    /// checkpoint numbers always refer to the requested nominal days.
+    pub(crate) fn guard_okx(&mut self, now: u64, resumed: bool) -> Result<()> {
+        if self.request.exchange != "okx"
+            || self.request.feed != Feed::Trades
+            || self.archives.is_empty()
+        {
+            return Ok(());
+        }
+        let first = self.archives[0].start_ms;
+        let last = self.archives.last().unwrap().end_ms;
+        let refresh = self.archives[0].refresh;
+        let adjacent = |start: u64, replay: bool| -> Result<Archive> {
+            let date = DateTime::from_timestamp_millis((start + 8 * HOUR).try_into()?)
+                .context("Invalid OKX date")?
+                .date_naive()
+                .to_string();
+            Ok(Archive {
+                refresh,
+                guard: true,
+                replay,
+                url: self.request.archive_url(&self.instrument, &date)?,
+                date,
+                start_ms: start,
+                end_ms: start + DAY,
+                checksum_url: None,
+                alternatives: Vec::new(),
+                bytes: None,
+                status: if start + DAY > now {
+                    Availability::Missing
+                } else {
+                    Availability::Unknown
+                },
+            })
+        };
+        if resumed || self.request.from_ms < first + HOUR {
+            let before = adjacent(first - DAY, resumed)?;
+            self.archives.insert(0, before);
+        }
+        if self.request.window().end > last - HOUR {
+            self.archives.push(adjacent(last, false)?);
+        }
+        Ok(())
+    }
+}
+
 impl Request {
     // Only explicitly selected recent fills can use an open end. Keep the
     // 24-hour cap even while the exchange is handling the HTTP request.
@@ -92,7 +165,17 @@ impl Request {
                 .unwrap_or_else(|| self.from_ms.saturating_add(DAY))
     }
 
-    pub(crate) fn plan(mut self, now: u64) -> Result<Plan> {
+    pub(crate) fn plan(self, now: u64) -> Result<Plan> {
+        self.build_plan(now, true)
+    }
+
+    // Recovery reads local metadata. Rolling retention limits and the age
+    // of an open-ended trade query are checked again before any execution.
+    pub(crate) fn restore_plan(self, now: u64) -> Result<Plan> {
+        self.build_plan(now, false)
+    }
+
+    fn build_plan(mut self, now: u64, check_retention: bool) -> Result<Plan> {
         self.exchange = exchange_key(&self.exchange);
         self.symbol = normalize_symbol(&self.symbol)?;
         ensure!(
@@ -100,7 +183,15 @@ impl Request {
                 || (self.source == Some(Kind::Recent) && self.feed == Feed::Trades),
             "Specify to_ms unless requesting recent individual trades"
         );
-        let end = self.to_ms.unwrap_or(now);
+        // A completed recent export cannot grow after retrieval. Use the
+        // original hard limit for restoration, even after 24 hours pass.
+        let end = self.to_ms.unwrap_or_else(|| {
+            if check_retention {
+                now
+            } else {
+                now.min(self.window().end)
+            }
+        });
         ensure!(
             self.from_ms >= START && self.from_ms < end && end <= now,
             "Use a past UTC interval with 2017-01-01 <= from_ms < to_ms <= now"
@@ -110,6 +201,39 @@ impl Request {
             .find(|o| o.feed == self.feed && self.source.is_none_or(|kind| kind == o.source))
             .context("Unsupported historical source. Check /history/sources.")?;
         self.source = Some(option.source);
+        if let Some(after_id) = self.after_id {
+            ensure!(
+                option.source == Kind::Recent
+                    && super::history_trades::supports_after_id(&self.exchange, self.feed)
+                    && after_id < u64::MAX,
+                "after_id requires Binance recent agg_trades and an ID below u64::MAX"
+            );
+        }
+        if self.feed == Feed::Kline {
+            let interval = self.kline_interval.get_or_insert_with(|| "1m".to_owned());
+            ensure!(
+                option.kline_intervals.contains(&interval.as_str()),
+                "Unsupported kline_interval. Check /history/sources."
+            );
+            ensure!(
+                end - self.from_ms <= MAX_DAYS * DAY,
+                "Select up to {MAX_DAYS} days per Kline request"
+            );
+            if check_retention {
+                kline::validate_range(
+                    &self.exchange,
+                    self.market,
+                    interval,
+                    self.from_ms..end,
+                    now,
+                )?;
+            }
+        } else {
+            ensure!(
+                self.kline_interval.is_none(),
+                "kline_interval requires feed=kline"
+            );
+        }
         let quote = option
             .quotes
             .iter()
@@ -127,9 +251,19 @@ impl Request {
                 "Conversion modes apply only to exchange files"
             );
             ensure!(
-                end - self.from_ms <= DAY,
+                self.feed == Feed::Kline || end - self.from_ms <= DAY,
                 "Public API history accepts intervals up to 24 hours"
             );
+            // Restore legacy ready jobs unchanged. Jobs that need a fresh
+            // download validate today's venue limit again before execution.
+            if check_retention && let Some(limits) = option.recent_limits {
+                ensure!(
+                    end - self.from_ms <= limits.max_request_ms,
+                    "Select at most {} hour(s) per recent {} request",
+                    limits.max_request_ms / HOUR,
+                    self.exchange,
+                );
+            }
             return Ok(Plan {
                 instrument: self.symbol.clone(),
                 schema_version,
@@ -194,6 +328,9 @@ impl Request {
                 Vec::new()
             };
             archives.push(Archive {
+                refresh: false,
+                guard: false,
+                replay: false,
                 date,
                 start_ms,
                 end_ms,
@@ -329,9 +466,121 @@ mod tests {
             market: Market::Futures,
             symbol: "sol/usdt".into(),
             feed: Feed::Trades,
+            kline_interval: None,
             from_ms: ms(from),
             to_ms: Some(ms(to)),
+            after_id: None,
         }
+    }
+
+    #[test]
+    fn mexc_aggregate_enforces_the_advertised_hour_before_fetching() -> Result<()> {
+        let mut q = range("mexc", "2025-01-01T00:00:00Z", "2025-01-01T01:00:00Z");
+        q.market = Market::Spot;
+        q.feed = Feed::AggTrades;
+        q.source = Some(Kind::Recent);
+        let now = q.window().end + DAY;
+        assert_eq!(q.clone().plan(now)?.request.window(), q.window());
+        for span in [HOUR + 1, 12 * HOUR] {
+            q.to_ms = Some(q.from_ms + span);
+            assert!(q.clone().plan(now).is_err());
+            assert_eq!(q.clone().restore_plan(now)?.request.window(), q.window());
+        }
+        q.feed = Feed::Trades;
+        assert!(q.plan(now).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn kline_source_checks_interval_and_has_its_own_time_limit() -> Result<()> {
+        let mut q = range("binance", "2025-01-01T00:00:00Z", "2025-02-01T00:00:00Z");
+        q.feed = Feed::Kline;
+        let now = q.window().end + DAY;
+        let plan = q.clone().plan(now)?;
+        assert_eq!(plan.schema_version, 2);
+        assert_eq!(plan.request.source, Some(Kind::Samples));
+        assert_eq!(plan.request.kline_interval.as_deref(), Some("1m"));
+        assert!(plan.archives.is_empty());
+        q.kline_interval = Some("15m".to_string());
+        assert!(q.clone().plan(now).is_ok());
+        for bad in [
+            Request {
+                kline_interval: Some("1M".into()),
+                ..q.clone()
+            },
+            Request {
+                to_ms: Some(now),
+                ..q.clone()
+            },
+            Request {
+                to_ms: None,
+                ..q.clone()
+            },
+            Request {
+                source: Some(Kind::Recent),
+                ..q.clone()
+            },
+            Request {
+                source: Some(Kind::Archive),
+                ..q.clone()
+            },
+            Request {
+                conversion: Conversion::Parallel,
+                ..q.clone()
+            },
+            Request {
+                feed: Feed::Trades,
+                ..q
+            },
+        ] {
+            assert!(bad.plan(now).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn okx_calendar_guards_follow_the_actual_clip_and_nominal_checkpoints() -> Result<()> {
+        let request = range("okx", "2024-02-28T16:00:00Z", "2024-02-29T16:00:00Z");
+        let from = request.from_ms;
+        let end = request.window().end;
+        let mut plan = request.clone().plan(end)?;
+        assert_eq!(plan.archives.len(), 1);
+        plan.guard_okx(end, false)?;
+        assert_eq!(plan.archives.len(), 3);
+        assert_eq!(plan.archives[0].date, "2024-02-28");
+        assert!(plan.archives[0].guard);
+        assert!(!plan.archives[1].guard);
+        assert_eq!(plan.archives[2].date, "2024-03-01");
+        assert_eq!(plan.archives[2].status, Availability::Missing);
+
+        for (a, b, n) in [(HOUR, HOUR, 1), (HOUR - 1, HOUR, 2), (HOUR, HOUR - 1, 2)] {
+            let mut clipped = Request {
+                from_ms: from + a,
+                to_ms: Some(end - b),
+                ..request.clone()
+            }
+            .plan(end + DAY)?;
+            clipped.guard_okx(end + DAY, false)?;
+            assert_eq!(clipped.archives.len(), n);
+        }
+
+        let long = Request {
+            to_ms: Some(from + 31 * DAY),
+            ..request
+        };
+        let now = from + 33 * DAY;
+        let mut full = long.clone().plan(now)?;
+        assert_eq!(full.archives.len(), 31);
+        full.guard_okx(now, false)?;
+        assert_eq!(full.archives.len(), 33);
+        let mut resumed = long.plan(now)?;
+        resumed.archives.drain(..25);
+        resumed.guard_okx(now, true)?;
+        assert_eq!(resumed.archives.len(), 8);
+        assert!(resumed.archives[0].replay);
+        assert_eq!(resumed.archives[0].url, full.archives[25].url);
+        assert!(resumed.archives[1..].iter().all(|f| !f.replay));
+        Ok(())
     }
 
     #[test]
@@ -455,6 +704,17 @@ mod tests {
         let recent = query().plan(now)?;
         assert_eq!(recent.request.window().end, recent.request.from_ms + DAY);
         assert!(query().plan(now + DAY).is_err());
+        let restored = query().restore_plan(now + DAY)?;
+        assert_eq!(restored.request.window(), recent.request.window());
+        assert!(restored.request.plan(now + DAY).is_err());
+        assert!(
+            Request {
+                to_ms: Some(now + DAY),
+                ..query()
+            }
+            .restore_plan(now + DAY)
+            .is_err()
+        );
         assert!(
             Request {
                 source: None,

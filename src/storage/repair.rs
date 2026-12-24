@@ -2,6 +2,13 @@
 //! The live writer owns publication. These functions only read a specific
 //! revision and prepare a disposable candidate on a blocking thread.
 
+mod blocks;
+mod cursor;
+mod space;
+pub(crate) use blocks::BlockIndex;
+pub(crate) use cursor::TradeCursor;
+pub(crate) use space::{Budget, Space};
+
 use super::{Archive, MAX_ROW, archive_path};
 use crate::model::{Snapshot, Trade, TradeId};
 use anyhow::{Context, Result, ensure};
@@ -10,12 +17,13 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
+    ops::Range,
     path::{Path, PathBuf},
 };
 
 // Validate the original member while the recovery scan already reads it.
 // A metadata-only update can also index a legacy archive without rewriting it.
-struct MemberReader {
+pub(super) struct MemberReader {
     file: io::Take<File>,
     hash: Sha256,
 }
@@ -28,6 +36,62 @@ impl Read for MemberReader {
     }
 }
 
+impl MemberReader {
+    pub(super) fn open(dir: &Path, snapshot: &Snapshot) -> Result<Self> {
+        let file = File::open(archive_path(dir, snapshot))?;
+        ensure!(
+            snapshot.valid_archive_size(file.metadata()?.len()),
+            "Archive size mismatch"
+        );
+        Ok(Self {
+            file: file.take(snapshot.bytes),
+            hash: Sha256::new(),
+        })
+    }
+
+    // Hash the part of the compressed stream that a replay page skips.
+    fn hash_until(&mut self, remaining: u64, cancelled: &impl Fn() -> bool) -> Result<()> {
+        ensure!(remaining <= self.file.limit(), "Invalid archive offset");
+        if remaining == self.file.limit() {
+            return Ok(());
+        }
+        let mut buffer = [0; 64 * 1024];
+        while self.file.limit() > remaining {
+            ensure!(!cancelled(), "Trade replay cancelled");
+            let count = (self.file.limit() - remaining).min(buffer.len() as u64) as usize;
+            ensure!(
+                self.read(&mut buffer[..count])? > 0,
+                "Truncated archive member"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self, snapshot: &Snapshot) -> Result<String> {
+        ensure!(self.file.limit() == 0, "Truncated archive member");
+        let digest = format!("{:x}", self.hash.finalize());
+        ensure!(
+            snapshot.sha256.as_ref().is_none_or(|old| old == &digest),
+            "Archive SHA-256 mismatch"
+        );
+        Ok(digest)
+    }
+}
+
+/// Recheck a previously decoded member before serving buffered rows. A fresh
+/// file descriptor detects expiry and the digest covers even same-size edits.
+pub(crate) fn recheck_member(
+    dir: &Path,
+    snapshot: &Snapshot,
+    cancelled: &impl Fn() -> bool,
+) -> Result<()> {
+    ensure!(snapshot.sha256.is_some(), "Unhashed archive member");
+    let mut member = MemberReader::open(dir, snapshot)?;
+    member.hash_until(0, cancelled)?;
+    member.finish(snapshot)?;
+    Ok(())
+}
+
 /// Reading through the end of a single gzip member also verifies the CRC.
 /// Never publish a revision built from a truncated or mismatched source file.
 pub(crate) fn scan_trades(
@@ -35,43 +99,23 @@ pub(crate) fn scan_trades(
     snapshot: &Snapshot,
     mut visit: impl FnMut(u64, Trade, &[u8]) -> Result<()>,
 ) -> Result<String> {
-    ensure!(
-        snapshot.start_ms < snapshot.end_ms
-            && snapshot.rows > 0
-            && snapshot.recovered < snapshot.rows
-            && (snapshot.partial || (snapshot.gaps == 0 && snapshot.recovered == 0)),
-        "Invalid snapshot metadata"
-    );
-    let file = File::open(archive_path(dir, snapshot))?;
-    ensure!(
-        snapshot.valid_archive_size(file.metadata()?.len()),
-        "Archive size mismatch"
-    );
-    let member = MemberReader {
-        file: file.take(snapshot.bytes),
-        hash: Sha256::new(),
-    };
-    let mut reader = BufReader::new(GzDecoder::new(BufReader::new(member)));
-    let mut line = Vec::with_capacity(256);
-    let (mut rows, mut recovered) = (0u64, 0u64);
-    loop {
-        line.clear();
-        let n = reader
-            .by_ref()
-            .take(MAX_ROW as u64 + 1)
-            .read_until(b'\n', &mut line)?;
-        if n == 0 {
-            break;
-        }
+    scan_replay(dir, snapshot, false, |n, row, bytes, _| {
+        visit(n, row, bytes)
+    })
+    .map(|(digest, _)| digest)
+}
+
+pub(crate) fn scan_replay(
+    dir: &Path,
+    snapshot: &Snapshot,
+    index: bool,
+    mut visit: impl FnMut(u64, Trade, &[u8], Range<usize>) -> Result<()>,
+) -> Result<(String, Option<BlockIndex>)> {
+    let mut recovered = 0;
+    let digest = scan_trade_lines(dir, snapshot, index, |rows, line, blocks| {
+        let trade: Trade = serde_json::from_slice(line).context("Invalid snapshot trade")?;
         ensure!(
-            n <= MAX_ROW && line.ends_with(b"\n"),
-            "Invalid snapshot line"
-        );
-        let trade: Trade = serde_json::from_slice(&line).context("Invalid snapshot trade")?;
-        ensure!(
-            rows < snapshot.rows
-                && trade.id != TradeId::Absent
-                && (rows > 0 || trade.id == snapshot.first_id),
+            trade.id != TradeId::Absent && (rows > 0 || trade.id == snapshot.first_id),
             "Invalid snapshot trade"
         );
         if rows == snapshot.rows - 1 {
@@ -90,7 +134,55 @@ pub(crate) fn scan_trades(
                 "Observed trade outside its receive interval"
             );
         }
-        visit(rows, trade, &line)?;
+        visit(rows, trade, line, blocks)
+    })?;
+    ensure!(
+        recovered == snapshot.recovered,
+        "Archive contents disagree with snapshot metadata"
+    );
+    Ok(digest)
+}
+
+fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<bool> {
+    line.clear();
+    let n = reader.take(MAX_ROW as u64 + 1).read_until(b'\n', line)?;
+    ensure!(
+        n == 0 || (n <= MAX_ROW && line.ends_with(b"\n")),
+        "Invalid snapshot line"
+    );
+    Ok(n > 0)
+}
+
+/// Check member length, gzip framing, SHA-256, line boundaries and row count.
+fn scan_trade_lines(
+    dir: &Path,
+    snapshot: &Snapshot,
+    index: bool,
+    mut visit: impl FnMut(u64, &[u8], Range<usize>) -> Result<()>,
+) -> Result<(String, Option<BlockIndex>)> {
+    ensure!(
+        snapshot.start_ms < snapshot.end_ms
+            && snapshot.rows > 0
+            && snapshot.recovered < snapshot.rows
+            && (snapshot.partial || (snapshot.gaps == 0 && snapshot.recovered == 0)),
+        "Invalid snapshot metadata"
+    );
+    let member = MemberReader::open(dir, snapshot)?;
+    let scan = blocks::Scan::new(member, snapshot, index)?;
+    let input = if scan.index.is_some() {
+        BufReader::with_capacity(blocks::BLOCK, scan)
+    } else {
+        BufReader::new(scan)
+    };
+    let mut reader = BufReader::new(GzDecoder::new(input));
+    let mut previous = 0;
+    let mut line = Vec::with_capacity(256);
+    let mut rows = 0u64;
+    while read_line(&mut reader, &mut line)? {
+        ensure!(rows < snapshot.rows, "Too many archive rows");
+        let next = reader.get_ref().get_ref().get_ref().position();
+        visit(rows, &line, blocks::guard(previous, next))?;
+        previous = next;
         rows += 1;
     }
     let mut member = reader.into_inner().into_inner();
@@ -98,13 +190,9 @@ pub(crate) fn scan_trades(
         member.fill_buf()?.is_empty(),
         "Unexpected trailing archive data"
     );
-    let digest = format!("{:x}", member.into_inner().hash.finalize());
+    let digest = member.into_inner().finish(snapshot)?;
     ensure!(
-        snapshot.sha256.as_ref().is_none_or(|old| old == &digest),
-        "Archive SHA-256 mismatch"
-    );
-    ensure!(
-        rows == snapshot.rows && recovered == snapshot.recovered,
+        rows == snapshot.rows,
         "Archive contents disagree with snapshot metadata"
     );
     Ok(digest)
@@ -115,27 +203,20 @@ pub(crate) fn scan_trades(
 fn scan(
     dir: &Path,
     snapshot: &Snapshot,
+    space: &Space,
     mut visit: impl FnMut(u64, u64, u64, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    let first = snapshot
-        .first_id
-        .number()
-        .context("Expected numeric first ID")?;
     let last = snapshot
         .last_id
         .number()
         .context("Expected numeric last ID")?;
-    // Subtract rows - 1 first. The full inclusive ID span may exceed u64.
-    let lower = snapshot
-        .rows
-        .checked_sub(1)
-        .and_then(|n| last.checked_sub(n))
-        .and_then(|n| n.checked_sub(snapshot.gaps))
-        .context("Invalid snapshot ID span")?;
-    ensure!(lower <= first && first <= last, "Invalid snapshot bounds");
+    let lower = super::integrity::lower_bound(snapshot).context("Invalid snapshot ID span")?;
     let mut expected = Some(lower);
     let mut missing = 0;
-    scan_trades(dir, snapshot, |_, trade, line| {
+    scan_trades(dir, snapshot, |row, trade, line| {
+        if row.is_multiple_of(1024) {
+            space.check()?;
+        }
         let id = trade.id.number().context("Expected numeric trade ID")?;
         let next = expected.context("Trade ID overflow")?;
         ensure!(
@@ -151,27 +232,79 @@ fn scan(
     Ok(())
 }
 
-/// Up to 128 inclusive missing-ID ranges, in ascending order.
-pub(crate) fn ranges(dir: &Path, snapshot: &Snapshot, from: u64) -> Result<Vec<(u64, u64)>> {
-    let mut gaps = Vec::new();
-    scan(dir, snapshot, |next, id, _, _| {
+/// A bounded prefix of the inclusive missing-ID ranges, in ascending order.
+/// A short HTTP response is independent of whether this scan was truncated.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Ranges {
+    pub intervals: Vec<(u64, u64)>,
+    pub truncated: bool,
+}
+
+pub(crate) fn ranges(dir: &Path, snapshot: &Snapshot, from: u64, space: &Space) -> Result<Ranges> {
+    limited_ranges(dir, snapshot, from, space, 128)
+}
+
+fn limited_ranges(
+    dir: &Path,
+    snapshot: &Snapshot,
+    from: u64,
+    space: &Space,
+    limit: usize,
+) -> Result<Ranges> {
+    let mut gaps = Ranges::default();
+    scan(dir, snapshot, space, |next, id, _, _| {
         let start = next.max(from);
-        if start < id && gaps.len() < 128 {
-            gaps.push((start, id - 1));
+        if start < id {
+            if gaps.intervals.len() < limit {
+                gaps.intervals.push((start, id - 1));
+            } else {
+                gaps.truncated = true;
+            }
         }
         Ok(())
     })?;
     Ok(gaps)
 }
 
+/// Intersect a validated ascending public page with *all* holes in one
+/// streaming pass. The count excludes IDs older than a proven tail floor.
+pub(crate) fn match_tail(
+    dir: &Path,
+    snapshot: &Snapshot,
+    floor: u64,
+    rows: &[Trade],
+    space: &Space,
+) -> Result<(u64, Vec<Trade>)> {
+    let mut available = 0;
+    let mut fills = Vec::new();
+    let mut page = rows.iter().peekable();
+    scan(dir, snapshot, space, |next, id, _, _| {
+        let from = next.max(floor);
+        if from < id {
+            available += id - from;
+            while let Some(row) = page.next_if(|t| t.id.number() < Some(id)) {
+                if row.id.number() >= Some(from) {
+                    fills.push(row.clone());
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok((available, fills))
+}
+
 #[derive(Debug)]
 pub(crate) struct Prepared {
     pub base_recovered: u64,
+    pub(super) anchor_window: Option<u64>,
+    pub(super) watch: Option<super::reconcile::Watch>,
+    pub(super) inserted: Vec<crate::model::TradeKey>,
+    pub(super) checked: Vec<crate::model::Interruption>,
     pub path: PathBuf,
     pub snapshot: Snapshot,
 }
 
-type ArchiveWriter = GzEncoder<Archive>;
+pub(super) type ArchiveWriter = GzEncoder<space::Output>;
 
 impl Prepared {
     pub(super) fn new(snapshot: &Snapshot) -> Self {
@@ -183,12 +316,18 @@ impl Prepared {
         snapshot.source_rows = Some(0);
         Self {
             base_recovered: snapshot.recovered,
+            anchor_window: None,
+            watch: None,
+            inserted: Vec::new(),
+            checked: Vec::new(),
             path: PathBuf::new(),
             snapshot,
         }
     }
 
-    pub(super) fn create(&mut self, dir: &Path) -> Result<ArchiveWriter> {
+    pub(super) fn create(&mut self, dir: &Path, space: &Space) -> Result<ArchiveWriter> {
+        let bytes = self.snapshot.bytes;
+        let claim = space.claim(bytes)?;
         let path = dir
             .join(self.snapshot.start_ms.to_string())
             .join(format!(".repair-{:032x}", rand::random::<u128>()));
@@ -197,13 +336,16 @@ impl Prepared {
             .create_new(true)
             .open(&path)?;
         self.path = path;
-        Ok(GzEncoder::new(Archive::new(file), Compression::fast()))
+        Ok(GzEncoder::new(
+            space::Output::new(Archive::new(file), space, claim, bytes),
+            Compression::fast(),
+        ))
     }
 
     pub(super) fn finish(&mut self, output: ArchiveWriter, added: u64) -> Result<()> {
         let writer = output.finish()?;
         if added > 0 {
-            let (bytes, digest) = writer.finish()?;
+            let (bytes, digest) = writer.archive.finish()?;
             self.snapshot.rows = self
                 .snapshot
                 .rows
@@ -221,7 +363,7 @@ impl Prepared {
 
 impl Drop for Prepared {
     fn drop(&mut self) {
-        // Successful publication renames this file, so the old path is gone.
+        // Publication releases ownership once the sidecar selects this file.
         if !self.path.as_os_str().is_empty() {
             let _ = fs::remove_file(&self.path);
         }
@@ -242,7 +384,17 @@ pub(super) fn write_fill(
     Ok(())
 }
 
-pub(crate) fn prepare(dir: &Path, snapshot: &Snapshot, mut fills: Vec<Trade>) -> Result<Prepared> {
+#[cfg(test)]
+pub(crate) fn prepare(dir: &Path, snapshot: &Snapshot, fills: Vec<Trade>) -> Result<Prepared> {
+    prepare_guarded(dir, snapshot, fills, &Space::testing())
+}
+
+pub(crate) fn prepare_guarded(
+    dir: &Path,
+    snapshot: &Snapshot,
+    mut fills: Vec<Trade>,
+    space: &Space,
+) -> Result<Prepared> {
     ensure!(
         fills.iter().all(|t| t.id.number().is_some()),
         "Expected numeric repair IDs"
@@ -252,11 +404,13 @@ pub(crate) fn prepare(dir: &Path, snapshot: &Snapshot, mut fills: Vec<Trade>) ->
     let mut fills = fills.into_iter().peekable();
 
     let mut candidate = Prepared::new(snapshot);
-    let mut output = candidate.create(dir)?;
+    let mut output = candidate.create(dir, space)?;
     let mut encoded = Vec::with_capacity(256);
     let mut inserted = 0u64;
-    scan(dir, snapshot, |next, id, trade_ms, line| {
-        candidate.snapshot.note_source(trade_ms);
+    // Borrow once so the scan never checks Arc ownership for every row.
+    let index = &mut *candidate.snapshot;
+    scan(dir, snapshot, space, |next, id, trade_ms, line| {
+        index.note_source(trade_ms);
         // Ignore page overlap, including rows already present in the archive.
         // Never extrapolate a tail beyond the last observed ID.
         while let Some(fill) = fills.next_if(|t| t.id.number() < Some(id)) {
@@ -264,10 +418,10 @@ pub(crate) fn prepare(dir: &Path, snapshot: &Snapshot, mut fills: Vec<Trade>) ->
             if key < next {
                 continue;
             }
-            candidate.snapshot.note_source(fill.trade_ms);
+            index.note_source(fill.trade_ms);
             write_fill(&mut output, &mut encoded, fill)?;
             if inserted == 0 && Some(key) < snapshot.first_id.number() {
-                candidate.snapshot.first_id = TradeId::Numeric(key);
+                index.first_id = TradeId::Numeric(key);
             }
             inserted += 1;
         }
@@ -300,6 +454,7 @@ mod tests {
             symbol: "SOLUSDT".into(),
             market: Market::Futures,
             feed: Feed::Trades,
+            kline_interval: None,
             interval_minutes: 1,
             retention_hours: 48,
             depth: None,
@@ -311,7 +466,7 @@ mod tests {
         row.id.number().unwrap()
     }
 
-    fn sealed(dir: &Path, trades: &[Trade], indices: &[usize]) -> Result<Store> {
+    pub(super) fn sealed(dir: &Path, trades: &[Trade], indices: &[usize]) -> Result<Store> {
         let cfg = config();
         let first = trades[indices[0]].received_ms;
         let mut store = Store::open(dir, &cfg, first, IdPolicy::Sequential)?;
@@ -334,6 +489,66 @@ mod tests {
     }
 
     #[test]
+    fn repair_claims_share_space_with_history_and_leave_old_bytes_on_failure() -> Result<()> {
+        use crate::metrics::Host;
+        let root = tempdir()?;
+        let dir = root.path();
+        let trades = recorded_trades();
+        let store = sealed(dir, &trades, &[1, 6])?;
+        let old = &store.snapshots()[0];
+        let path = archive_path(dir, old);
+        let before = fs::read(&path)?;
+        let floor = 1024;
+        // Leave one byte above the reserve after charging the source.
+        let host = Host::test_disk(old.bytes + floor + 1);
+        let budget = Budget::default();
+        let (space, stop) = budget.clone().session();
+        assert!(space.preflight(1).is_err());
+        budget.bind(tokio::sync::watch::channel(host.clone()).1, floor);
+        space.preflight(old.bytes)?;
+        let fills = trades[2..6].to_vec();
+        let expected = prepare(dir, old, fills.clone())?;
+        assert!(expected.snapshot.bytes > old.bytes);
+        drop(expected);
+        let error = prepare_guarded(dir, old, fills, &space).unwrap_err();
+        assert!(error.to_string().contains("free space"));
+        assert!(host.history_write(floor, 1).is_none());
+        assert_eq!(fs::read(path)?, before);
+        assert!(
+            fs::read_dir(dir.join(old.start_ms.to_string()))?.all(|file| !file
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".repair-"))
+        );
+        drop(stop);
+        assert!(
+            ranges(dir, old, 0, &space)
+                .unwrap_err()
+                .to_string()
+                .contains("stopped")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_range_buffer_distinguishes_a_truncated_scan_from_the_last_page() -> Result<()> {
+        let root = tempdir()?;
+        let trades = recorded_trades();
+        let store = sealed(root.path(), &trades, &[1, 4, 6])?;
+        let snapshot = &store.snapshots()[0];
+        let space = Space::testing();
+        let first = limited_ranges(root.path(), snapshot, 0, &space, 1)?;
+        assert!(first.truncated);
+        assert_eq!(first.intervals, [(id(&trades[2]), id(&trades[3]))]);
+        let next = first.intervals[0].1 + 1;
+        let last = limited_ranges(root.path(), snapshot, next, &space, 1)?;
+        assert!(!last.truncated);
+        assert_eq!(last.intervals, [(id(&trades[5]), id(&trades[5]))]);
+        Ok(())
+    }
+
+    #[test]
     fn unordered_overlapping_pages_only_fill_known_holes() -> Result<()> {
         let root = tempdir()?;
         let dir = root.path();
@@ -341,20 +556,37 @@ mod tests {
         let mut store = sealed(dir, &trades, &[1, 4, 6])?;
         let original = &store.snapshots()[0];
         assert_eq!(
-            ranges(dir, original, 0)?,
+            ranges(dir, original, 0, &Space::testing())?.intervals,
             [
                 (id(&trades[2]), id(&trades[3])),
                 (id(&trades[5]), id(&trades[5]))
             ]
         );
         assert_eq!(
-            ranges(dir, original, id(&trades[3]))?,
+            ranges(dir, original, id(&trades[3]), &Space::testing())?.intervals,
             [
                 (id(&trades[3]), id(&trades[3])),
                 (id(&trades[5]), id(&trades[5]))
             ]
         );
-        assert!(ranges(dir, original, id(&trades[6]))?.is_empty());
+        assert!(
+            ranges(dir, original, id(&trades[6]), &Space::testing())?
+                .intervals
+                .is_empty()
+        );
+        let (remaining, fills) =
+            match_tail(dir, original, id(&trades[3]), &trades, &Space::testing())?;
+        assert_eq!(remaining, 2);
+        assert_eq!(
+            fills.iter().map(id).collect::<Vec<_>>(),
+            [id(&trades[3]), id(&trades[5])]
+        );
+        assert_eq!(
+            match_tail(dir, original, id(&trades[6]), &trades, &Space::testing())?.0,
+            0
+        );
+        let (remaining, fills) = match_tail(dir, original, 0, &trades[..2], &Space::testing())?;
+        assert!(remaining == 3 && fills.is_empty());
 
         let page = [7usize, 4, 3, 0, 2, 1, 2, 6]
             .map(|i| trades[i].clone())
@@ -368,7 +600,10 @@ mod tests {
         assert_eq!(read(dir, original)?.len(), 3);
         assert!(store.commit_repair(repaired)?);
         let partial = &store.snapshots()[0];
-        assert_eq!(ranges(dir, partial, 0)?, [(id(&trades[5]), id(&trades[5]))]);
+        assert_eq!(
+            ranges(dir, partial, 0, &Space::testing())?.intervals,
+            [(id(&trades[5]), id(&trades[5]))]
+        );
         let duplicate = prepare(dir, partial, trades[..5].to_vec())?;
         let temporary = duplicate.path.clone();
         assert_eq!(
@@ -387,7 +622,11 @@ mod tests {
             (6, 0, 3)
         );
         assert!(complete.partial);
-        assert!(ranges(dir, complete, 0)?.is_empty());
+        assert!(
+            ranges(dir, complete, 0, &Space::testing())?
+                .intervals
+                .is_empty()
+        );
         let actual = read(dir, complete)?;
         let mut expected = trades[1..=6].to_vec();
         for row in &mut expected {
@@ -409,7 +648,7 @@ mod tests {
         let store = sealed(dir, &trades, &[0, split + 1])?;
         let original = store.snapshots()[1].clone();
         assert_eq!(
-            ranges(dir, &original, 0)?,
+            ranges(dir, &original, 0, &Space::testing())?.intervals,
             [(id(&trades[1]), id(&trades[split]))]
         );
         drop(store);
@@ -438,7 +677,7 @@ mod tests {
         assert_eq!(restored.last_id(), original.last_id.number());
         assert!(!archive_path(dir, &original).exists());
         assert_eq!(
-            ranges(dir, snapshot, 0)?,
+            ranges(dir, snapshot, 0, &Space::testing())?.intervals,
             [(id(&trades[2]), id(&trades[split]) - 1)]
         );
         let first = &read(dir, snapshot)?[0];
@@ -471,12 +710,12 @@ mod tests {
         bytes[4] ^= 1;
         fs::write(&archive, bytes)?;
         bad.gaps = u64::MAX;
-        assert!(ranges(dir, &bad, 0).is_err());
+        assert!(ranges(dir, &bad, 0, &Space::testing()).is_err());
 
         bad = original.clone();
         bad.recovered = 1;
         fs::copy(archive_path(dir, original), archive_path(dir, &bad))?;
-        assert!(ranges(dir, &bad, 0).is_err());
+        assert!(ranges(dir, &bad, 0, &Space::testing()).is_err());
 
         // Reorder recorded rows, keeping a valid gzip and the true byte count.
         let file = File::create(archive_path(dir, original))?;

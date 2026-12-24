@@ -247,12 +247,14 @@ impl Book {
         let levels = self
             .levels
             .get_or_insert_with(|| Depth::with_reserve(depth, capacity, false));
-        let change = levels.apply(frame.snapshot, frame.bids, frame.asks, None, full)?;
-        self.update = frame.update;
         if !selected {
+            levels.advance(frame.snapshot, frame.bids, frame.asks, None)?;
+            self.update = frame.update;
             self.checkpoint = None;
             return Ok(None);
         }
+        let change = levels.apply(frame.snapshot, frame.bids, frame.asks, None, full)?;
+        self.update = frame.update;
         if full {
             self.checkpoint = Some(frame.source_ms);
         }
@@ -314,7 +316,7 @@ async fn live_htx_l2_replays_changes_before_the_requested_range() -> Result<()> 
 
     let symbol = "YFIUSDT";
     let url = htx_book_url(Market::Spot, symbol, "2026-10-19")?;
-    let bytes = Client::new()?.get(&url).await?;
+    let bytes = Client::new("htx-book-test")?.get(&url).await?;
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
     let file = tar.entries()?.next().context("Empty archive")??;
     // Two consecutive updates remove the second and first bids. Starting at

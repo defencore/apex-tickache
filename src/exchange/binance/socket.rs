@@ -1,4 +1,4 @@
-use super::{Binance, check_amount, deserialize_ms, observations, pace};
+use super::{Binance, check_trade_amount, deserialize_ms, observations, pace};
 use crate::engine::Sink;
 use crate::model::{Feed, Market, Subscription, Trade, now_ms};
 use anyhow::{Context, Result, bail, ensure};
@@ -13,6 +13,7 @@ use tokio_tungstenite::{
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const FRAMES_PER_TURN: usize = 16;
 
 pub(super) fn route(market: Market, feed: Feed) -> &'static str {
     match (market, feed) {
@@ -105,8 +106,8 @@ fn parse(text: &str, symbol: &str, feed: Feed, received_ms: u64) -> Result<Trade
         frame.s == symbol && frame.st.is_none_or(|st| st == 1),
         "Unexpected Binance instrument"
     );
-    check_amount(&frame.p)?;
-    check_amount(&frame.q)?;
+    check_trade_amount(&frame.p)?;
+    check_trade_amount(&frame.q)?;
     let (id, first_id, last_id) = match (feed, frame.e) {
         (Feed::Trades, "trade") => (frame.t.context("Missing trade ID")?, None, None),
         (Feed::AggTrades, "aggTrade") => {
@@ -212,14 +213,25 @@ impl Binance {
         if config.feed == Feed::OrderBookL2 {
             return self.depth(config, sink).await;
         }
-        // Native quotes and individual fills can arrive in large bursts.
-        // Read directly so writer backpressure reaches just this socket.
-        if matches!(config.feed, Feed::BookTicker | Feed::Trades) {
+        // Avoid an extra queue and task handoff for bursty aggregate
+        // trades. Never wait for a dedicated lane. Additional subscriptions
+        // share the ordinary route and all sockets use the same dial pacer.
+        let dedicated = if config.feed == Feed::AggTrades {
+            self.direct_aggregates.try_acquire().ok()
+        } else {
+            None
+        };
+        if dedicated.is_some() || matches!(config.feed, Feed::BookTicker | Feed::Trades) {
             let mut socket = self.connect(config).await?;
             sink.connected();
             loop {
-                let (text, received, at) = receive(&mut socket).await?;
-                deliver(&text, received, at, config, sink).await?;
+                for _ in 0..FRAMES_PER_TURN {
+                    let (text, received, at) = receive(&mut socket).await?;
+                    deliver(&text, received, at, config, sink).await?;
+                }
+                // Buffered TLS frames and writer permits can both stay ready.
+                // Let other streams run between complete, admitted messages.
+                tokio::task::yield_now().await;
             }
         }
         let topic = topic(

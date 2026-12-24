@@ -2,13 +2,11 @@
 //! endpoint for aggregates, order books and swap market data.
 mod observations;
 
-use super::common::{Catalog, Client, Socket, check_amount, epoch_ms, pace};
+use super::common::{Catalog, Client, Socket, check_trade_amount, epoch_ms, pace};
 use super::shared;
 use crate::{
     engine::Sink,
-    model::{
-        Exchange, Feed, HistoryMode, Market, Subscription, Trade, TradeId, normalize_symbol, now_ms,
-    },
+    model::{Exchange, Feed, HistoryMode, Market, Subscription, Trade, TradeId, normalize_symbol},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -39,6 +37,7 @@ fn endpoint(feed: Feed) -> (&'static str, &'static str) {
         Feed::Liquidations => (PUBLIC, "liquidation-orders"),
         Feed::OpenInterest => (PUBLIC, "open-interest"),
         Feed::MarkPrice => (PUBLIC, "mark-price"),
+        Feed::Kline => unreachable!("Candles use the shared REST collector"),
     }
 }
 
@@ -53,7 +52,7 @@ fn topic(feed: Feed, instrument: &str) -> String {
 }
 
 fn subscription(feed: Feed, instrument: &str) -> String {
-    <Okx as shared::Protocol>::command(&topic(feed, instrument), true)
+    <Okx as shared::Protocol>::command(&topic(feed, instrument), true, None)
 }
 
 impl shared::Protocol for Okx {
@@ -61,7 +60,7 @@ impl shared::Protocol for Okx {
     const SPACING: Duration = Duration::from_millis(350);
     const PING: &'static str = "ping";
 
-    fn command(topic: &str, subscribe: bool) -> String {
+    fn command(topic: &str, subscribe: bool, id: Option<&str>) -> String {
         let (channel, instrument) = topic.split_once(':').expect("OKX topic");
         let key = if channel == "liquidation-orders" {
             "instType"
@@ -73,7 +72,11 @@ impl shared::Protocol for Okx {
         } else {
             "unsubscribe"
         };
-        json!({"op":op,"args":[{"channel":channel,(key):instrument}]}).to_string()
+        let mut command = json!({"op":op,"args":[{"channel":channel,(key):instrument}]});
+        if let Some(id) = id {
+            command["id"] = json!(id);
+        }
+        command.to_string()
     }
 
     fn frame<'a>(text: &'a str, key: &'a mut String) -> Result<shared::Frame<'a>> {
@@ -82,36 +85,70 @@ impl shared::Protocol for Okx {
         }
         #[derive(Deserialize)]
         struct Header<'a> {
+            id: Option<&'a str>,
             event: Option<&'a str>,
+            action: Option<&'a str>,
             code: Option<&'a str>,
             msg: Option<String>,
             #[serde(borrow)]
             arg: Option<Argument<'a>>,
+            #[serde(borrow)]
+            data: Option<&'a serde_json::value::RawValue>,
         }
         let header: Header = serde_json::from_str(text)?;
-        ensure!(
-            header.code.is_none_or(|code| code == "0"),
-            "OKX rejected subscription: {}",
-            header.msg.as_deref().unwrap_or_default()
-        );
-        let arg = header.arg.context("Missing OKX channel")?;
-        let instrument = if arg.channel == "liquidation-orders" {
-            ensure!(
-                arg.inst_type == Some("SWAP"),
-                "Unexpected OKX liquidation market"
-            );
-            "SWAP"
+        let topic = if let Some(arg) = header.arg {
+            let instrument = if arg.channel == "liquidation-orders" {
+                ensure!(
+                    arg.inst_type == Some("SWAP"),
+                    "Unexpected OKX liquidation market"
+                );
+                "SWAP"
+            } else {
+                arg.inst_id.context("Missing OKX instrument")?
+            };
+            key.clear();
+            key.push_str(arg.channel);
+            key.push(':');
+            key.push_str(instrument);
+            Some(key.as_str())
         } else {
-            arg.inst_id.context("Missing OKX instrument")?
+            None
         };
-        key.clear();
-        key.push_str(arg.channel);
-        key.push(':');
-        key.push_str(instrument);
+        if let Some(code) = header.code.filter(|code| *code != "0") {
+            // An invalid channel / instrument can be scoped to one command.
+            // Never absorb a rate limit or an unrecognized connection error.
+            let msg = header.msg.unwrap_or_default();
+            ensure!(
+                matches!(header.event, Some("error" | "subscribe"))
+                    && matches!(code, "60018" | "51001"),
+                "OKX rejected subscription ({code}): {msg}"
+            );
+            return Ok(shared::Frame::Reply(shared::Reply {
+                subscribe: true,
+                topic,
+                id: header.id,
+                rejection: Some(msg),
+            }));
+        }
+        let key = topic.context("Missing OKX channel")?;
         Ok(match header.event {
-            None => shared::Frame::Data(key),
-            Some("subscribe") => shared::Frame::Ack(true, Some(key)),
-            Some("unsubscribe") => shared::Frame::Ack(false, Some(key)),
+            None => {
+                // Borrow the original array so dispatch slices the socket
+                // buffer without copying. Each reader decodes its row type.
+                if key.starts_with("books5:") && !matches!(header.action, None | Some("snapshot")) {
+                    shared::Frame::InvalidData(key, "Unexpected OKX order book delta")
+                } else if let Some(data) = header.data {
+                    shared::Frame::Data(key, Some(data.get().as_bytes()))
+                } else {
+                    shared::Frame::InvalidData(key, "Missing OKX data")
+                }
+            }
+            Some(op @ ("subscribe" | "unsubscribe")) => shared::Frame::Reply(shared::Reply {
+                subscribe: op == "subscribe",
+                topic: Some(key),
+                id: header.id,
+                rejection: None,
+            }),
             Some(event) => bail!("Unexpected OKX event {event}"),
         })
     }
@@ -264,8 +301,8 @@ fn cursor_key(id: &str) -> (usize, &str) {
 impl Fill<'_> {
     fn trade(self, instrument: &str, config: &Subscription, received_ms: u64) -> Result<Trade> {
         ensure!(self.inst_id == instrument, "Unexpected OKX instrument");
-        check_amount(&self.px)?;
-        check_amount(&self.sz)?;
+        check_trade_amount(&self.px)?;
+        check_trade_amount(&self.sz)?;
         check_trade_id(&self.trade_id)?;
         let trade_ms = epoch_ms(self.ts.parse().context("Invalid OKX trade timestamp")?)?;
         let (first_id, last_id, trade_count) = match config.feed {
@@ -342,17 +379,19 @@ pub struct Okx {
     swaps: Catalog,
     next_connection: Arc<Mutex<Instant>>,
     public: shared::Pool,
+    liquidations: shared::liquidations::Liquidations,
     next_history: Mutex<Instant>,
 }
 
 impl Okx {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            http: Client::new()?,
+            http: Client::new("okx")?,
             spot: Catalog::default(),
             swaps: Catalog::default(),
             next_connection: Arc::new(Mutex::new(Instant::now())),
             public: shared::Pool::default(),
+            liquidations: Default::default(),
             next_history: Mutex::new(Instant::now()),
         })
     }
@@ -362,7 +401,10 @@ impl Okx {
             Market::Spot => SPOT,
             Market::Futures => SWAPS,
         };
-        let body = self.http.get(url).await?;
+        let body = self
+            .http
+            .get_catalog(url, &self.next_history, Duration::from_millis(125))
+            .await?;
         tokio::task::spawn_blocking(move || instruments(&body, market)).await?
     }
 
@@ -382,7 +424,11 @@ impl Okx {
             .context("Unknown OKX instrument")
     }
 
-    async fn history_page(&self, instrument: &str, cursor: Option<&str>) -> Result<Vec<u8>> {
+    async fn history_page(
+        &self,
+        instrument: &str,
+        cursor: Option<&str>,
+    ) -> Result<super::common::TimedBody> {
         let mut url = format!("{HISTORY}?instId={instrument}&type=1&limit={PAGE_SIZE}");
         if let Some(id) = cursor {
             // OKX calls the exclusive upper bound for older trades "after".
@@ -391,7 +437,7 @@ impl Okx {
         }
         // Share the 20 requests per 2 seconds IP budget across spot and swaps.
         pace(&self.next_history, Duration::from_millis(125)).await;
-        self.http.get(&url).await
+        self.http.get_timed(&url, 256 << 10).await
     }
 }
 
@@ -405,7 +451,12 @@ impl Exchange for Okx {
             Feed::Liquidations,
             Feed::OpenInterest,
             Feed::MarkPrice,
+            Feed::Kline,
         ]
+    }
+
+    async fn kline_symbol(&self, config: &Subscription) -> Result<String> {
+        self.instrument(config).await
     }
 
     async fn pairs(&self, market: Market) -> Result<Vec<String>> {
@@ -418,6 +469,15 @@ impl Exchange for Okx {
             Feed::Trades => HistoryMode::Paged,
             _ => HistoryMode::None,
         }
+    }
+
+    async fn history_with_anchor(
+        &self,
+        config: &Subscription,
+        cursor: &TradeId,
+    ) -> Result<Vec<Trade>> {
+        self.history(config, Some(&super::inclusive_cursor(cursor)?))
+            .await
     }
 
     async fn history(&self, config: &Subscription, before: Option<&TradeId>) -> Result<Vec<Trade>> {
@@ -434,8 +494,7 @@ impl Exchange for Okx {
             None => None,
         };
         let instrument = self.instrument(config).await?;
-        let body = self.history_page(&instrument, cursor).await?;
-        let received_ms = now_ms();
+        let (body, _, received_ms) = self.history_page(&instrument, cursor).await?;
         let fills = response::<Fill<'_>>(&body)?;
         ensure!(fills.len() <= PAGE_SIZE, "Oversized OKX history page");
         let mut upper = cursor.map(cursor_key);
@@ -459,9 +518,15 @@ impl Exchange for Okx {
 
     async fn stream(&self, config: &Subscription, sink: &mut Sink) -> Result<()> {
         let instrument = self.instrument(config).await?;
+        if config.feed == Feed::Liquidations {
+            return self
+                .liquidations
+                .follow::<Self>(instrument, self.next_connection.clone(), sink)
+                .await;
+        }
         if matches!(
             config.feed,
-            Feed::OrderBook | Feed::Liquidations | Feed::OpenInterest | Feed::MarkPrice
+            Feed::OrderBook | Feed::OpenInterest | Feed::MarkPrice
         ) {
             let mut reader = self.public.listen::<Self>(
                 topic(config.feed, &instrument),
@@ -471,11 +536,8 @@ impl Exchange for Okx {
             loop {
                 let (payload, received, at) = reader.receive(sink).await?;
                 if config.feed == Feed::OrderBook {
-                    if let Some((_, row)) =
-                        observations::book(&payload, config, &instrument, at, &mut None)?
-                    {
-                        sink.observe(row, received).await?;
-                    }
+                    let row = observations::shared_book(&payload, config, at)?;
+                    sink.observe(row, received).await?;
                 } else {
                     for row in observations::decode(&payload, config, &instrument, at)? {
                         sink.observe(row, received).await?;
@@ -558,6 +620,147 @@ impl Exchange for Okx {
 mod tests {
     use super::*;
 
+    #[test]
+    fn captured_books_preserve_levels_and_route_identity() -> Result<()> {
+        use serde_json::Value;
+        let capture: Value = serde_json::from_str(include_str!("../../web/schemas.json"))?;
+        for (name, market, wire) in [
+            ("spot", Market::Spot, "BTC-USDT"),
+            ("futures", Market::Futures, "BTC-USDT-SWAP"),
+        ] {
+            let config = Subscription {
+                exchange: "okx".into(),
+                market,
+                symbol: "BTCUSDT".into(),
+                feed: Feed::OrderBook,
+                depth: Some(5),
+                update_ms: None,
+                kline_interval: None,
+                interval_minutes: 1,
+                retention_hours: 1,
+            };
+            let example = &capture["okx"][format!("{name}.order_book")]["example"];
+            let raw = tokio_tungstenite::tungstenite::Bytes::copy_from_slice(
+                example["original"].as_str().unwrap().as_bytes(),
+            );
+            let original = std::str::from_utf8(&raw)?;
+            let expected: Value = serde_json::from_str(example["row"].as_str().unwrap())?;
+            let at = example["received_ms"].as_u64().unwrap();
+            let mut key = String::new();
+            let shared::Frame::Data(route, Some(data)) =
+                <Okx as shared::Protocol>::frame(original, &mut key)?
+            else {
+                bail!("Expected an OKX books5 array");
+            };
+            assert_eq!(route, topic(config.feed, wire));
+            let routed = observations::shared_book(&raw.slice_ref(data), &config, at)?;
+            routed.validate(config.feed)?;
+            assert_eq!(serde_json::to_value(routed)?, expected);
+            let (snapshot, row) =
+                observations::book(original.as_bytes(), &config, wire, at, &mut None)?.unwrap();
+            assert!(snapshot);
+            row.validate(config.feed)?;
+            assert_eq!(serde_json::to_value(row)?, expected);
+
+            let mut incomplete: Value = serde_json::from_str(original)?;
+            incomplete["action"] = json!("update");
+            let unexpected = serde_json::to_string(&incomplete)?;
+            assert!(matches!(
+                <Okx as shared::Protocol>::frame(&unexpected, &mut key)?,
+                shared::Frame::InvalidData(k, _) if k == topic(config.feed, wire)
+            ));
+            incomplete.as_object_mut().unwrap().remove("action");
+            incomplete["data"][0]["asks"][0]
+                .as_array_mut()
+                .unwrap()
+                .pop();
+            assert!(
+                observations::shared_book(&serde_json::to_vec(&incomplete["data"])?, &config, at)
+                    .is_err()
+            );
+            assert!(
+                observations::book(
+                    &serde_json::to_vec(&incomplete)?,
+                    &config,
+                    wire,
+                    at,
+                    &mut None
+                )
+                .is_err()
+            );
+
+            let config = Subscription {
+                feed: Feed::OrderBookL2,
+                depth: Some(400),
+                ..config
+            };
+            let update = &capture["okx"][format!("{name}.order_book_l2")]["example"];
+            let payload = update["original"].as_str().unwrap().as_bytes();
+            let source: Value = serde_json::from_slice(payload)?;
+            let original = &source["data"][0];
+            let mut cursor = original["prevSeqId"].as_u64();
+            let (snapshot, row) = observations::book(
+                payload,
+                &config,
+                wire,
+                update["received_ms"].as_u64().unwrap(),
+                &mut cursor,
+            )?
+            .unwrap();
+            assert!(!snapshot);
+            assert_eq!(cursor, original["seqId"].as_u64());
+            let decoded = serde_json::to_value(row)?;
+            for side in ["bids", "asks"] {
+                let levels = original[side].as_array().unwrap();
+                let output = decoded[side].as_array().unwrap();
+                assert_eq!(levels.len(), output.len());
+                for (before, after) in levels.iter().zip(output) {
+                    assert_eq!(&before.as_array().unwrap()[..2], after.as_array().unwrap());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_swap_arrays_keep_captured_identity_and_timestamps() -> Result<()> {
+        use serde_json::Value;
+        let capture: Value = serde_json::from_str(include_str!("../../web/schemas.json"))?;
+        for (feed, label) in [
+            (Feed::OpenInterest, "futures.open_interest"),
+            (Feed::MarkPrice, "futures.mark_price"),
+        ] {
+            let config = Subscription {
+                exchange: "okx".into(),
+                market: Market::Futures,
+                symbol: "BTCUSDT".into(),
+                feed,
+                depth: None,
+                update_ms: None,
+                kline_interval: None,
+                interval_minutes: 1,
+                retention_hours: 1,
+            };
+            let example = &capture["okx"][label]["example"];
+            let original = example["original"].as_str().unwrap();
+            let expected: Value = serde_json::from_str(example["row"].as_str().unwrap())?;
+            let at = example["received_ms"].as_u64().unwrap();
+            let mut key = String::new();
+            let shared::Frame::Data(route, Some(data)) =
+                <Okx as shared::Protocol>::frame(original, &mut key)?
+            else {
+                bail!("Expected a routed OKX swap update");
+            };
+            assert_eq!(route, topic(feed, "BTC-USDT-SWAP"));
+            let rows = observations::decode(data, &config, "BTC-USDT-SWAP", at)?;
+            assert_eq!(rows.len(), 1);
+            rows[0].validate(feed)?;
+            assert_eq!(serde_json::to_value(&rows[0])?, expected);
+            assert!(observations::decode(data, &config, "ETH-USDT-SWAP", at).is_err());
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "Withholds a real OKX order book delta from a second cursor"]
     async fn live_okx_l2_continuity() -> Result<()> {
@@ -566,6 +769,7 @@ mod tests {
             market: Market::Spot,
             symbol: "BTCUSDT".into(),
             feed: Feed::OrderBookL2,
+            kline_interval: None,
             interval_minutes: 1,
             retention_hours: 1,
             depth: Some(400),
@@ -606,23 +810,27 @@ mod tests {
                 market,
                 symbol: "BTCUSDT".into(),
                 feed: Feed::Trades,
+                kline_interval: None,
                 interval_minutes: 15,
                 retention_hours: 48,
                 depth: None,
                 update_ms: None,
             };
             let instrument = client.instrument(&config).await?;
-            let body = client.history_page(&instrument, None).await?;
+            let (body, _, _) = client.history_page(&instrument, None).await?;
             let latest = response::<Fill<'_>>(&body)?;
             ensure!(latest.len() >= 4, "Too few recent OKX fills");
 
             // An interior cursor gives a stable overlap even as new trades arrive.
             let index = latest.len() / 2;
             let cursor = TradeId::Text(latest[index].trade_id.clone());
+            let anchored = client.history_with_anchor(&config, &cursor).await?;
+            assert_eq!(anchored[0].id, cursor);
+            assert_eq!(anchored[0].trade_ms, latest[index].ts.parse::<u64>()?);
             let expected = &latest[index + 1..];
-            let start = now_ms();
+            let start = crate::model::now_ms();
             let older = client.history(&config, Some(&cursor)).await?;
-            let end = now_ms();
+            let end = crate::model::now_ms();
             assert!((expected.len()..=PAGE_SIZE).contains(&older.len()));
             for (raw, row) in expected.iter().zip(&older) {
                 assert_eq!(row.id, TradeId::Text(raw.trade_id.clone()));

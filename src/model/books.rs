@@ -4,6 +4,9 @@ use super::{Feed, Market, Subscription};
 use anyhow::{Result, ensure};
 use serde::Serialize;
 
+/// Binance and MEXC use the same REST request limit and finite L2 boundary.
+pub(crate) const REST_SEED_DEPTH: usize = 1_000;
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Mode {
@@ -157,6 +160,7 @@ mod tests {
                         market,
                         symbol: "BTCUSDT".into(),
                         feed,
+                        kline_interval: None,
                         interval_minutes: 15,
                         retention_hours: 48,
                         depth: None,

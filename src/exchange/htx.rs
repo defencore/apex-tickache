@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::Mutex,
+    sync::{Mutex, Semaphore},
     time::{Instant as Deadline, sleep, timeout_at},
 };
 
@@ -40,7 +40,7 @@ pub struct Htx {
 impl Htx {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            client: Client::new()?,
+            client: Client::new("htx")?,
             spot: Catalog::default(),
             swaps: Catalog::default(),
             next_request: Mutex::new(Instant::now()),
@@ -48,10 +48,15 @@ impl Htx {
         })
     }
 
-    async fn get(&self, url: &str) -> Result<Vec<u8>> {
+    async fn get(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        sink: Option<&Sink>,
+    ) -> Result<super::common::TimedBody> {
         pace(&self.next_request, Duration::from_millis(140)).await;
         self.client
-            .get_with_header(url, "accept-encoding", "gzip")
+            .get_header_timed(url, "accept-encoding", "gzip", max_bytes, sink)
             .await
     }
 
@@ -92,9 +97,7 @@ impl Htx {
             "https://api.hbdm.com/linear-swap-api/v1/swap_open_interest?contract_code={wire}"
         );
         loop {
-            let body = self.get(&url).await?;
-            let received = Instant::now();
-            let received_ms = now_ms();
+            let (body, received, received_ms) = self.get(&url, 64 << 10, Some(&*sink)).await?;
             let reply = response::<Interest<'_>>(&body)?;
             let item = reply
                 .data
@@ -122,7 +125,6 @@ impl Htx {
 struct Reply<T> {
     status: String,
     ts: Option<u64>,
-    ch: Option<String>,
     data: Vec<T>,
 }
 
@@ -200,6 +202,63 @@ struct Batch<'a> {
     data: Vec<Fill<'a>>,
 }
 
+// Read one batch at a time. Even a response full of tiny objects must
+// remain within both the endpoint's batch cap and the export row budget.
+fn history_fills<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<Fill<'de>>, D::Error> {
+    use serde::de::{Error, SeqAccess, Visitor};
+
+    struct Batches;
+    impl<'de> Visitor<'de> for Batches {
+        type Value = Vec<Fill<'de>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("HTX trade batches")
+        }
+
+        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+            let mut rows = Vec::new();
+            let mut batches = 0;
+            while let Some(batch) = seq.next_element::<Batch<'de>>()? {
+                batches += 1;
+                if batches > 100 || rows.len() + batch.data.len() > 4_000 {
+                    return Err(S::Error::custom("Oversized HTX trade history"));
+                }
+                rows.extend(batch.data);
+            }
+            Ok(rows)
+        }
+    }
+
+    input.deserialize_seq(Batches)
+}
+
+fn history_page(body: &[u8], wire: &str, market: Market, received_ms: u64) -> Result<Vec<Trade>> {
+    #[derive(Deserialize)]
+    struct History<'a> {
+        status: &'a str,
+        ch: &'a str,
+        #[serde(borrow, deserialize_with = "history_fills")]
+        data: Vec<Fill<'a>>,
+    }
+    let page: History<'_> = serde_json::from_slice(body).context("Invalid HTX trade history")?;
+    ensure!(
+        page.status == "ok" && page.ch == format!("market.{wire}.trade.detail"),
+        "Unexpected HTX history page"
+    );
+    let mut rows = page
+        .data
+        .into_iter()
+        .map(|fill| fill.trade(market, received_ms, None))
+        .collect::<Result<Vec<_>>>()?;
+    // The swap endpoint returns ascending batches and ascending fills
+    // within each batch. Spot uses descending order at both levels.
+    if market == Market::Futures {
+        rows.reverse();
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse(r.trade_ms));
+    Ok(rows)
+}
+
 impl Fill<'_> {
     fn trade(self, market: Market, received_ms: u64, event_ms: Option<u64>) -> Result<Trade> {
         // Spot's unrelated composite id can exceed 64 bits. Its tradeId is
@@ -217,10 +276,8 @@ impl Fill<'_> {
         );
         let price = decimal(self.price.get())?;
         let quantity = decimal(self.amount.get())?;
-        ensure!(
-            !price.starts_with('-') && !quantity.starts_with('-'),
-            "Negative HTX trade amount"
-        );
+        crate::model::check_trade_amount(&price)?;
+        crate::model::check_trade_amount(&quantity)?;
         Ok(Trade {
             id: TradeId::Text(id),
             recovered: event_ms.is_none(),
@@ -241,7 +298,7 @@ impl Fill<'_> {
 }
 
 #[derive(Deserialize)]
-struct Frame<'a> {
+struct Frame<'a, T = &'a RawValue> {
     ping: Option<u64>,
     op: Option<&'a str>,
     #[serde(borrow)]
@@ -253,8 +310,8 @@ struct Frame<'a> {
     ch: Option<&'a str>,
     #[serde(rename = "err-code")]
     error: Option<&'a RawValue>,
-    tick: Option<&'a RawValue>,
-    data: Option<&'a RawValue>,
+    tick: Option<T>,
+    data: Option<T>,
 }
 
 #[derive(Deserialize)]
@@ -374,11 +431,16 @@ impl Exchange for Htx {
             Feed::Liquidations,
             Feed::OpenInterest,
             Feed::MarkPrice,
+            Feed::Kline,
         ]
     }
 
     fn polls(&self, _: Market, feed: Feed) -> bool {
         feed == Feed::OpenInterest
+    }
+
+    async fn kline_symbol(&self, config: &Subscription) -> Result<String> {
+        self.native(config).await
     }
 
     async fn pairs(&self, market: Market) -> Result<Vec<String>> {
@@ -407,25 +469,17 @@ impl Exchange for Htx {
                 "https://api.hbdm.com/linear-swap-ex/market/history/trade?contract_code={wire}&size=100"
             ),
         };
-        let body = self.get(&url).await?;
-        let received_ms = now_ms();
-        let page = response::<Batch<'_>>(&body)?;
-        ensure!(
-            page.ch == Some(format!("market.{wire}.trade.detail")) && page.data.len() <= 100,
-            "Unexpected HTX history page"
-        );
-        // The swap endpoint returns ascending batches and ascending fills
-        // within each batch. Spot uses descending order at both levels.
-        let mut rows = Vec::new();
-        for fill in page.data.into_iter().flat_map(|batch| batch.data) {
-            ensure!(rows.len() < 4000, "Oversized HTX trade history");
-            rows.push(fill.trade(cfg.market, received_ms, None)?);
-        }
-        if cfg.market == Market::Futures {
-            rows.reverse();
-        }
-        rows.sort_by_key(|r| std::cmp::Reverse(r.trade_ms));
-        Ok(rows)
+        let (body, _, received_ms) = self.get(&url, 4 << 20, None).await?;
+        // Never hold a decode slot while a History download is paused or
+        // rate-limited. Keep it in the blocking task through cancellation.
+        static DECODE: Semaphore = Semaphore::const_new(1);
+        let slot = DECODE.acquire().await?;
+        let market = cfg.market;
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            history_page(&body, &wire, market, received_ms)
+        })
+        .await?
     }
 
     async fn stream(&self, cfg: &Subscription, sink: &mut Sink) -> Result<()> {
@@ -477,19 +531,20 @@ impl Exchange for Htx {
             } else {
                 ack_deadline
             };
-            let (text, received, received_ms) = timeout_at(deadline, socket.receive_gzip())
-                .await
-                .context("HTX heartbeat or subscription timed out")??;
-            let frame: Frame<'_> = serde_json::from_str(text.as_str())?;
+            let (text, received, received_ms, inflated) =
+                timeout_at(deadline, socket.receive_gzip())
+                    .await
+                    .context("HTX heartbeat or subscription timed out")??;
+            sink.compressed_frame(received, inflated);
+            let frame: Frame<'_> = serde_json::from_str(text)?;
             if let Some(ping) = frame.ping {
                 socket.send(json!({"pong":ping}).to_string()).await?;
                 continue;
             }
             if frame.op == Some("ping") {
                 let ts = frame.ts.context("Missing HTX heartbeat time")?;
-                socket
-                    .send(json!({"op":"pong","ts":ts}).to_string())
-                    .await?;
+                let reply = json!({"op":"pong","ts":ts}).to_string();
+                socket.send(reply).await?;
                 continue;
             }
             ensure!(
@@ -623,4 +678,39 @@ impl Exchange for Htx {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn history_keeps_captured_trade_keys_and_enforces_page_bounds() -> Result<()> {
+    let catalog: serde_json::Value =
+        serde_json::from_str(include_str!("../../web/history-schemas.json"))?;
+    for (market, key, wire) in [
+        (Market::Spot, "htx.spot.trades.recent", "solusdt"),
+        (Market::Futures, "htx.futures.trades.recent", "SOL-USDT"),
+    ] {
+        let sample = &catalog[key]["example"];
+        let fill = sample["original"].as_str().unwrap();
+        let at = sample["received_ms"].as_u64().unwrap();
+        // Preserve the raw composite Spot identifier, which exceeds u64.
+        let batch = format!(r#"{{"data":[{fill}]}}"#);
+        let decode = |batches: &str| {
+            let body = format!(
+                r#"{{"status":"ok","ch":"market.{wire}.trade.detail","data":[{batches}]}}"#
+            );
+            history_page(body.as_bytes(), wire, market, at)
+        };
+        let rows = decode(&batch)?;
+        assert_eq!(rows.len(), 1);
+        let mut expected: Trade = serde_json::from_str(sample["row"].as_str().unwrap())?;
+        expected.recovered = true;
+        assert_eq!(
+            serde_json::to_value(&rows[0])?,
+            serde_json::to_value(expected)?
+        );
+        assert!(decode(&vec![batch.as_str(); 101].join(",")).is_err());
+        let large = format!(r#"{{"data":[{}]}}"#, vec![fill; 4_000].join(","));
+        assert!(decode(&format!("{large},{batch}")).is_err());
+    }
+    Ok(())
 }

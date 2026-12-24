@@ -9,6 +9,29 @@ use std::{future::pending, time::Duration};
 use tokio::{sync::oneshot, time::timeout};
 
 #[tokio::test]
+async fn a_retired_ticker_wakes_its_peer_and_cannot_be_rejoined() -> Result<()> {
+    let tickers = Tickers::default();
+    let wire = "SOLUSDT";
+    let wait = |_publisher: Publisher| pending();
+    let first = tickers.join(Market::Futures, wire, wait);
+    let mut peer = tickers.join(Market::Futures, wire, wait);
+    assert!(Arc::ptr_eq(&first.source, &peer.source));
+
+    // Retry before the other reader has even been polled. It still owns
+    // the old source and the socket task may still own the broadcast sender.
+    first.source.retired.cancel();
+    drop(first);
+    let retry = tickers.join(Market::Futures, wire, wait);
+    assert!(!Arc::ptr_eq(&retry.source, &peer.source));
+    assert!(timeout(Duration::from_secs(1), peer.next()).await?.is_err());
+    peer.source.retired.cancel();
+    let resumed = tickers.join(Market::Futures, wire, wait);
+    assert!(Arc::ptr_eq(&retry.source, &resumed.source));
+    assert!(!retry.source.retired.is_cancelled());
+    Ok(())
+}
+
+#[tokio::test]
 async fn one_ticker_isolates_lag_and_drops_only_after_the_last_reader() -> Result<()> {
     let schemas: Value = serde_json::from_str(include_str!("../../../web/schemas.json"))?;
     let example = &schemas["bybit"]["futures.open_interest"]["example"];
@@ -29,10 +52,28 @@ async fn one_ticker_isolates_lag_and_drops_only_after_the_last_reader() -> Resul
     let sender = receive.await?;
     let duplicate = |_| -> std::future::Pending<Result<()>> { panic!("second producer started") };
     let mut fast = tickers.join(Market::Futures, wire, duplicate);
+    let slow_pending = slow.pending();
+    let fast_pending = fast.pending();
+    assert!(!fast_pending() && !slow_pending());
+    {
+        let _decoding = slow.source.fence.enter();
+        assert!(fast_pending() && slow_pending());
+    }
+    {
+        let _publishing = sender.published.write().unwrap();
+        assert!(fast_pending() && slow_pending());
+    }
+    {
+        let _checking = sender.published.read().unwrap();
+        assert!(!fast_pending() && !slow_pending());
+    }
     for _ in 0..=CAPACITY {
         sender.publish(decode(Instant::now())?);
+        assert!(fast_pending() && slow_pending());
         let row = fast.next().await?.project(Feed::OpenInterest)?;
         assert_eq!(serde_json::to_value(row)?, expected);
+        assert!(!fast_pending(), "a lagging peer blocked rotation");
+        assert!(slow_pending());
     }
     assert!(
         slow.next()
@@ -42,11 +83,19 @@ async fn one_ticker_isolates_lag_and_drops_only_after_the_last_reader() -> Resul
     drop(slow);
     let stale = decode(Instant::now())?;
     let mut resumed = tickers.join(Market::Futures, wire, duplicate);
+    let resumed_pending = resumed.pending();
+    assert!(!resumed_pending(), "a new reader inherited old ticks");
     sender.publish(stale);
     let received = Instant::now();
     sender.publish(decode(received)?);
     let fresh = resumed.next().await?;
     assert_eq!(fresh.received, received);
+    assert!(!resumed_pending(), "a discarded tick blocked rotation");
+    assert!(fast_pending());
+    fast.next().await?;
+    assert!(fast_pending(), "rotation skipped a second queued update");
+    fast.next().await?;
+    assert!(!fast_pending());
     let price = fresh.project(Feed::MarkPrice)?;
     price.validate(Feed::MarkPrice)?;
     assert_eq!(price.received_ms, recorded);
@@ -84,6 +133,7 @@ async fn check_exchange(exchange: &str) -> Result<()> {
         retention_hours: 1,
         depth: None,
         update_ms: None,
+        kline_interval: None,
         interval_minutes: 1,
     };
     let interest = Subscription {
@@ -92,12 +142,23 @@ async fn check_exchange(exchange: &str) -> Result<()> {
     };
     for subscription in [&price, &interest] {
         engine
-            .change(Change::Subscribe(subscription.clone()))
+            .change(Change::Subscribe {
+                condition: Default::default(),
+                cache_policy: None,
+                config: subscription.clone(),
+                automatic_window: false,
+            })
             .await
             .unwrap();
     }
-    let (_, mut prices) = engine.live(&price.id(), None).await.unwrap();
-    let (_, mut interests) = engine.live(&interest.id(), None).await.unwrap();
+    let (_, mut prices) = engine
+        .live(&price.id(), None, Default::default())
+        .await
+        .unwrap();
+    let (_, mut interests) = engine
+        .live(&interest.id(), None, Default::default())
+        .await
+        .unwrap();
     let mut a = next(&mut prices, price.feed).await?;
     let mut b = next(&mut interests, interest.feed).await?;
     // The two requests to start following live records can straddle an update.
@@ -114,10 +175,18 @@ async fn check_exchange(exchange: &str) -> Result<()> {
     while next(&mut interests, interest.feed).await?.received_ms <= paused {}
     let resume = now_ms();
     engine
-        .change(Change::Subscribe(price.clone()))
+        .change(Change::Subscribe {
+            condition: Default::default(),
+            cache_policy: None,
+            config: price.clone(),
+            automatic_window: false,
+        })
         .await
         .unwrap();
-    let (_, mut resumed) = engine.live(&price.id(), None).await.unwrap();
+    let (_, mut resumed) = engine
+        .live(&price.id(), None, Default::default())
+        .await
+        .unwrap();
     assert!(next(&mut resumed, price.feed).await?.received_ms >= resume);
     let status = engine.status().await;
     assert!(

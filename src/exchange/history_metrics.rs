@@ -2,10 +2,10 @@
 //! completed close. No ticks are interpolated and missing samples stay absent.
 mod liquidations;
 
-use super::common::{decimal, epoch_ms, fetch, pace};
+use super::common::{Cooldown, PublicPages, decimal, epoch_ms, fetch, interrupted, pace};
 use crate::model::{
     Feed::{self, Liquidations, MarkPrice, OpenInterest},
-    MarketData, Observation, TradeId, normalize_symbol, now_ms,
+    Market, MarketData, Observation, TradeId, normalize_symbol, now_ms,
 };
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
@@ -22,13 +22,23 @@ const MINUTE: u64 = 60_000;
 const DAY: u64 = 1_440 * MINUTE;
 const MAX_BODY: usize = 1 << 20;
 
-struct Provider {
-    feeds: &'static [Feed],
-    retry_at: Mutex<Option<Instant>>,
+pub(super) fn minute_close(open_ms: u64) -> Result<u64> {
+    ensure!(
+        open_ms.is_multiple_of(MINUTE),
+        "Invalid candle opening time"
+    );
+    open_ms
+        .checked_add(MINUTE - 1)
+        .context("Invalid minute close")
 }
 
-// A rate limit applies only to the venue that issued it, never to the live
-// recorder or to exports from other venues.
+struct Provider {
+    feeds: &'static [Feed],
+    retry_at: Cooldown,
+}
+
+// Binance USD-M, KuCoin and Bybit share deadlines with their live REST clients.
+// Gate futures candles and BingX also use these clocks across public routes.
 static PROVIDERS: LazyLock<BTreeMap<&str, Provider>> = LazyLock::new(|| {
     let mark: &[Feed] = &[MarkPrice];
     let samples: &[Feed] = &[MarkPrice, OpenInterest];
@@ -50,7 +60,7 @@ static PROVIDERS: LazyLock<BTreeMap<&str, Provider>> = LazyLock::new(|| {
             name,
             Provider {
                 feeds,
-                retry_at: Mutex::default(),
+                retry_at: Cooldown::named(name),
             },
         )
     })
@@ -130,29 +140,48 @@ fn instrument(exchange: &str, symbol: &str) -> Result<String> {
     })
 }
 
-async fn request(client: &Client, exchange: &str, url: String) -> Result<Vec<u8>> {
+pub(super) fn cooldown(exchange: &str) -> &'static Cooldown {
+    match exchange {
+        "binance" => super::binance::cooldown(Market::Futures),
+        "bybit" => super::bybit::cooldown(),
+        "kucoin" => super::kucoin::cooldown(),
+        _ => &PROVIDERS[exchange].retry_at,
+    }
+}
+
+async fn request(
+    client: &Client,
+    exchange: &str,
+    url: String,
+    pages: &mut PublicPages<'_>,
+) -> Result<(Vec<u8>, u64)> {
     // A single shared budget bounds this workload independently of live feeds.
     static NEXT: LazyLock<Mutex<Instant>> = LazyLock::new(|| Mutex::new(Instant::now()));
+    let clock = cooldown(exchange);
     let get = async || {
         pace(&NEXT, Duration::from_millis(220)).await;
+        match exchange {
+            "bybit" => super::bybit::pace_rest().await,
+            "kucoin" => super::kucoin::pace_rest().await,
+            _ => (),
+        }
         fetch(
             client
                 .get(&url)
                 .header(reqwest::header::ACCEPT_ENCODING, "gzip")
                 .timeout(Duration::from_secs(12)),
-            &PROVIDERS[exchange].retry_at,
+            clock,
             MAX_BODY,
         )
         .await
     };
-    let result = get().await;
+    let result = pages.run(get()).await;
     // Retry a transient connection failure once. Status codes, oversized
     // bodies and invalid payloads are never retried.
     if let Err(error) = &result
-        && let Some(cause) = error.downcast_ref::<reqwest::Error>()
-        && (cause.is_timeout() || cause.is_connect())
+        && interrupted(error)
     {
-        return get().await;
+        return pages.run(get()).await;
     }
     result
 }
@@ -268,11 +297,14 @@ impl Series {
         })
     }
 
-    fn payload<'a>(&self, raw: &'a str) -> Result<&'a str> {
+    fn payload<'a>(&self, raw: &'a str) -> Result<(&'a str, Option<u64>)> {
         if matches!(self.exchange, "binance" | "gate") {
-            return Ok(raw);
+            return Ok((raw, None));
         }
         let root: Object = serde_json::from_str(raw)?;
+        if self.exchange == "kucoin" {
+            super::kucoin::check_quota(field(&root, "code")?.trim_matches('"'))?;
+        }
         let check = |key: &str, expected: &str| -> Result<()> {
             ensure!(
                 field(&root, key)?.trim_matches('"') == expected,
@@ -280,13 +312,14 @@ impl Series {
             );
             Ok(())
         };
-        match self.exchange {
+        let data = match self.exchange {
             "bitget" if self.feed == OpenInterest => {
                 check("code", "00000")?;
                 let data: Object = serde_json::from_str(field(&root, "data")?)?;
                 field(&data, "list")
             }
             "bybit" => {
+                super::bybit::check_quota(field(&root, "retCode")?.trim_matches('"').parse()?)?;
                 check("retCode", "0")?;
                 let data: Object = serde_json::from_str(field(&root, "result")?)?;
                 ensure!(
@@ -335,11 +368,19 @@ impl Series {
                 }
                 field(&root, "data")
             }
-        }
+        }?;
+        let generated = (self.exchange == "htx" && self.feed == MarkPrice)
+            .then(|| timestamp(field(&root, "ts")?))
+            .transpose()?;
+        Ok((data, generated))
     }
 
     fn samples(&self, raw: &str) -> Result<Vec<(u64, String)>> {
-        let payload = self.payload(raw)?;
+        let (payload, generated) = self.payload(raw)?;
+        self.decode_samples(payload, generated)
+    }
+
+    fn decode_samples(&self, payload: &str, generated: Option<u64>) -> Result<Vec<(u64, String)>> {
         let mut values = Vec::new();
         if self.exchange == "mexc" {
             let columns: Object = serde_json::from_str(payload)?;
@@ -390,6 +431,11 @@ impl Series {
             for row in rows {
                 let row: Object = serde_json::from_str(row.get())?;
                 let t = timestamp(field(&row, time)?)?;
+                // A cached HTX response can arrive after UTC rollover even
+                // though the minute was open at exchange generation time.
+                if generated.is_some_and(|at| at < t + MINUTE) {
+                    continue;
+                }
                 if matches!(self.exchange, "binance" | "bitget") {
                     ensure!(
                         field(&row, "symbol")?.trim_matches('"') == self.wire,
@@ -422,6 +468,7 @@ pub(crate) async fn load(
     feed: Feed,
     from_ms: u64,
     to_ms: u64,
+    pages: &mut PublicPages<'_>,
 ) -> Result<Vec<Observation>> {
     let (&exchange, _) = PROVIDERS
         .get_key_value(exchange)
@@ -437,7 +484,7 @@ pub(crate) async fn load(
         feed,
     };
     if feed == Liquidations {
-        return liquidations::load(client, &series, from_ms..to_ms).await;
+        return liquidations::load(client, &series, from_ms..to_ms, pages).await;
     }
     let (mut start, end) = if feed == MarkPrice {
         (from_ms / MINUTE * MINUTE, to_ms / MINUTE * MINUTE)
@@ -445,63 +492,99 @@ pub(crate) async fn load(
         (from_ms, to_ms)
     };
     ensure!(start > 0, "Invalid time range");
+    let interval = if feed == MarkPrice {
+        MINUTE
+    } else {
+        5 * MINUTE
+    };
+    let expected = (end - start) / interval;
     let mut records = Vec::new();
     while start < end {
         let page = start..end.min(start + series.page_span());
-        let body = request(client, exchange, series.url(&page)?).await?;
-        let received = now_ms();
+        let (body, received) = request(client, exchange, series.url(&page)?, pages).await?;
         let parser = series.clone();
-        let samples =
-            tokio::task::spawn_blocking(move || parser.samples(std::str::from_utf8(&body)?))
-                .await??;
-        for (t, value) in samples {
-            if !page.contains(&t) {
-                continue;
-            }
-            let (source, data) = if feed == MarkPrice {
-                ensure!(t.is_multiple_of(MINUTE), "Invalid candle opening time");
-                (
-                    t + MINUTE - 1,
-                    MarketData::MarkPrice {
-                        mark_price: value,
-                        index_price: None,
-                        funding_rate: None,
-                        next_funding_ms: None,
-                    },
-                )
-            } else {
-                (
-                    t,
-                    MarketData::OpenInterest {
-                        open_interest: value,
-                        quantity_unit: if matches!(exchange, "binance" | "bybit" | "bitget") {
-                            "base"
-                        } else {
-                            "contracts"
-                        }
-                        .into(),
-                    },
-                )
-            };
-            let record = observation(source, received, data);
-            record.validate(feed)?;
-            records.push(record);
-        }
+        // Disjoint UTC page spans keep the concatenation ordered. Decode,
+        // normalize and order each page in a single blocking dispatch.
         start = page.end;
+        records = tokio::task::spawn_blocking(move || -> Result<_> {
+            let samples = parser.samples(std::str::from_utf8(&body)?)?;
+            let first = records.len();
+            for (t, value) in samples {
+                if !page.contains(&t) {
+                    continue;
+                }
+                let (source, data) = if feed == MarkPrice {
+                    (
+                        minute_close(t)?,
+                        MarketData::MarkPrice {
+                            mark_price: value,
+                            index_price: None,
+                            funding_rate: None,
+                            next_funding_ms: None,
+                        },
+                    )
+                } else {
+                    (
+                        t,
+                        MarketData::OpenInterest {
+                            open_interest: value,
+                            quantity_unit: if matches!(exchange, "binance" | "bybit" | "bitget") {
+                                "base"
+                            } else {
+                                "contracts"
+                            }
+                            .into(),
+                        },
+                    )
+                };
+                let record = observation(source, received, data);
+                record.validate(feed)?;
+                records.push(record);
+            }
+            let added = &mut records[first..];
+            if !added.is_sorted_by_key(|r| r.source_ms) {
+                added.sort_unstable_by_key(|r| r.source_ms);
+            }
+            ensure!(
+                added
+                    .windows(2)
+                    .all(|pair| pair[0].source_ms != pair[1].source_ms),
+                "Duplicate historical sample"
+            );
+            Ok(records)
+        })
+        .await??;
     }
-    records.sort_unstable_by_key(|r| r.source_ms);
-    ensure!(
-        records
-            .windows(2)
-            .all(|pair| pair[0].source_ms != pair[1].source_ms),
-        "Duplicate historical sample"
-    );
+    // Irregular exchanges may omit samples. Count only full expected slots
+    // and preserve the original values without creating placeholder rows.
+    pages.partial = (records.len() as u64) < expected;
     Ok(records)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn htx_mark_close_requires_rollover_at_the_exchange() -> Result<()> {
+        let capture: serde_json::Value =
+            serde_json::from_str(include_str!("../../web/history-schemas.json"))?;
+        let sample = &capture["htx.futures.mark_price.samples"]["example"];
+        let payload = format!("[{}]", sample["original"].as_str().unwrap());
+        let row: serde_json::Value = serde_json::from_str(sample["row"].as_str().unwrap())?;
+        let close = row["source_ms"].as_u64().unwrap();
+        let series = Series {
+            exchange: "htx",
+            feed: MarkPrice,
+            wire: instrument("htx", sample["symbol"].as_str().unwrap())?,
+        };
+        assert!(series.decode_samples(&payload, Some(close))?.is_empty());
+        let rows = series.decode_samples(&payload, Some(close + 1))?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(minute_close(rows[0].0)?, close);
+        assert_eq!(rows[0].1, row["mark_price"]);
+        Ok(())
+    }
 
     #[test]
     fn public_samples_preserve_decimal_precision_and_identity() -> Result<()> {
@@ -549,9 +632,17 @@ mod tests {
         let start = end - 30 * MINUTE;
         for &exchange in PROVIDERS.keys() {
             for &feed in feeds(exchange) {
-                let rows = load(&client, exchange, "BTCUSDT", feed, start, end)
-                    .await
-                    .with_context(|| format!("{exchange} {feed:?}"))?;
+                let rows = load(
+                    &client,
+                    exchange,
+                    "BTCUSDT",
+                    feed,
+                    start,
+                    end,
+                    &mut PublicPages::new(None),
+                )
+                .await
+                .with_context(|| format!("{exchange} {feed:?}"))?;
                 ensure!(
                     feed == Liquidations || !rows.is_empty(),
                     "{exchange} returned no {feed:?} samples"

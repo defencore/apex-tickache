@@ -4,6 +4,7 @@ import base64
 import json
 import struct
 import zlib
+from collections import Counter
 from pathlib import Path
 from urllib.parse import unquote
 from xml.etree import ElementTree
@@ -47,6 +48,10 @@ def check_coverage():
     history = json.loads((ROOT / "web/history-schemas.json").read_text())
     streams = diagram("exchange-coverage")
     sources = diagram("history-coverage")
+    live_count = sum(map(len, live.values()))
+    assert streams["scope"].split() == (
+        f"{len(live)} exchanges · {live_count} market and feed combinations"
+    ).split()
     assert {key.split(".")[0] for key in streams if key.endswith(".name")} == set(live)
     for venue, entries in live.items():
         for feed in entries:
@@ -72,7 +77,12 @@ def check_coverage():
         if label in ("API", "Both"):
             options.add(key + (".recent" if feed in ("trades", "agg_trades") else ".samples"))
     assert options == set(history), sorted(options ^ set(history))
-    print(f"Verified {sum(map(len, live.values()))} live feeds and {len(options)} History options.")
+    counts = Counter(key.rsplit(".", 1)[1] for key in options)
+    assert sources["scope"].split() == (
+        f"{counts['archive']} archive options · {counts['recent']} recent trade options "
+        f"· {counts['samples']} sample options"
+    ).split()
+    print(f"Verified {live_count} live feeds and {len(options)} History options.")
 
 
 if __name__ == "__main__":

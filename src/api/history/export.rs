@@ -1,5 +1,6 @@
 //! Source files stay on disk. Compress only the requested records and
 //! backpressure the converter when the caller cannot consume data quickly.
+mod boundary;
 mod input;
 mod limits;
 #[cfg(unix)]
@@ -26,7 +27,7 @@ pub(crate) fn validate_worker() -> anyhow::Result<()> {
 
 use super::{
     ApiError, App, Archive, Client, MAX_FILE, Plan, missing,
-    queue::{Conversion, CpuBudget, Job, Permit, Reservation},
+    queue::{Conversion, CpuBudget, Job, Permit, Queue, Reservation},
     too_large,
 };
 use crate::{
@@ -51,10 +52,13 @@ use tokio::{runtime::Handle, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 use zip::ZipArchive;
 
+pub(super) type Join = Arc<std::sync::Mutex<boundary::Ids>>;
+
 const CHUNK: usize = 64 << 10;
 const EXPANDED_LIMIT: u64 = 4 << 30;
 const MAX_LINE: u64 = 256 << 10;
 const STALL: Duration = Duration::from_secs(60);
+const HANDOFF: Duration = Duration::from_millis(100);
 pub(super) const NO_ROWS: &str = "No records in the requested interval.";
 
 fn upstream(file: &Archive, reason: &str) -> ApiError {
@@ -90,6 +94,7 @@ fn zip_rows(raw: &mut File, read: impl FnOnce(&mut dyn Read) -> Result<(u64, u64
 #[derive(Clone)]
 struct Control {
     job: Arc<Job>,
+    queue: Arc<Queue>,
     stop: CancellationToken,
     revoked: CancellationToken,
     cancel: CancellationToken,
@@ -97,6 +102,35 @@ struct Control {
 }
 
 impl Control {
+    // The HTTP body already has a bounded channel. Stop the converter at
+    // this frame if the reader falls behind, without spilling a second copy
+    // to disk. A blocked decoder cannot run again until the scheduler admits it.
+    async fn send(&self, chunk: Bytes, finish: bool) -> Result<()> {
+        let send = async {
+            let reserve = self.tx.reserve();
+            tokio::pin!(reserve);
+            if !self.job.direct {
+                tokio::time::timeout(STALL, reserve).await??.send(chunk);
+            } else if let Ok(ready) = tokio::time::timeout(HANDOFF, &mut reserve).await {
+                ready?.send(chunk);
+            } else {
+                self.queue.wait_for_reader(&self.job)?;
+                tokio::time::timeout(STALL - HANDOFF, reserve)
+                    .await??
+                    .send(chunk);
+                if !finish {
+                    self.queue.reader_ready(&self.job).await?;
+                }
+            }
+            Ok(())
+        };
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => anyhow::bail!("History export cancelled"),
+            result = send => result,
+        }
+    }
+
     async fn cancelled(&self) {
         tokio::select! {
             _ = self.stop.cancelled() => (),
@@ -160,10 +194,12 @@ impl Encoder {
 struct Output {
     control: Control,
     cpu: CpuBudget,
+    digest: super::queue::OutputHash,
     encoder: Encoder,
     buffer: Vec<u8>,
     rows: u64,
     reported: u64,
+    boundary: boundary::Ids,
 }
 
 impl Output {
@@ -171,11 +207,13 @@ impl Output {
         let (encoder, buffer) = Encoder::start();
         Self {
             cpu: control.job.cpu_budget_with_cancel(control.cancel.clone()),
+            digest: super::queue::OutputHash::default(),
             control,
             encoder,
             buffer,
             rows: 0,
             reported: 0,
+            boundary: Default::default(),
         }
     }
 
@@ -203,15 +241,10 @@ impl Output {
         self.cpu.pace();
         if finish || encoded.len() >= CHUNK {
             let chunk = Bytes::from(std::mem::take(encoded));
+            self.digest
+                .encode(&self.control.job, &chunk, finish, &mut self.cpu)?;
             self.control.job.add_output(chunk.len() as u64);
-            Handle::current().block_on(async {
-                tokio::select! {
-                    biased;
-                    _ = self.control.cancelled() => anyhow::bail!("History export cancelled"),
-                    result = tokio::time::timeout(STALL, self.control.tx.send(chunk)) => result??,
-                }
-                Ok(())
-            })?;
+            Handle::current().block_on(self.control.send(chunk, finish))?;
         }
         Ok(())
     }
@@ -225,9 +258,23 @@ impl Output {
         let count = self
             .convert_file(&mut staged, plan)
             .map_err(|err| self.control.invalid(&staged.file, err))?;
+        if staged.file.replay {
+            self.verify_predecessor()?;
+        }
         staged.verified(count);
         self.control.job.converted();
         Ok(count)
+    }
+
+    fn verify_predecessor(&self) -> Result<(), ApiError> {
+        let committed = self.control.job.checkpoint.lock().unwrap().okx_tail;
+        if committed != Some(self.boundary.digest()) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "OKX boundary IDs changed after the checkpoint. Start a new export.",
+            ));
+        }
+        Ok(())
     }
 
     fn convert_file(&mut self, staged: &mut Staged, plan: &Plan) -> Result<u64> {
@@ -238,8 +285,16 @@ impl Output {
         self.decode(&mut staged.raw, plan, &staged.file, staged.received_ms)
     }
 
-    fn run(mut self, app: App, client: Client, plan: Plan) -> Result<(), ApiError> {
+    fn run(mut self, app: App, client: Client, plan: Plan, join: Join) -> Result<(), ApiError> {
+        self.boundary = std::mem::take(&mut *join.lock().unwrap());
         input::run(&app, &client, &plan, &mut self)?;
+        if plan.request.exchange == "okx"
+            && plan.request.feed == Feed::Trades
+            && !self.control.job.direct
+        {
+            *self.control.job.okx_tail.lock().unwrap() = Some(self.boundary.digest());
+        }
+        *join.lock().unwrap() = std::mem::take(&mut self.boundary);
         if self.rows == 0 {
             return Err(ApiError::new(StatusCode::NOT_FOUND, NO_ROWS));
         }
@@ -248,6 +303,10 @@ impl Output {
 }
 
 impl Sink for Output {
+    fn boundary(&mut self) -> &mut boundary::Ids {
+        &mut self.boundary
+    }
+
     fn spill(&mut self) {
         self.control.job.mark_spill();
     }
@@ -271,6 +330,7 @@ impl Sink for Output {
 // Both workers use exactly the same decompressor, exchange decoder, row
 // validation, ordering and CRC checks.
 trait Sink {
+    fn boundary(&mut self) -> &mut boundary::Ids;
     fn spill(&mut self);
     fn checkpoint(&mut self) -> Result<()>;
     fn write(&mut self, row: &Record) -> Result<()>;
@@ -287,6 +347,9 @@ trait Sink {
         let mut line = String::with_capacity(256);
         let (mut total, mut rows) = (0, 0);
         let q = &plan.request;
+        let okx = q.exchange == "okx" && q.feed == Feed::Trades;
+        let previous = std::mem::take(self.boundary());
+        let mut outgoing = boundary::Ids::default();
         // Only these two small daily series arrive out of order.
         let sort = matches!(
             (q.exchange.as_str(), q.feed),
@@ -315,7 +378,7 @@ trait Sink {
             let stamp = row.source_ms().context("Unstamped historical record")?;
             // A small number of older archive files cross a nominal boundary.
             ensure!(
-                stamp >= file.start_ms - 3_600_000 && stamp < file.end_ms + 3_600_000,
+                stamp >= file.start_ms - boundary::HOUR && stamp < file.end_ms + boundary::HOUR,
                 "Unexpected archive date"
             );
             if !(file.start_ms..file.end_ms).contains(&stamp) {
@@ -323,6 +386,16 @@ trait Sink {
             }
             if q.window().contains(&stamp) {
                 row.validate_history(q.feed)?;
+                if okx {
+                    if stamp >= file.end_ms - boundary::HOUR {
+                        outgoing.observe(row.id())?;
+                    }
+                    if file.replay
+                        || (stamp < file.start_ms + boundary::HOUR && previous.contains(row.id()))
+                    {
+                        continue;
+                    }
+                }
                 if sort {
                     ensure!(pending.len() < 1440, "Unexpected metrics frequency");
                     pending.push(row);
@@ -344,6 +417,7 @@ trait Sink {
         for row in pending {
             self.write(&row)?;
         }
+        *self.boundary() = outgoing;
         Ok((total, rows))
     }
 
@@ -403,9 +477,11 @@ pub(super) async fn start(
     client: Client,
     plan: Plan,
     slot: Permit,
+    join: Join,
 ) -> Result<Body, ApiError> {
     let (tx, mut rx) = mpsc::channel(2);
     let control = Control {
+        queue: app.history.clone(),
         stop: app.stop.clone(),
         revoked,
         // A failed prefetch can stop the converter without masking the
@@ -424,7 +500,7 @@ pub(super) async fn start(
     let worker = tokio::task::spawn_blocking(move || {
         let _done = control.cancel.clone().drop_guard();
         let output = Output::new(control);
-        let result = output.run(app, client, plan);
+        let result = output.run(app, client, plan, join);
         drop(slot);
         result
     });
@@ -444,9 +520,57 @@ pub(super) async fn start(
             if let Some(bytes) = next {
                 return Ok::<_, io::Error>(Some((bytes, (None, rx, worker))));
             }
-            worker.await?.map_err(|e| io::Error::other(e.1))?;
+            worker.await?.map_err(super::jobs::stream_error)?;
             Ok(None)
         },
     );
     Ok(Body::from_stream(chunks))
+}
+
+#[tokio::test]
+async fn stalled_direct_output_yields_and_reenters_the_scheduler_in_order() -> Result<()> {
+    use crate::exchange::archives::{Priority, Request};
+    use crate::model::now_ms;
+    use tokio::time::timeout;
+
+    let source = Bytes::from_static(include_bytes!("../../../tests/data/futures-trades.json"));
+    let request: Request = serde_json::from_value(serde_json::json!({
+        "exchange":"binance", "market":"futures", "feed":"trades", "symbol":"SOLUSDT",
+        "source":"archive", "from_ms":1746403200000u64, "to_ms":1746489600000u64,
+        "priority":"low"
+    }))?;
+    let mut plan = request.plan(now_ms())?;
+    let queue = Queue::configured()?;
+    let stream = queue.submit(&plan, true).unwrap();
+    stream.job.wait_turn().await;
+    plan.request.priority = Priority::High;
+    let urgent = queue.submit(&plan, false).unwrap();
+    let (tx, mut rx) = mpsc::channel(1);
+    tx.send(source.slice(..64)).await?;
+    let control = Control {
+        queue,
+        job: stream.job.clone(),
+        stop: CancellationToken::new(),
+        revoked: CancellationToken::new(),
+        cancel: stream.job.cancel.child_token(),
+        tx,
+    };
+    let rest = source.slice(64..);
+    let worker = tokio::spawn(async move { control.send(rest, false).await });
+    let limit = Duration::from_secs(3);
+    timeout(limit, urgent.job.wait_turn()).await?;
+    assert_eq!(stream.view().unwrap()["waiting_for_reader"], true);
+    assert_eq!(urgent.view().unwrap()["state"], "running");
+    assert_eq!(rx.recv().await.unwrap(), source.slice(..64));
+    assert_eq!(
+        timeout(limit, rx.recv()).await?.unwrap(),
+        source.slice(64..)
+    );
+    assert_eq!(stream.view().unwrap()["state"], "queued");
+    assert!(!worker.is_finished());
+    drop(urgent);
+    timeout(limit, worker).await???;
+    assert_eq!(stream.view().unwrap()["state"], "running");
+    assert!(stream.view().unwrap().get("waiting_for_reader").is_none());
+    Ok(())
 }

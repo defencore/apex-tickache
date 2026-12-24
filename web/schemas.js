@@ -12,7 +12,7 @@ const schemaGuide = (() => {
   const panel = $("#schema-definition-panel");
   const spec = $("#schema-spec");
   const filter = $("#schema-filter");
-  const types = ["trades", "agg_trades", "order_book", "order_book_l2", "book_ticker", "liquidations", "open_interest", "mark_price"];
+  const types = ["trades", "agg_trades", "kline", "order_book", "order_book_l2", "book_ticker", "liquidations", "open_interest", "mark_price"];
   const provider = $("#schema-provider");
   const examplePicker = $("#schema-example");
   const pickers = $(".schema-pickers");
@@ -65,7 +65,7 @@ const schemaGuide = (() => {
     items: {type: "array", minItems: 2, maxItems: 2, items: decimal},
   };
   const tradeId = {type: ["integer", "string"], minimum: 0, minLength: 1};
-  const optional = new Set(["trade_count", "quote_quantity", "is_rpi_trade", "recovered",
+  const optional = new Set(["trade_count", "quote_quantity", "quote_volume", "is_rpi_trade", "recovered",
     "average_price", "filled_quantity", "index_price", "funding_rate", "next_funding_ms", "reason", "gap", "book_mode"]);
   const choices = (...values) => ({type: "string", enum: values});
 
@@ -85,12 +85,12 @@ const schemaGuide = (() => {
         : [tradeId, aggregate ? "Aggregate ID or last fill ID. Preserve the original type." : "Exchange trade ID. Identify a fill by stream, trade_ms and id."],
       price: [decimal, "Execution price."],
       quantity: [decimal, "Executed size in the base asset unless a unit is specified."],
-      quantity_unit: [choices("contracts"), "Contract count when present."],
+      quantity_unit: [choices("contracts"), "Contract count when present. Use the contract specification valid at the trade time before computing turnover."],
       ...(aggregate ? {
         trade_count: [{type: "integer", minimum: 1}, "Number of fills reported in the aggregate."],
       } : {}),
       ...(!aggregate || historical ? {
-        quote_quantity: [decimal, "Exchange-reported value in the quote asset."],
+        quote_quantity: [decimal, "Exchange-reported value in the quote asset. Use this when available instead of multiplying price by a contract count."],
         is_rpi_trade: [{type: "boolean"}, "Retail Price Improvement flag."],
       } : {}),
       buyer_maker: [{type: "boolean"}, "True when the buyer supplied liquidity."],
@@ -116,6 +116,25 @@ const schemaGuide = (() => {
       quantity_unit: [choices("base", "contracts"), "Size unit for both sides of the book."],
     };
     const data = {
+      kline: {
+        id: [timestamp, "Equals open_ms. Identify each candle by stream and open_ms."],
+        source_ms: [timestamp, "Candle opening time used for exchange-time filters."],
+        event_ms: [{type: "null"}, "The candle endpoint does not provide a separate publication time."],
+        interval: [choices("1m", "5m", "15m", "30m", "1h", "4h", "1d"), "Candle duration selected with kline_interval. Available intervals vary by market."],
+        open_ms: [timestamp, "First UTC millisecond of this candle."],
+        close_ms: [timestamp, "Final UTC millisecond of this candle, inclusive."],
+        open: [decimal, "Opening price."],
+        high: [decimal, "Highest price in this candle so far."],
+        low: [decimal, "Lowest price in this candle so far."],
+        close: [decimal, "Latest price while the candle is open, then its closing price."],
+        volume: [decimal, "Cumulative volume for this candle. Use volume_unit when comparing markets."],
+        volume_unit: [choices("base", "contracts", "quote"), "Base asset, contracts or quote asset."],
+        quote_volume: [decimal, "Cumulative value in quote currency when reported."],
+        trade_count: [{type: "integer", minimum: 0}, "Number of trades in this candle when reported."],
+        closed: historical
+          ? [{type: "boolean", const: true}, "Exchange history includes only completed candles."]
+          : [{type: "boolean"}, "True for a completed candle. Replace interim updates for the same candle instead of summing volumes."],
+      },
       order_book: {
         bids: [{...levels, maxItems: 200}, "Buy levels, highest price first. Each pair is [price, quantity]."],
         asks: [{...levels, maxItems: 200}, "Sell levels, lowest price first. Each pair is [price, quantity]."],
@@ -247,29 +266,42 @@ const schemaGuide = (() => {
     const selected = entries.find(entry => entry.exchange === exchange.value && entry.market === market.value
       && entry.feed === feed.value && entry.source === provider.value);
     const source = selected.data;
-    examplePicker.hidden = !source.delta;
-    if (event?.target !== examplePicker) examplePicker.value = "example";
-    const example = source[examplePicker.value];
-    const captured = example ? JSON.parse(example.row) : {};
+    if (event?.target !== examplePicker) {
+      const examples = source.alternate ? ["example", "alternate"] : source.delta ? ["example", "delta"] : [];
+      examplePicker.hidden = !examples.length;
+      examplePicker.replaceChildren(...examples.map(key => {
+        const capture = source[key];
+        const kind = JSON.parse(capture.row).kind;
+        return new Option(capitalize(kind) + (capture.original ? "" : " · Unified only"), key);
+      }));
+    }
+    const example = source[examplePicker.value || "example"];
+    const captured = example ? snapshotJson(example.row) : {};
     const historical = selected.source !== "recorded";
     const archived = selected.source === "archive";
     const csv = source.transport === "CSV";
     const type = isTradeFeed(feed.value) ? "Trade" : "Observation";
     $("#schema-storage").textContent = type + " · Schema v" + (isTradeFeed(feed.value) ? 1 : 2) + " · One line per record in NDJSON.gz";
     const combined = source.envelope === "combined";
+    const directOrCombined = source.envelope === "direct_or_combined";
     $("#schema-source").textContent = archived ? "Original archive row" : historical ? "Original REST item"
-      : combined ? "Original payload" : "Original message";
+      : combined || directOrCombined ? "Original payload" : "Original message";
     $("#schema-unified").textContent = mode === "history" ? "Unified export record" : "Unified record";
     $('[data-copy="schema-raw"]').textContent = csv ? "Copy CSV" : "Copy JSON";
-    $("#schema-channel").textContent = (combined ? "Combined WebSocket" : source.transport) + " · " + source.channel;
+    $("#schema-channel").textContent = (directOrCombined ? "Direct or combined WebSocket" : combined ? "Combined WebSocket" : source.transport) + " · " + source.channel;
     const item = $("#schema-item");
+    const unifiedOnly = !!example && !example.original;
+    $("#schema-raw").closest("section").hidden = unifiedOnly;
+    $(".schema-samples").classList.toggle("unified-only", unifiedOnly);
+    item.hidden = unifiedOnly;
     const code = text => element("code", "", text);
     item.replaceChildren();
     if (archived) {
       item.textContent = source.item;
     } else if (historical) {
       item.append("The original item comes from ", code(source.item), " in the REST response. Field paths are relative to the displayed item.");
-    } else if (combined) {
+    } else if (combined || directOrCombined) {
+      if (directOrCombined) item.append("A dedicated socket sends this payload directly. ");
       item.append("In a combined Binance message, ", code("stream"), " identifies the channel and ",
         code("data"), " holds the payload shown above. The mapping starts at ", code("$"), " = ", code("data"), ".");
       if (source.item !== "$") item.append(" Unprefixed fields are relative to ", code("data." + source.item), ".");
@@ -281,14 +313,17 @@ const schemaGuide = (() => {
     }
     const recording = mode === "history" && !historical
       ? "Recorder exports contain whole closed windows. The original message and recorded row follow the live stream schema." : "";
-    $("#schema-note").textContent = [recording, source.note, example?.note].filter(Boolean).join(" ");
+    const alternate = unifiedOnly
+      ? "This is a separate live capture. Only the normalized record was retained. Choose the other example to compare a wire message with its own record."
+      : source.note;
+    $("#schema-note").textContent = [recording, alternate, example?.note].filter(Boolean).join(" ");
     const time = historical ? "Exchange time " + preciseStamp(captured.trade_ms ?? captured.source_ms)
       : "Captured " + preciseStamp(example?.received_ms);
     $("#schema-capture").textContent = example
       ? exchangeName(exchange.value) + " · " + example.symbol + " · " + time + " UTC"
       : "No matching event was captured. The field mapping below describes this feed.";
     $(".schema-samples").hidden = !example;
-    renderJSON($("#schema-row"), example?.row ?? "");
+    renderJSON($("#schema-row"), unifiedOnly ? JSON.stringify(captured, null, 2) : example?.row ?? "");
     if (csv) {
       $("#schema-raw").textContent = example.original;
       $("#schema-raw").scrollTo(0, 0);
@@ -306,7 +341,7 @@ const schemaGuide = (() => {
 
   function changeSourceOptions() {
     const options = entries.filter(s => s.exchange === exchange.value && s.market === market.value && s.feed === feed.value);
-    select(provider, options.map(s => s.source), source => historyGuide.sourceName({source}), saved.source);
+    select(provider, options.map(s => s.source), source => historyGuide.sourceName({source, feed: feed.value}), saved.source);
     render();
   }
 

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: APEX Tickache
-  version: 1.9.0
+  version: 1.13.0
   description: |
     The service generates the admin bearer token in the token file on first
     start. An admin can issue a separate reader token in the reader-token file.
@@ -23,13 +23,17 @@ info:
     by the timestamp you need. History exports filter trades by trade_ms
     and other observations by source_ms on the server. Query /api/v1/history/sources
     for the supported combinations of exchange, market, feed and data source.
+    For kline, source_ms is the candle opening time. Live recordings retain
+    updates to forming candles. Exchange History exports only closed candles.
     Open /#schemas/history on the dashboard without a token to compare a
     public exchange row with its normalized export and copy the JSON Schema.
     For a cold start, buffer /live events before calling /bootstrap on the
     trade subscription. Merge history, sealed snapshots and /open rows
     with those events. Deduplicate overlaps and apply the requested interval
     to trade_ms. For a warm start on Binance, /replay resumes after the
-    last committed trade or aggregate ID. A /live cursor is a separate,
+    last committed trade or aggregate ID. For a longer sealed range, use
+    /replay/stream and commit each verified checkpoint before switching
+    to /replay for the current window. A /live cursor is a separate,
     short-lived event position. Copy retained windows before expiration.
 servers:
   - url: http://127.0.0.1:8787
@@ -63,6 +67,7 @@ paths:
           description: |
             Select an exchange, then a market in market_feeds to find valid
             subscriptions. The feeds map combines both markets for each exchange.
+            For kline, choose kline_interval from kline_intervals[exchange][market].
             For book feeds, read books[exchange][market][feed]. For each
             nonempty list, the first value is the default. Leave a setting
             out of the request when its list is empty.
@@ -70,7 +75,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [exchanges, feeds, market_feeds, books]
+                required: [exchanges, feeds, market_feeds, books, kline_intervals]
                 properties:
                   exchanges:
                     type: array
@@ -89,6 +94,15 @@ paths:
                       properties:
                         spot: {$ref: '#/components/schemas/FeedList'}
                         futures: {$ref: '#/components/schemas/FeedList'}
+                  kline_intervals:
+                    type: object
+                    propertyNames: {$ref: '#/components/schemas/Exchange'}
+                    additionalProperties:
+                      type: object
+                      required: [spot, futures]
+                      properties:
+                        spot: {$ref: '#/components/schemas/KlineIntervals'}
+                        futures: {$ref: '#/components/schemas/KlineIntervals'}
                   books:
                     type: object
                     propertyNames: {$ref: '#/components/schemas/Exchange'}
@@ -104,11 +118,15 @@ paths:
                   value:
                     exchanges: [binance]
                     feeds:
-                      binance: [trades, agg_trades, order_book, order_book_l2, book_ticker, liquidations, open_interest, mark_price]
+                      binance: [trades, agg_trades, order_book, order_book_l2, book_ticker, liquidations, open_interest, mark_price, kline]
                     market_feeds:
                       binance:
-                        spot: [trades, agg_trades, order_book, order_book_l2, book_ticker]
-                        futures: [trades, agg_trades, order_book, order_book_l2, book_ticker, liquidations, open_interest, mark_price]
+                        spot: [trades, agg_trades, order_book, order_book_l2, book_ticker, kline]
+                        futures: [trades, agg_trades, order_book, order_book_l2, book_ticker, liquidations, open_interest, mark_price, kline]
+                    kline_intervals:
+                      binance:
+                        spot: [1m, 5m, 15m, 30m, 1h, 4h, 1d]
+                        futures: [1m, 5m, 15m, 30m, 1h, 4h, 1d]
                     books:
                       binance:
                         spot:
@@ -154,6 +172,9 @@ paths:
         Bybit, HTX and OKX offer historical L2 updates with a replay checkpoint
         at the first selected update in each file. Gate.io offers sampled
         book snapshots. All four provide quotes derived from those books.
+        All ten offer kline on Spot and Futures through source=samples.
+        Read the option's kline_intervals, max_days and note before selecting
+        dates. A venue can retain fewer candles than fit in one request.
         No subscription is required. The dashboard's Recorder option uses
         listSnapshots and downloadPeriod with time_basis=source_ms. These
         return whole retained windows and use the live record schemas.
@@ -164,10 +185,11 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [sources, max_days, max_archive_bytes]
+                required: [sources, max_days, max_archive_bytes, server_ms]
                 properties:
+                  server_ms: {$ref: '#/components/schemas/UInt', description: Recorder time in UTC Unix milliseconds for selecting a historical range.}
                   sources: {type: array, items: {$ref: '#/components/schemas/HistorySource'}}
-                  max_days: {type: integer, minimum: 1, example: 31, description: Maximum daily archive dates per request.}
+                  max_days: {type: integer, minimum: 1, example: 31, description: Maximum daily archive dates or Kline request duration in days.}
                   max_archive_bytes: {type: integer, minimum: 1, example: 536870912}
         '401': {$ref: '#/components/responses/Unauthorized'}
   /api/v1/history/archives:
@@ -178,6 +200,10 @@ paths:
         This operation accepts only archive sources. Each closed file period
         overlapping the UTC interval is probed for availability. Use max_files
         on the selected option to limit the number of calendar periods.
+        The archives array lists nominal days. OKX trade exports covering
+        the first or last hour can require adjacent UTC+8 files. Check
+        required_neighbors separately. A missing neighbor is listed with
+        status missing. Downloading that range will return HTTP 404.
         The current limits are 24 hours, 31 days or 3 months for hourly,
         daily or monthly archives respectively. Count file periods in the
         exchange calendar, including both partially selected endpoints.
@@ -185,6 +211,13 @@ paths:
         contents. For multipart Bitget files the link and size describe
         the first part. Fetch originals directly from the exchange without
         sending your Tickache bearer token. Two lists can run concurrently.
+        Probes, downloads, range retries and checksum requests share a cooldown
+        per archive host. HTTP 429 or 418 starts a wait based on Retry-After
+        or a 60-second default. Server errors with Retry-After also trigger
+        a cooldown. Host deadlines are stored in history-cooldowns.json
+        independently of jobs and restored on first use after a restart.
+        Invalid or unreadable state returns HTTP 503 for affected requests.
+        Retry after the wait indicated in the error message.
       parameters:
         - {$ref: '#/components/parameters/HistoryExchange'}
         - {$ref: '#/components/parameters/HistoryMarket'}
@@ -204,7 +237,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [exchange, market, symbol, feed, from_ms, to_ms, source, schema_version, archives]
+                required: [exchange, market, symbol, feed, from_ms, to_ms, source, schema_version, archives, required_neighbors, probe_timed_out]
                 properties:
                   exchange: {$ref: '#/components/schemas/Exchange'}
                   market: {$ref: '#/components/schemas/Market'}
@@ -219,6 +252,14 @@ paths:
                     minItems: 1
                     maxItems: 31
                     items: {$ref: '#/components/schemas/HistoryArchive'}
+                  probe_timed_out:
+                    type: boolean
+                    description: The listing deadline expired. Unresolved files remain unknown. This does not mean that an exchange lacks the file.
+                  required_neighbors:
+                    type: array
+                    description: Extra files required for normalization outside the nominal periods. Empty when none are needed.
+                    maxItems: 2
+                    items: {$ref: '#/components/schemas/HistoryArchive'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '429': {$ref: '#/components/responses/HistoryBusy'}
@@ -232,10 +273,9 @@ paths:
         GET only. A matching ready archive can bypass the queue. In sequential
         mode this requires a single period, which can also come from a larger
         ready sequential export. Otherwise the request waits for the worker used by
-        createHistoryJob and appears in listHistoryJobs until it finishes.
-        Disconnecting ends a direct request. To retain
-        progress across a restart, use createHistoryJob with sequential
-        archive conversion. Exports require no subscription and leave the
+        createHistoryJob and appears in listHistoryJobs during processing.
+        Disconnecting ends a direct request. To retain progress across a
+        restart, use createHistoryJob for Kline or sequential archive exports. Exports require no subscription and leave the
         rolling cache unchanged. Use listHistorySources to choose a feed
         and a source.
 
@@ -247,13 +287,70 @@ paths:
         The worker can reuse a validated archive for a different interval.
         It can resume a partial transfer from the exchange if the source
         supports byte ranges with a matching strong ETag and known length.
+        Archive availability checks share 30 seconds of active probe time.
+        This includes waiting for host permits, redirects and alternate layouts.
+        Time spent yielding the worker to a higher-priority job is excluded.
         Direct exports and ready results share the History output limit.
+        Delivery can stop after 60 seconds of client backpressure.
         An error after headers interrupts the transfer. Discard the file on
         any transfer or gzip error.
 
-        The recent and samples sources query public exchange APIs. These
-        requests can span up to 24 hours and return at most 4,000 trades
-        or 10,000 observations.
+        For feed=kline, use source=samples and choose kline_interval from
+        listHistorySources. Omit conversion and request up to 31 days
+        at a time. Split longer periods into adjacent half-open ranges.
+        HTTP 400 indicates an invalid request, including an unsupported
+        duration, a known lookback violation or a range with no eligible
+        closed candle openings. Rolling bounds are rechecked before
+        each request attempt after admission and when a response
+        omits the first requested opening.
+        HTTP 404 indicates that an eligible range
+        produced no matching data.
+        Only closed candles with from_ms <= open_ms < to_ms qualify. A candle
+        may close after to_ms when the bound falls inside its interval.
+        The service fixes the last eligible opening when processing starts,
+        pages in chronological order and returns one gzip file after the
+        final page succeeds. Check X-History-Missing for absent openings.
+        Missing slots stay empty. The service never interpolates candles.
+        The two slots for new direct exports are separate from the two prepared
+        download slots. A direct Kline export releases its execution slot
+        before sending the completed file. A streaming converter blocked on
+        output for 100 ms yields its execution slot while waiting for a reader.
+        A provisional candle anywhere in a page can trigger HTTP 503 after
+        the rechecks. Retry later.
+
+        For other public REST feeds, use X-History-Coverage to distinguish
+        known truncation or gaps from unverified completeness. For Binance
+        recent agg_trades the first request starts at from_ms and returns
+        up to 4,000 rows. To continue, repeat the same time bounds with
+        after_id set to the last processed aggregate ID. Read X-History-Stop-Reason,
+        X-History-Next-After-Id and X-History-Id-Gap. Reaching the row limit
+        does not guarantee another row. An exhausted continuation can return
+        HTTP 200 with an empty gzip member and zero rows. First and last
+        timestamps are absent in that case. Check consecutive IDs across joins.
+        Stop if the cursor stops advancing. Individual Binance trades
+        only provide the latest page. The worker applies the input budget
+        per response chunk and checks priority between public pages.
+        For non-Kline public REST exports the 120-second timeout charges
+        HTTP transfers and retries. Local pacing, queue waits and decoding
+        are excluded. Bybit shares host pacing and cooldowns across Spot,
+        Futures, catalog, recovery, live REST, Kline and public History.
+
+        Each venue allows up to two concurrent live requests and one History
+        page within a shared Kline budget. Live polls have priority. A waiting
+        History page gets a turn after at most one round of live streams.
+        The worker follows venue page limits and cooldowns, including
+        Retry-After. REST cooldowns are restored from rest-cooldowns.json
+        on process startup. Binance REST operations for one market share cooldowns,
+        including HTTP-date deadlines. The worker backs off on transient errors. If HTTP 429 persists,
+        wait before retrying. Exchange retention and listing dates can
+        further restrict a range. Check the note in listHistorySources.
+        A Kline export covering exactly one UTC day from midnight to
+        midnight has a YYYY-MM-DD filename prefix and a -samples.ndjson.gz
+        suffix. The date refers to candle opening time.
+
+        MEXC Spot recent aggregate trades accept at most one hour per request.
+        Other recent and samples requests can span up to 24 hours and
+        return at most 4,000 trades or 10,000 observations.
         A venue may return only the latest page or a much smaller number
         of observations. The response headers report the rows actually
         returned. A successful response or a range covering both endpoints
@@ -263,6 +360,10 @@ paths:
         - {$ref: '#/components/parameters/HistoryMarket'}
         - {$ref: '#/components/parameters/HistorySymbol'}
         - {$ref: '#/components/parameters/HistoryFeed'}
+        - in: query
+          name: kline_interval
+          description: Only for feed=kline. Select a candle duration from the chosen History option.
+          schema: {$ref: '#/components/schemas/KlineInterval', default: 1m}
         - {$ref: '#/components/parameters/HistoryFrom'}
         - in: query
           name: to_ms
@@ -271,7 +372,9 @@ paths:
             Exclusive UTC upper bound in Unix milliseconds, later than from_ms
             and no later than now. Required except for explicit source=recent
             with feed=trades. Omit for the latest trades through retrieval time,
-            still within 24 hours of from_ms.
+            still within 24 hours of from_ms. The service rechecks the
+            limit after queue admission and after retrieval. HTTP 400
+            means the open range may have expired while waiting.
           schema: {type: integer, minimum: 1483228800001}
           example: 1746489600000
         - in: query
@@ -282,6 +385,10 @@ paths:
             exchange, market and feed. Archives take priority when offered.
             An unavailable file does not trigger a switch to another source.
           schema: {$ref: '#/components/schemas/HistoryKind'}
+        - in: query
+          name: after_id
+          description: Exclusive Binance aggregate ID for source=recent and feed=agg_trades only.
+          schema: {$ref: '#/components/schemas/HistoryAfterId'}
         - in: query
           name: priority
           description: Only an administrator may request high priority.
@@ -299,6 +406,15 @@ paths:
             retrieval time even when the worker reuses a cached archive.
           headers:
             Content-Disposition: {schema: {type: string}}
+            X-History-Coverage:
+              schema: {$ref: '#/components/schemas/HistoryCoverage'}
+            X-History-Stop-Reason:
+              schema: {$ref: '#/components/schemas/HistoryStopReason'}
+            X-History-Next-After-Id:
+              schema: {$ref: '#/components/schemas/HistoryNextAfterId'}
+            X-History-Id-Gap:
+              schema: {type: string, const: 'true'}
+              description: Present when the source returned a nonconsecutive aggregate ID.
             X-History-Rows:
               description: Number of rows returned by recent or samples.
               schema: {$ref: '#/components/schemas/UInt'}
@@ -307,6 +423,9 @@ paths:
               schema: {$ref: '#/components/schemas/UInt'}
             X-History-Last-Ms:
               description: Last returned exchange timestamp for recent or samples in UTC milliseconds.
+              schema: {$ref: '#/components/schemas/UInt'}
+            X-History-Missing:
+              description: For kline only. Count of completed UTC candle openings in the requested range with no returned row. Excludes the forming candle.
               schema: {$ref: '#/components/schemas/UInt'}
           content:
             application/gzip: {schema: {type: string, format: binary}}
@@ -328,12 +447,17 @@ paths:
         '429': {$ref: '#/components/responses/HistoryBusy'}
         '500': {$ref: '#/components/responses/Failure'}
         '502':
-          description: The exchange request or archive validation failed.
+          description: Exchange discovery, candle retrieval, row validation or archive conversion failed.
           content:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
-        '503': {$ref: '#/components/responses/HistoryStopping'}
+        '503':
+          description: History storage is recovering, the service is stopping or an eligible candle remains unconfirmed.
+          headers:
+            Retry-After: {$ref: '#/components/headers/HistoryRetry'}
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '504':
-          description: The public exchange API timed out. Retry with a shorter interval.
+          description: The exchange API timed out or the archive availability checks exceeded 30 seconds of active probe time. Retry with fewer periods.
           content:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '507':
@@ -347,12 +471,20 @@ paths:
       description: |
         Both roles see all jobs. The queue has one execution slot and 12
         waiting slots. Paused jobs and direct downloads count toward this limit.
-        The worker takes the highest priority first, in submission order at
-        equal priority. Each minute since submission raises a waiting job's
-        effective priority one level up to high. Sequential
-        background archive jobs can yield at complete period boundaries.
+        Each full minute waiting in the queue raises effective priority
+        one level up to high. Select the highest effective priority first
+        and the longest current wait among ties. A worker yields to a waiter
+        at or above its base priority between sequential background archive
+        periods or public REST requests. After yielding, resuming or
+        restarting, a job re-enters the queue at its base priority.
+        While pausing is true, wait before resuming or reprioritizing.
+        While finalizing is true, output is awaiting a durable index and
+        cannot be downloaded or paused.
         Background jobs and ready files survive a restart. The service retains
         up to 16 finished jobs for 30 minutes and evicts the oldest first.
+        Ready files retain their original schema_version and expiry.
+        An incompatible schema change or a legacy checkpoint without
+        integrity data can cause an unfinished conversion to restart.
         Check limits.pressure for automatic throttling during live recording.
       responses:
         '200':
@@ -361,21 +493,28 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [jobs, limits]
+                required: [jobs, limits, server_ms]
                 properties:
+                  server_ms: {$ref: '#/components/schemas/UInt', description: Recorder time in UTC Unix milliseconds for comparing expiry and retry deadlines.}
                   jobs: {type: array, items: {$ref: '#/components/schemas/HistoryJob'}}
                   limits: {$ref: '#/components/schemas/HistoryLimits'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
     post:
       operationId: createHistoryJob
-      summary: Queue a background export or reuse a matching archive job
+      summary: Queue a background export or reuse a matching job
       description: |
         Admin only. Use the same source, interval and conversion rules as
-        downloadHistory. The server continues the job after the client
-        disconnects. An archive request can reuse an existing queued,
-        running or ready background job for the same exchange, market, pair,
-        feed, interval and conversion mode. Priority does not affect this
-        match. A reused ID is shared by all callers, including for cancellation.
+        downloadHistory. For Binance recent aggregate trades, continue
+        a capped result by submitting the same time bounds with after_id
+        set to the last processed ID. Each continuation has its own result.
+        The server continues the job after the client disconnects. An
+        archive request can reuse a queued, running or ready background job
+        for the same exchange, market, pair, feed, interval and conversion
+        mode. Priority does not affect this match. The first submission
+        persists the queue entry before an ID
+        can be returned or reused. Concurrent matching submissions wait for
+        admission. A reused ID is shared by all callers, including for cancellation.
 
         A new sequential archive job can copy compressed, normalized periods
         from ready sequential exports without downloading or converting those
@@ -384,25 +523,54 @@ paths:
         for records outside the nominal archive boundaries. This preserves
         the original received_ms. Check reused_periods for partial reuse.
 
-        Recent and samples requests query the exchange separately.
+        Identical Kline requests with the same kline_interval can share
+        a queued job before it selects its closing boundary. Once selected,
+        reuse of a queued or running job requires a matching boundary.
+        A new request after completion fetches fresh data. Kline jobs checkpoint
+        every eight completed pages when more pages remain. An unaligned
+        end is pinned before retrieval, even before any output. On resume, retry or
+        restart, the worker rechecks venue retention for the remaining
+        range and continues from checkpoint_next_ms when present.
+        Empty pages leave missing slots. Check effective_to_ms for the
+        selected cutoff and missing_bars when ready. For public REST
+        exports other than Kline, inspect coverage before merging.
+        Other recent and samples requests query the exchange separately.
         Poll getHistoryJob for state. Source, conversion and storage failures
-        after acceptance appear in the job's error field.
+        after acceptance appear in the job's error field. A timeout during
+        archive availability checks sets error_status to 504. Each preflight
+        allows 30 seconds of active probing across all files, excluding time
+        spent yielding the worker to a higher-priority job.
         Download a ready result with downloadHistoryJob before it expires.
       requestBody:
         required: true
         content:
           application/json:
             schema: {$ref: '#/components/schemas/HistoryJobRequest'}
-            example:
-              exchange: binance
-              market: futures
-              symbol: SOLUSDT
-              feed: open_interest
-              source: archive
-              from_ms: 1746403200000
-              to_ms: 1746576000000
-              priority: low
-              conversion: sequential
+            examples:
+              openInterest:
+                value:
+                  exchange: binance
+                  market: futures
+                  symbol: SOLUSDT
+                  feed: open_interest
+                  source: archive
+                  from_ms: 1746403200000
+                  to_ms: 1746576000000
+                  priority: low
+                  conversion: sequential
+              candles:
+                summary: One UTC day of five-minute candles
+                value:
+                  exchange: binance
+                  market: spot
+                  symbol: BTCUSDT
+                  feed: kline
+                  source: samples
+                  kline_interval: 5m
+                  from_ms: 1746403200000
+                  to_ms: 1746489600000
+                  priority: low
+                  conversion: sequential
       responses:
         '202':
           description: Accepted. A reused job returns the existing ID with reused set to true.
@@ -413,6 +581,11 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '429': {$ref: '#/components/responses/HistoryBusy'}
         '500': {$ref: '#/components/responses/Failure'}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
+        '507':
+          description: Cleanup of 29 or more previous outputs is pending. Check History directory access and retry after cleanup.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
   /api/v1/history/jobs/{id}:
     get:
       operationId: getHistoryJob
@@ -423,6 +596,7 @@ paths:
         '200': {$ref: '#/components/responses/HistoryJobDetails'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/HistoryJobMissing'}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
     delete:
       operationId: deleteHistoryJob
       summary: Cancel an export or remove a retained job and its files
@@ -435,6 +609,7 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/HistoryJobMissing'}
         '500': {$ref: '#/components/responses/Failure'}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
   /api/v1/history/jobs/{id}/priority:
     post:
       operationId: changeHistoryJobPriority
@@ -464,6 +639,7 @@ paths:
           content:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '500': {$ref: '#/components/responses/Failure'}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
   /api/v1/history/jobs/{id}/pause:
     post:
       operationId: pauseHistoryJob
@@ -478,6 +654,7 @@ paths:
         '404': {$ref: '#/components/responses/HistoryJobMissing'}
         '409': {$ref: '#/components/responses/HistoryJobConflict'}
         '500': {$ref: '#/components/responses/Failure'}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
   /api/v1/history/jobs/{id}/resume:
     post:
       operationId: resumeHistoryJob
@@ -492,11 +669,19 @@ paths:
         '404': {$ref: '#/components/responses/HistoryJobMissing'}
         '409': {$ref: '#/components/responses/HistoryJobConflict'}
         '500': {$ref: '#/components/responses/Failure'}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
   /api/v1/history/jobs/{id}/retry:
     post:
       operationId: retryHistoryJob
       summary: Requeue a failed background export
-      description: Admin only. Inspect the error and resolve its cause before retrying.
+      description: |
+        Admin only. Inspect the error before retrying. An archive job that
+        returned no matching rows rechecks the source from the first period.
+        If a Kline export was empty or its saved output became unavailable,
+        a retry starts at the first requested opening and retains the original
+        effective_to_ms. Submit a new request to include a newly closed candle.
+        A retained failure with retry_at_ms in the future returns 429
+        with the remaining Retry-After in seconds.
       parameters:
         - {$ref: '#/components/parameters/HistoryJobId'}
       responses:
@@ -507,15 +692,23 @@ paths:
         '409': {$ref: '#/components/responses/HistoryJobConflict'}
         '429': {$ref: '#/components/responses/HistoryBusy'}
         '500': {$ref: '#/components/responses/Failure'}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
   /api/v1/history/jobs/{id}/download:
     get:
       operationId: downloadHistoryJob
       summary: Download a ready background export as NDJSON.gz
       description: |
         Both roles can retrieve any retained result. This route shares the
-        History output limit with direct exports. If a transfer fails, fetch
-        the file again in full. HTTP Range recovery applies only to transfers
-        from the exchange to Tickache.
+        History output limit with direct exports. The service can terminate
+        a transfer after 60 seconds of client backpressure. If a transfer
+        fails, fetch the file again in full. HTTP Range recovery applies
+        only to transfers from the exchange to Tickache.
+        Stored SHA-256 digests are verified during delivery, including reuse
+        in direct exports. A mismatch can interrupt the response after HTTP
+        200. Discard partial data. A mismatch or early EOF quarantines the
+        affected result, disables reuse and marks its job failed. An
+        administrator can retry to rebuild it from the source. Legacy results
+        without stored digests or member indexes lack this integrity check.
       parameters:
         - {$ref: '#/components/parameters/HistoryJobId'}
       responses:
@@ -523,9 +716,23 @@ paths:
           description: |
             A gzip attachment using the same normalized HistoricalTrade or
             HistoricalMarketRecord rows and exchange time filters as downloadHistory.
-            Read every concatenated gzip member. A sequential archive job
-            can emit a separate member for each completed period.
+            Read every concatenated gzip member. Sequential archives
+            and checkpointed Kline jobs can produce multiple members.
+            For Kline coverage, read missing_bars on the ready job or X-History-Missing.
           headers:
+            X-History-Coverage:
+              schema: {$ref: '#/components/schemas/HistoryCoverage'}
+            X-History-Rows:
+              schema: {$ref: '#/components/schemas/UInt'}
+            X-History-Missing:
+              description: Number of missing completed openings for Kline.
+              schema: {$ref: '#/components/schemas/UInt'}
+            X-History-Stop-Reason:
+              schema: {$ref: '#/components/schemas/HistoryStopReason'}
+            X-History-Next-After-Id:
+              schema: {$ref: '#/components/schemas/HistoryNextAfterId'}
+            X-History-Id-Gap:
+              schema: {type: string, const: 'true'}
             Content-Length: {schema: {$ref: '#/components/schemas/UInt'}}
             Content-Disposition: {schema: {type: string}}
           content:
@@ -541,16 +748,45 @@ paths:
           content:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '500': {$ref: '#/components/responses/Failure'}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
+  /api/v1/metrics:
+    get:
+      operationId: getMetrics
+      summary: Scrape recorder and per-stream Prometheus metrics
+      description: |
+        Both reader and administrator tokens are accepted. Metrics use the
+        tickache_ prefix and stable stream IDs. Unavailable samples are omitted.
+        History readiness and the shared burst budget are service metrics.
+        Per-stream metrics include watchdog reconnects, short replay spans,
+        denied burst reservations and trimmed events for both delivery modes.
+        The service allows one scrape to collect data at a time.
+      responses:
+        '200':
+          description: Prometheus text exposition version 0.0.4.
+          content:
+            text/plain:
+              schema: {type: string}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429':
+          description: Another scrape is in progress. Retry later.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
   /api/v1/status:
     get:
       operationId: getStatus
       summary: Inspect access, resource usage, storage limits, latency and stream metrics
+      parameters:
+        - in: query
+          name: receive_histogram
+          schema: {type: boolean, default: false}
+          description: Include sparse cumulative receive bins for the process and each stream. Omit for ordinary dashboard requests.
       responses:
         '200':
           description: Host samples refresh every two seconds. Measurements unavailable or still warming up are null. Latency counters reset on service restart.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Status'}
+        '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
   /api/v1/readiness:
     get:
@@ -595,6 +831,15 @@ paths:
         settings and clear cached data before changing the interval.
         Select a feed from market_feeds[exchange][market] in GET /api/v1/exchanges.
         Choose depth and update_ms from books[exchange][market][feed].
+        For kline, choose kline_interval from kline_intervals[exchange][market].
+        Each candle duration has a separate stream ID. Omit interval_minutes
+        for Kline. With at least 24 hours of retention, a new stream groups
+        updates by UTC receipt day (1440 minutes). With shorter retention,
+        each file spans one candle interval. Retention must cover one candle.
+        A saved stream keeps its existing file length when resumed, including
+        legacy shorter windows. A final update can arrive in a later file.
+        Each exchange permits 10 enabled Kline streams across both markets,
+        except BingX and Hyperliquid, which each permit 3.
         Unsupported combinations return HTTP 400 before market discovery.
         The service accepts up to 32 saved streams. Enabled open_interest
         subscriptions are limited to 5 on BingX, 12 on Binance and 16 on KuCoin.
@@ -603,6 +848,18 @@ paths:
         While storage_pressure.suspended is true in GET /api/v1/status, new
         subscriptions and manual resumes return HTTP 409. Reposting an
         identical enabled configuration still succeeds and leaves it suspended.
+        A pending journal restore prevents reconfiguration of that stream.
+        Omit cache_policy to keep an existing policy. Supplying the object
+        replaces it in full. Use at most one conditional request header.
+      parameters:
+        - in: header
+          name: If-Match
+          description: Double-quoted config_version from a saved stream. The version covers configuration, cache policy and enabled intent.
+          schema: {type: string, pattern: '^"[0-9a-f]{64}"$'}
+        - in: header
+          name: If-None-Match
+          description: Create only if the canonical stream ID is absent.
+          schema: {type: string, const: '*'}
       requestBody:
         required: true
         content:
@@ -614,6 +871,9 @@ paths:
             examples:
               trades:
                 value: {exchange: binance, market: futures, symbol: SOLUSDT, feed: trades, interval_minutes: 15, retention_hours: 48}
+              candles:
+                summary: Record one-minute candles with automatic UTC file windows
+                value: {exchange: binance, market: futures, symbol: SOLUSDT, feed: kline, kline_interval: 1m, retention_hours: 48}
               snapshot:
                 value: {exchange: binance, market: spot, symbol: BTCUSDT, feed: order_book, depth: 20, interval_minutes: 15, retention_hours: 48}
               level2:
@@ -625,6 +885,7 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
+        '412': {description: Refresh the stream before submitting a conflicting conditional request.}
         '409': {$ref: '#/components/responses/Conflict'}
         '413':
           description: Request body exceeds 4096 bytes
@@ -641,11 +902,26 @@ paths:
         '500': {$ref: '#/components/responses/Failure'}
         '502': {$ref: '#/components/responses/DiscoveryFailed'}
   /api/v1/subscriptions/{id}:
+    get:
+      operationId: getSubscription
+      summary: Inspect a single saved stream, including paused or suspended streams
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+      responses:
+        '200':
+          description: One stream using the same fields as a subscriptions list entry
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Stream'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/Failure'}
     delete:
       operationId: pauseSubscription
       summary: Pause a stream or forget a paused, empty stream
       parameters:
         - {$ref: '#/components/parameters/Id'}
+        - {$ref: '#/components/parameters/StreamIfMatch'}
         - in: query
           name: forget
           description: Permanently remove the saved configuration after pausing and clearing it.
@@ -657,35 +933,172 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
+        '412': {$ref: '#/components/responses/CacheChanged'}
         '500': {$ref: '#/components/responses/Failure'}
+  /api/v1/subscriptions/{id}/archive-check:
+    get:
+      operationId: getArchiveCheck
+      summary: Inspect the latest trade archive comparison for a saved stream
+      description: |
+        Either role can poll this route. The recorder retains one result per
+        stream in memory. A restart clears the reports even when the associated
+        History export is restored. A completed report applies only to its
+        execution-time range and selected local windows. Expiration of the
+        History export alone does not invalidate a completed comparison.
+        Automatic checks require retention and sealed receipt windows that
+        span the preceding UTC day. Internal gaps are eligible. A completed
+        comparison of that day suppresses repeat automatic checks until
+        UTC midnight in the current process. Fixed limits on row count,
+        scratch space or archive size also suppress repeat daily checks.
+        An oversized local count can cause HTTP 409 before queuing an
+        export. Select a shorter manual range. At most 67,108,864 rows
+        per side fit within the merge limit, subject to available space.
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+      responses:
+        '200':
+          description: Latest comparison or a capability report before the first check.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/ArchiveCheck'}
+                  - type: object
+                    required: [supported, automatic]
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/WriterUnavailable'}
+    post:
+      operationId: startArchiveCheck
+      summary: Compare sealed trades with a public exchange archive
+      description: |
+        Admin only. Requires a trade stream with compatible native IDs in
+        both the live feed and the exchange archive. OKX supports individual
+        trades for USDT pairs only. Send {} for the previous
+        UTC day or specify both bounds for up to 24 hours. The range must
+        end no later than the current receipt window's opening boundary.
+        Records are selected by trade_ms. A partial receipt history can
+        therefore produce an incomplete result.
+
+        Only one check can run at a time across the service. The comparison
+        requests a low-priority sequential History export or shares a matching
+        job. Starting a check does not change the cached records or initiate
+        trade repairs. Poll getArchiveCheck for the comparison and getHistoryJob
+        for the associated export while that job is retained.
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              dependentRequired:
+                from_ms: [to_ms]
+                to_ms: [from_ms]
+              properties:
+                from_ms: {$ref: '#/components/schemas/UInt', description: Inclusive UTC execution time in Unix milliseconds.}
+                to_ms: {$ref: '#/components/schemas/UInt', description: Exclusive UTC execution time in Unix milliseconds.}
+            example: {}
+      responses:
+        '202':
+          description: Check accepted. The export and comparison can still fail.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/ArchiveCheck'}
+                  - type: object
+                    required: [job_id, started_ms, from_ms, to_ms]
+                    properties:
+                      state: {const: queued}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: Another check is active, the writer is unavailable, the requested interval is open, no sealed windows match, or the venue has no compatible closed archive.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '429': {$ref: '#/components/responses/HistoryBusy'}
+        '500': {$ref: '#/components/responses/Failure'}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
+        '507':
+          description: History storage cannot accept a new job until previous output cleanup completes.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
   /api/v1/subscriptions/{id}/live:
+    head:
+      operationId: headLiveSubscription
+      summary: HEAD cannot open a live reader or request a book checkpoint
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+      responses:
+        '401': {description: Missing or invalid bearer token}
+        '405': {description: Use GET to read live records}
     get:
       operationId: followSubscription
       summary: Follow live records, interruptions and snapshot publications
       description: |
         Start at the live edge or resume strictly after a saved cursor.
+        Written delivery (default) publishes after storage acceptance. Admitted
+        delivery publishes validated records after reserving queue capacity
+        and before storage filtering, including possible duplicate or late rows.
+        The latter can deliver a new window's records before an older window's
+        seal notification. Use a separate cursor per mode and reconcile by
+        window_start_ms. Neither mode provides a durable commit acknowledgement.
         The first event is ready. A record is provisional until its window
         seals. Recovery updates published snapshots without emitting new
         live record events. On a snapshot notice, refresh the manifest and
         check each window's revision and coverage metadata.
-        Replay begins with the first live reader and retains up to 512 events
-        or 256 KiB per stream, whichever fills first. A slow client can fall
-        behind without blocking the writer. On reset or HTTP 409, reconnect
-        without after and reconcile retained snapshots. Heartbeats continue
+        Replay begins with the first live reader. The default per-mode limits
+        are 512 events and 256 KiB per stream. Read limit_events and limit_bytes
+        in the delivery statistics for the effective limits. If an optional
+        shared burst budget is enabled, each mode can temporarily exceed
+        its base limits to preserve the target span or an unread event.
+        The reserve remains available for reconnects up to the target
+        duration or five seconds, whichever is shorter. Check short_span
+        to detect a constrained buffer below target. After 60 seconds
+        with no readers for this mode, its buffer and cursors expire.
+        A slow client can fall behind sooner. A reader that stops consuming
+        the response for 60 seconds can lose its connection and reader slot.
+        Resume with the last processed cursor. On reset or cursor expiry,
+        use recovery.live_path without after and buffer arrivals before
+        reconciling retained snapshots. Paths are relative to /api/v1.
+        Heartbeats continue
         during a pause or storage suspension. Revocation or rotation of the
         current token, shutdown and forgetting a subscription end the connection.
+        For kline, apply each changed candle by subscription ID and data.open_ms.
+        Replace the previous values for that opening, including volume, until
+        data.closed is true. A receipt window can seal while the candle is
+        still forming. Keep the same candle key across window boundaries.
+        Late confirmations appear as new records in the current receipt
+        window. Check kline_coverage and use downloadHistory to reconcile
+        unresolved openings.
         For order_book_l2, start replay at a record whose data.kind is snapshot.
-        Joining without after requests a checkpoint on a real update at
-        least one second after the previous snapshot. Requests may coalesce.
+        Joining without after can replay the newest retained snapshot and
+        the entire following sequence when the book is fresh and synchronized.
+        On resume, replay starts after the supplied cursor. On either path,
+        if ready.replay_through is present, process all events through
+        that inclusive cursor before using the book. Keep the book empty
+        while awaiting a snapshot.
+        Without a safe baseline the reader requests a checkpoint on a real
+        update. Requests coalesce with a one-second minimum between checkpoints.
         A new reader receives a snapshot as its first L2 record. Resume
         with after only when the matching book state is available.
         Discard local state on interruption, reset or cursor loss. A type
-        of snapshot announces a sealed or revised file and carries no levels.
+        of snapshot announces a sealed, revised or withdrawn file and
+        carries no levels.
       parameters:
         - {$ref: '#/components/parameters/Id'}
         - in: query
+          name: delivery
+          description: Select the live buffer. Cursors are scoped to one delivery mode.
+          schema: {type: string, enum: [written, admitted], default: written}
+        - in: query
           name: after
-          description: Last committed event cursor from this subscription.
+          description: Last committed event cursor from this subscription and delivery mode.
           schema: {$ref: '#/components/schemas/LiveCursor'}
         - in: query
           name: limit
@@ -703,13 +1116,52 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409':
-          description: The writer is unavailable or the cursor was evicted, is ahead of the stream or belongs to another generation.
+          description: |
+            An expired, future or mismatched cursor returns recovery hints.
+            An unavailable stream, ongoing clear or journal restore returns
+            a state conflict without recovery hints.
           content:
-            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/Error'}
+                  - type: object
+                    properties:
+                      recovery: {$ref: '#/components/schemas/LiveRecovery'}
         '429':
           description: All 32 live reader slots are occupied. Back off before reconnecting.
           content:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
+  /api/v1/coverage:
+    get:
+      operationId: getPeriodCoverage
+      summary: Inspect a retained interval on any saved stream
+      description: |
+        Compare current readiness with sealed receipt coverage over up to
+        30 days. Kline also reports final candles by opening time across
+        all retained files and the open journal. No archive reads or network
+        requests are made. The manifest pin covers sealed files only.
+      parameters:
+        - name: id
+          in: query
+          required: true
+          description: Saved subscription ID.
+          schema: {type: string, minLength: 1}
+        - {$ref: '#/components/parameters/CoverageFrom'}
+        - {$ref: '#/components/parameters/CoverageTo'}
+        - name: manifest_version
+          in: query
+          description: Optional sealed manifest pin. Refresh the manifest on HTTP 409.
+          schema: {$ref: '#/components/schemas/ManifestVersion'}
+      responses:
+        '200':
+          description: Receipt coverage, readiness and optional final candle coverage
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/PeriodCoverage'}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/StreamBusy'}
   /api/v1/subscriptions/{id}/coverage:
     get:
       operationId: getTradeCoverage
@@ -732,6 +1184,31 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/StreamBusy'}
+  /api/v1/subscriptions/{id}/continuity:
+    get:
+      operationId: getTradeContinuity
+      summary: Check consecutive IDs in retained sealed trade windows
+      description: |
+        Available for trades and agg_trades. This check reads in-memory
+        metadata for up to 30 days of receipt time. It does not open files,
+        query exchanges or trigger recovery. Use manifest_version when
+        reading listSnapshots to select the same generation. If the version
+        changes, repeat the continuity check and restart pagination.
+        The result cannot establish complete exchange-time coverage.
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+        - {$ref: '#/components/parameters/CoverageFrom'}
+        - {$ref: '#/components/parameters/CoverageTo'}
+      responses:
+        '200':
+          description: Assessment of the requested receipt interval, including any missing or uncertain spans.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/TradeContinuity'}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/StreamBusy'}
   /api/v1/subscriptions/{id}/bootstrap:
     get:
       operationId: planTradeBootstrap
@@ -742,6 +1219,10 @@ paths:
         requests and queues no jobs. Check archive availability with
         listHistoryArchives before submitting an archive request. Recent
         results depend on exchange limits and can cover only part of a gap.
+        If an archive is unpublished, select its matching requests from
+        recent_fallbacks. Use recent_limits to plan continuations and
+        reconcile any overlap before merging records. The legacy
+        recent_fallback can overlap these requests.
 
         Keep buffering live events while reading the open window and sealed
         files. Select files by source time, filter rows by trade_ms and
@@ -762,14 +1243,16 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/StreamBusy'}
   /api/v1/subscriptions/{id}/open:
     get:
       operationId: readOpenTrades
-      summary: Read the current trade window without waiting for it to seal
+      summary: Read the current trade or Kline window before it seals
       description: |
-        Returns a finite set of rows accepted by the writer for trades or
-        agg_trades. Later arrivals do not extend the response. All rows are
-        provisional. Read /live first to capture ongoing arrivals and compare
+        Returns a finite set of rows accepted by the writer for trades,
+        agg_trades or kline. Later arrivals do not extend the response.
+        The file is provisional. For Kline the closed field indicates whether
+        each candle has finalized. Read /live first to capture ongoing arrivals and compare
         the completed line count with X-Window-Rows before using the result.
         Discard an interrupted response even if some lines decoded. Reconcile
         against the published snapshot after sealing.
@@ -777,7 +1260,7 @@ paths:
         - {$ref: '#/components/parameters/Id'}
       responses:
         '200':
-          description: UTF-8 NDJSON. Each complete line is a Trade object without a LiveEvent envelope.
+          description: UTF-8 NDJSON. Each complete line is a Trade or Kline object without a LiveEvent envelope.
           headers:
             X-Window-Start-Ms:
               required: true
@@ -788,7 +1271,11 @@ paths:
               description: Number of rows included in this response.
               schema: {type: integer, minimum: 1}
           content:
-            application/x-ndjson: {schema: {$ref: '#/components/schemas/Trade'}}
+            application/x-ndjson:
+              schema:
+                oneOf:
+                  - {$ref: '#/components/schemas/Trade'}
+                  - {$ref: '#/components/schemas/Kline'}
         '204': {description: No rows in the current window}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
@@ -798,7 +1285,7 @@ paths:
         '500': {$ref: '#/components/responses/Failure'}
     head:
       operationId: headOpenTrades
-      summary: HEAD is unsupported for open trades
+      summary: HEAD is unsupported for open windows
       parameters:
         - {$ref: '#/components/parameters/Id'}
       responses:
@@ -809,11 +1296,26 @@ paths:
       operationId: replayTrades
       summary: Resume consecutive Binance trades after a saved exchange ID
       description: |
+        Two slots are shared with open-window reads and streaming replay.
+        Bounded pages with limit at most 100 may use one additional reserved
+        slot when both shared slots are busy.
         Available for Binance trades and agg_trades. Reads retained sealed
         windows and the provisional tail of the current window. Save
         next_after_id after processing each successful page and supply it
         as after_id on the next request. Keep trade IDs and aggregate IDs
         separate and preserve their unsigned 64-bit precision.
+        Sequential pages can reuse buffered rows from a sealed window after
+        verifying its revision and compressed file digest. For a previously
+        verified consecutive run, a bounded decoder can continue past the
+        read-ahead buffer without retaining a file handle. Default verification
+        hashes the complete compressed member on every page when a digest
+        is available. With verify=blocks, eligible sealed and open files use verified
+        64 KiB blocks after a complete first scan. Changes outside the blocks
+        read can remain undetected until the next full scan.
+        When sealed windows supply the page plus one following record, the reader
+        can avoid a request to the active writer. For sequential pages in
+        an open journal, the server can resume from a validated decoder
+        checkpoint. A seek, restart or eviction may require a full scan.
 
         A gap in the requested page fails the request. On a conflict,
         keep the last committed ID and check coverage and recovery before
@@ -830,6 +1332,10 @@ paths:
           in: query
           description: Maximum number of trades in this page.
           schema: {type: integer, minimum: 1, maximum: 4000, default: 1000}
+        - name: verify
+          in: query
+          description: Full file verification or opt-in verification of indexed compressed blocks on eligible Unix hosts. Open journals may recheck only touched blocks and newly appended data after initial verification.
+          schema: {type: string, enum: [full, blocks], default: full}
       responses:
         '200':
           description: Consecutive exchange IDs beginning at after_id + 1 or an empty page at the current edge
@@ -839,7 +1345,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409':
-          description: Writer unavailable, no retained rows, unavailable or out-of-range ID, or a gap in this page.
+          description: Stream clearing, journal recovery pending, writer unavailable, no retained rows, unavailable or out-of-range ID, or a gap in this page.
           content:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '410': {$ref: '#/components/responses/Gone'}
@@ -853,6 +1359,71 @@ paths:
       responses:
         '401': {description: Missing or invalid bearer token}
         '405': {description: Use GET to replay trades}
+  /api/v1/subscriptions/{id}/replay/stream:
+    get:
+      operationId: streamSealedTrades
+      summary: Stream consecutive Binance trades from verified sealed windows
+      description: |
+        GET only. Use for Binance trades or agg_trades. The response covers
+        (after_id, through_id] in ascending ID order. The current open
+        window is excluded. Supply manifest_version from coverage to pin
+        the selection. With no through_id, replay ends at the last sealed
+        ID in that manifest. At the sealed edge the only event is complete
+        with zero rows. Keep trade and aggregate IDs separate and preserve
+        their unsigned 64-bit precision.
+
+        Parse one TradeReplayEvent per full NDJSON line. Stage record events
+        until the checkpoint for that window. The service verifies the
+        entire gzip member, its SHA-256 and the requested ID sequence before
+        it emits the checkpoint. Commit the staged rows and next_after_id
+        together. Require a final complete event and a clean end of response.
+        A damaged or expired file, an ID gap during decoding, cancellation
+        or 30 seconds of blocked output can interrupt a transfer after HTTP
+        headers. Discard uncommitted rows and resume from the last verified
+        checkpoint. Recheck coverage on HTTP 409. For the open tail, use
+        replayTrades with the last committed ID.
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+        - name: after_id
+          in: query
+          required: true
+          description: Exclusive last committed ID. The ID immediately before the first retained row is also valid.
+          schema: {$ref: '#/components/schemas/UInt'}
+        - name: through_id
+          in: query
+          description: Inclusive final sealed ID, strictly greater than after_id.
+          schema: {$ref: '#/components/schemas/UInt', minimum: 1}
+        - name: manifest_version
+          in: query
+          description: Reject a changed manifest before starting the response.
+          schema: {$ref: '#/components/schemas/ManifestVersion'}
+      responses:
+        '200':
+          description: Finite UTF-8 NDJSON stream of provisional rows, verified checkpoints and a completion marker.
+          headers:
+            X-Manifest-Version:
+              required: true
+              schema: {$ref: '#/components/schemas/ManifestVersion'}
+          content:
+            application/x-ndjson:
+              schema: {$ref: '#/components/schemas/TradeReplayEvent'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: Stream unavailable, changed manifest, no sealed data, missing digest, unavailable ID or known gap.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '429': {$ref: '#/components/responses/TradeReadBusy'}
+        '500': {$ref: '#/components/responses/Failure'}
+    head:
+      operationId: headSealedTradeStream
+      summary: HEAD is unsupported for streaming trade replay
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+      responses:
+        '401': {description: Missing or invalid bearer token}
+        '405': {description: Use GET to stream sealed trades}
   /api/v1/subscriptions/{id}/snapshots:
     get:
       operationId: listSnapshots
@@ -867,25 +1438,76 @@ paths:
         changes, refresh coverage and download the window again unless its
         sha256 still matches your verified gzip file. A reconnect check can
         change metadata without changing the file.
+
+        If next_after_start_ms is present, supply its value as after_start_ms
+        with the same order and filters to continue. Pagination follows receipt start_ms
+        even when time_basis is source_ms. Supply the original manifest_version
+        on later pages to reject changes during traversal. Without a version,
+        each page uses the current manifest. On a stale version, discard
+        the partial list and restart without after_start_ms or manifest_version.
+        Send the ETag for the same stream and query in If-None-Match to
+        check for changes. Any manifest change can invalidate the page tag.
+        Use order=desc for the latest windows first. The total_count and
+        optional summary describe all matching windows before pagination.
+        Request limit=1 and summary=true to size a download without fetching
+        the full list. Pin the same manifest_version for the download.
       parameters:
         - {$ref: '#/components/parameters/Id'}
         - {$ref: '#/components/parameters/From'}
         - {$ref: '#/components/parameters/To'}
         - {$ref: '#/components/parameters/TimeBasis'}
+        - in: query
+          name: order
+          description: Sort by receipt window start. Use asc for oldest first or desc for newest first.
+          schema: {type: string, enum: [asc, desc], default: asc}
+        - in: query
+          name: summary
+          description: Compute totals over every matching window, ignoring limit and after_start_ms.
+          schema: {type: boolean, default: false}
+        - in: query
+          name: limit
+          description: Maximum number of snapshots in the page.
+          schema: {type: integer, minimum: 1, maximum: 10000, default: 10000}
+        - in: query
+          name: after_start_ms
+          description: Exclusive cursor in UTC milliseconds. Return start_ms greater than the cursor for asc or less than the cursor for desc.
+          schema: {$ref: '#/components/schemas/UInt'}
+        - in: query
+          name: manifest_version
+          description: Require the manifest version returned for this stream. A malformed value returns HTTP 400. A stale version takes precedence over If-None-Match.
+          schema: {$ref: '#/components/schemas/ManifestVersion'}
+        - in: header
+          name: If-None-Match
+          description: A quoted ETag for this manifest query, a comma-separated list of tags, or *.
+          schema: {type: string}
       responses:
         '200':
           description: Published snapshot manifest
+          headers:
+            ETag:
+              description: Opaque validator for this manifest query. Use the individual window's sha256 for download verification.
+              schema: {type: string}
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Manifest'}
+        '304':
+          description: Matching manifest validator. Reuse the previously fetched page. No response body.
+          headers:
+            ETag: {schema: {type: string}}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: The manifest version has changed or this stream is clearing or awaiting journal recovery. Retry from the first page once the stream is available.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
   /api/v1/subscriptions/{id}/snapshots/{start}:
     get:
       operationId: downloadSnapshot
       summary: Download a single published window
       description: |
+        A daily Kline file is named YYYY-MM-DD-{stream-id}.ndjson.gz using
+        the UTC receipt date. The address still uses the start in Unix milliseconds.
         Compare the SHA-256 of the exact gzip bytes with sha256 in the manifest.
         For versions with a digest, the ETag is that digest in double quotes.
         Older files may lack a digest. A metadata-only update can leave the
@@ -911,6 +1533,7 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/StreamBusy'}
         '410': {$ref: '#/components/responses/Gone'}
         '412':
           description: The selected archive does not match If-Match. Refresh the manifest.
@@ -924,14 +1547,25 @@ paths:
       summary: Read up to ten rows from the beginning of a published window
       description: |
         Individual and aggregate trade feeds return a trades array. Order books,
-        best quotes, liquidations, open interest and mark prices return a records array.
+        best quotes, liquidations, open interest, mark prices and Kline return a records array.
         The decoder reads at most 2 MiB of compressed input and 224 KiB per row.
+        This prefix cannot verify the integrity of the entire gzip archive.
+        Pin the preview to the list entry with its quoted revision. A metadata
+        change can invalidate the preview even if the gzip SHA-256 is unchanged.
       parameters:
         - {$ref: '#/components/parameters/Id'}
         - {$ref: '#/components/parameters/Start'}
+        - in: header
+          name: If-Match
+          description: Quoted revision from listSnapshots, a list of strong tags, or * for an existing representation.
+          schema: {type: string}
       responses:
         '200':
           description: Same row schema as the decompressed archive
+          headers:
+            ETag:
+              description: Quoted window revision, including metadata.
+              schema: {type: string, pattern: '^"[0-9a-f]{64}"$'}
           content:
             application/json:
               schema:
@@ -947,7 +1581,12 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/StreamBusy'}
         '410': {$ref: '#/components/responses/Gone'}
+        '412':
+          description: The selected revision changed. Refresh the snapshot list.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '429': {$ref: '#/components/responses/Busy'}
         '500': {$ref: '#/components/responses/Failure'}
   /api/v1/subscriptions/{id}/download:
@@ -960,7 +1599,14 @@ paths:
         expiry or repair of a later member can interrupt the stream after headers.
         Refresh the snapshot list before retrying. The time basis selects
         whole files. Filter decoded rows for an exact interval.
+        The service checks the compressed digest of each member when
+        available and verifies its length. Discard incomplete transfers.
+        An idle reader can be disconnected after 60 seconds.
       parameters:
+        - in: query
+          name: manifest_version
+          description: Optional version from listSnapshots or trade coverage. Refresh the list after HTTP 409.
+          schema: {$ref: '#/components/schemas/ManifestVersion'}
         - {$ref: '#/components/parameters/Id'}
         - {$ref: '#/components/parameters/From'}
         - {$ref: '#/components/parameters/To'}
@@ -970,6 +1616,10 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: The manifest version changed or the stream is temporarily unavailable.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '410': {$ref: '#/components/responses/Gone'}
         '429': {$ref: '#/components/responses/Busy'}
         '500': {$ref: '#/components/responses/Failure'}
@@ -978,22 +1628,36 @@ paths:
       operationId: clearCache
       summary: Delete open and published data for one stream
       parameters:
+        - {$ref: '#/components/parameters/ClearId'}
         - {$ref: '#/components/parameters/Id'}
+        - {$ref: '#/components/parameters/StreamIfMatch'}
       responses:
         '204': {$ref: '#/components/responses/Cleared'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '412': {$ref: '#/components/responses/CacheChanged'}
         '500': {$ref: '#/components/responses/Failure'}
   /api/v1/cache:
     delete:
       operationId: clearAllCaches
       summary: Delete open and published data for every stream
+      description: A pending journal restore returns HTTP 409 before any stream is cleared.
+      parameters:
+        - {$ref: '#/components/parameters/ClearId'}
+        - in: header
+          name: If-Match
+          description: Double-quoted cache_version from getStatus. Omit for an unconditional clear. If-None-Match is unsupported.
+          schema: {type: string, pattern: '^"[0-9a-f]{64}"$'}
       responses:
         '204': {$ref: '#/components/responses/Cleared'}
+        '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '412': {$ref: '#/components/responses/CacheChanged'}
         '500': {$ref: '#/components/responses/Failure'}
   /api/v1/token:
     post:
@@ -1100,6 +1764,16 @@ components:
       description: Exclusive UTC exchange time in Unix milliseconds, greater than from_ms and no later than now.
       schema: {type: integer, minimum: 1483228800001}
       example: 1746489600000
+    ClearId:
+      name: clear_id
+      in: query
+      description: Optional client receipt ID. Requires If-Match. Combine the current instance_id with a dash and 32 new lowercase hex digits. Check admin status after any lost response. While retained, identical repeats return the prior result and conflicting or active requests return 409.
+      schema: {type: string, pattern: '^[0-9a-f]{32}-[0-9a-f]{32}$'}
+    StreamIfMatch:
+      in: header
+      name: If-Match
+      description: Double-quoted mutation_version from the stream under review. Omit for an unconditional change. If-None-Match is unsupported.
+      schema: {type: string, pattern: '^"[0-9a-f]{64}"$'}
     Id:
       name: id
       in: path
@@ -1108,6 +1782,8 @@ components:
         Exact stream ID returned by listSubscriptions. Non-default book options
         append -d plus the depth and -u plus the update interval in milliseconds,
         in that order. Default settings leave the original ID unchanged.
+        Kline stream IDs always include the duration, even for the default
+        interval, for example binance-futures-SOLUSDT-kline-1m.
       schema: {type: string}
       example: binance-futures-SOLUSDT-trades
     Start:
@@ -1149,6 +1825,10 @@ components:
         conservatively. Use trade_ms for trades and source_ms for observations
         when filtering decoded rows.
       schema: {type: string, enum: [received_ms, source_ms], default: received_ms}
+  headers:
+    HistoryRetry:
+      description: Suggested wait in seconds while the History index is opening or recovering.
+      schema: {type: integer, minimum: 1, maximum: 60}
   responses:
     HistoryJobDetails:
       description: Current state and progress of one export.
@@ -1163,11 +1843,25 @@ components:
       content:
         application/json: {schema: {$ref: '#/components/schemas/Error'}}
     HistoryBusy:
-      description: The export queue is full or the two slots for archive checks or prepared downloads are busy. Retry later.
+      description: Queue full, exchange cooldown active, or all slots for archive checks, direct Kline files or prepared downloads busy. Retry later.
+      headers:
+        Retry-After:
+          description: Remaining cooldown in seconds when the exchange deadline is known.
+          schema: {$ref: '#/components/schemas/UInt'}
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    HistoryUnavailable:
+      description: |
+        History storage is starting or recovering. Wait for Retry-After and
+        retry. Check history_ready in getStatus. The queue is independent
+        of live capture and the History source catalog. Shutdown may also
+        interrupt a request without a retry delay.
+      headers:
+        Retry-After: {$ref: '#/components/headers/HistoryRetry'}
       content:
         application/json: {schema: {$ref: '#/components/schemas/Error'}}
     HistoryStopping:
-      description: The service is stopping.
+      description: The service is stopping or required archive cooldown state is unavailable.
       content:
         application/json: {schema: {$ref: '#/components/schemas/Error'}}
     Archive:
@@ -1175,9 +1869,12 @@ components:
         Gzip attachment with one member per window and one JSON object per line.
         The manifest schema_version selects the row schema. Version 1 contains
         Trade rows and version 2 contains MarketRecord rows.
+        Recorded Kline windows can include several updates to the same
+        candle, including interim rows with closed=false.
         Each order_book_l2 window starts with a complete snapshot. Replay
         from this first row in file order before filtering to a later time.
       headers:
+        X-Manifest-Version: {schema: {$ref: '#/components/schemas/ManifestVersion'}}
         Content-Length: {schema: {$ref: '#/components/schemas/UInt'}}
         Content-Disposition: {schema: {type: string}}
       content:
@@ -1212,8 +1909,12 @@ components:
       description: Unknown stream, unpublished window or empty download period
       content:
         application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    CacheChanged:
+      description: The supplied revision no longer matches. Refresh the status and review the current cache before trying again.
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
     Conflict:
-      description: Stream limit, storage suspension, incompatible stream state or pending shutdown
+      description: Stream limit, storage suspension, pending journal recovery, incompatible stream state or pending shutdown
       content:
         application/json: {schema: {$ref: '#/components/schemas/Error'}}
     Gone:
@@ -1225,11 +1926,15 @@ components:
       content:
         application/json: {schema: {$ref: '#/components/schemas/Error'}}
     TradeReadBusy:
-      description: Both slots shared by open-window reads and trade replay are in use. Back off before retrying.
+      description: All eligible reader slots are in use. Short replay pages of at most 100 rows may use one additional slot. Back off before retrying.
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    StreamBusy:
+      description: The writer is unavailable, reconfiguring, clearing or awaiting journal recovery. Check the stream state before retrying.
       content:
         application/json: {schema: {$ref: '#/components/schemas/Error'}}
     WriterUnavailable:
-      description: The subscription writer is unavailable.
+      description: The subscription writer is unavailable, reconfiguring, clearing its cache or awaiting journal recovery.
       content:
         application/json: {schema: {$ref: '#/components/schemas/Error'}}
     Failure:
@@ -1244,12 +1949,14 @@ components:
     HistoryPriority:
       type: string
       enum: [low, normal, high]
-      description: Requested priority before promotion for job age. Resource limits apply to every priority.
+      description: Requested priority before promotion for time spent waiting in the queue. Resource limits apply to every priority.
     HistoryConversion:
       type: string
       enum: [sequential, after_download, parallel]
       default: sequential
       description: |
+        Conversion choices apply only to archive sources. Other sources,
+        including Kline, use sequential automatically.
         In sequential mode the worker downloads and converts one file at a
         time. Sequential background archive jobs save progress after each
         complete period, including all its parts, and resume at the first
@@ -1258,6 +1965,59 @@ components:
         parts. The parallel mode also requires archive and downloads the next
         file while converting the current one, preserving output order.
         Both after_download and parallel start over after an interruption.
+    HistoryAfterId:
+      type: integer
+      minimum: 0
+      maximum: 18446744073709551614
+      description: |
+        Exclusive last processed aggregate ID for Binance recent agg_trades.
+        Keep the same from_ms and to_ms across requests and preserve the
+        full integer precision. The time filter still applies.
+    ArchiveCheck:
+      type: object
+      required: [id, state]
+      properties:
+        id: {type: string, description: Exact saved stream ID.}
+        state:
+          type: string
+          enum: [unchecked, queued, checking, verified, repaired, incomplete, unverifiable, failed, stale]
+          description: |
+            Unchecked means no result is available yet. Queued includes time
+            waiting for the History export. Checking compares normalized rows.
+            Verified means the two sources agree. Repaired also indicates
+            previously recovered local rows. Incomplete means one or more
+            differences. Unverifiable indicates incompatible or duplicate IDs.
+            Failed means the check could not finish. Stale means the selected
+            local windows changed. Ignore earlier counts when stale.
+        supported: {type: boolean, description: A compatible archive with matching trade IDs exists for this symbol on this market and feed.}
+        automatic: {type: boolean, description: Automatic archive checking is enabled on this recorder.}
+        job_id: {type: string, description: Linked History export ID subject to independent retention.}
+        from_ms: {$ref: '#/components/schemas/UInt', description: Inclusive trade_ms lower bound.}
+        to_ms: {$ref: '#/components/schemas/UInt', description: Exclusive trade_ms upper bound.}
+        started_ms: {$ref: '#/components/schemas/UInt'}
+        finished_ms: {$ref: '#/components/schemas/UInt'}
+        selection:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Opaque fingerprint of the selected local archive revisions.
+        error: {type: string}
+        counts:
+          type: object
+          required: [local_rows, archive_rows, matched, missing, extra, changed, recovered, duplicate_ids]
+          description: |
+            Counts cover only the requested execution-time range.
+            Duplicates in either source prevent a conclusive comparison.
+            Receipt timestamps and local ingestion metadata are excluded
+            from trade comparisons.
+          properties:
+            local_rows: {$ref: '#/components/schemas/UInt', description: Rows in the selected local receipts.}
+            archive_rows: {$ref: '#/components/schemas/UInt', description: Rows in the normalized exchange export.}
+            matched: {$ref: '#/components/schemas/UInt', description: Rows with matching IDs and comparable trade fields.}
+            missing: {$ref: '#/components/schemas/UInt', description: Exchange rows absent from local receipts.}
+            extra: {$ref: '#/components/schemas/UInt', description: Local rows absent from the exchange export.}
+            changed: {$ref: '#/components/schemas/UInt', description: Same native ID with different trade fields.}
+            recovered: {$ref: '#/components/schemas/UInt', description: Local rows already marked as recovered.}
+            duplicate_ids: {$ref: '#/components/schemas/UInt', description: Repeated ID occurrences after the first in each source.}
     HistoryJobRequest:
       type: object
       additionalProperties: false
@@ -1267,10 +2027,22 @@ components:
         the first compatible option, preferring archives when available.
         Use an inclusive start and exclusive end in UTC Unix milliseconds
         with from_ms < to_ms <= now. Only explicit recent trades can omit
-        to_ms. Public API sources accept up to 24 hours per request.
-        For open-ended recent trades this limit applies at execution, so
-        keep the queue short and check from_ms before retrying.
+        to_ms. Kline accepts up to 31 days per request. MEXC Spot recent
+        aggregate trades accept at most one hour per request. Other public
+        API sources accept up to 24 hours per request.
+        For open-ended recent trades this limit applies both when the job
+        starts and when the exchange returns the data. An expired range
+        fails with error_status 400. To avoid expiry,
+        keep the queue short and check from_ms before retrying. A restart
+        preserves a ready result even after from_ms ages past 24 hours.
       allOf:
+        - if: {required: [after_id]}
+          then:
+            required: [source, to_ms]
+            properties:
+              exchange: {const: binance}
+              source: {const: recent}
+              feed: {const: agg_trades}
         - if: {required: [source, feed], properties: {source: {const: recent}, feed: {const: trades}}}
           else: {required: [to_ms]}
         - if: {required: [source], properties: {source: {const: recent}}}
@@ -1281,21 +2053,61 @@ components:
         - if: {required: [source], properties: {source: {const: samples}}}
           then:
             properties:
-              market: {const: futures}
-              feed: {enum: [open_interest, mark_price, liquidations]}
+              feed: {enum: [open_interest, mark_price, liquidations, kline]}
               conversion: {const: sequential}
+        - if: {properties: {feed: {enum: [open_interest, mark_price, liquidations]}}}
+          then: {properties: {market: {const: futures}}}
+        - if: {properties: {feed: {const: kline}}}
+          then:
+            properties:
+              source: {const: samples}
+              conversion: {const: sequential}
+          else: {properties: {kline_interval: false}}
+        - if: {properties: {exchange: {const: htx}}}
+          then: {properties: {kline_interval: {not: {const: 1d}}}}
       properties:
         exchange: {$ref: '#/components/schemas/ExchangeInput'}
         market: {$ref: '#/components/schemas/Market'}
         symbol: {type: string, minLength: 2, description: Use 2 to 40 ASCII letters or digits after removing pair separators.}
         feed: {$ref: '#/components/schemas/Feed'}
+        kline_interval: {$ref: '#/components/schemas/KlineInterval', default: 1m}
         source: {$ref: '#/components/schemas/HistoryKind'}
         from_ms: {type: integer, minimum: 1483228800000}
         to_ms: {type: integer, minimum: 1483228800001}
+        after_id: {$ref: '#/components/schemas/HistoryAfterId'}
         priority: {$ref: '#/components/schemas/HistoryPriority', default: normal}
         conversion: {$ref: '#/components/schemas/HistoryConversion'}
+    HistoryStopReason:
+      type: string
+      enum: [range_end, row_limit, page_limit, source_exhausted]
+      description: |
+        Why the Binance recent aggregate request finished. A row or page
+        limit means more data may be available. A range boundary or exhausted
+        source ends pagination. Check for gaps independently of this field.
+    HistoryNextAfterId:
+      type: string
+      pattern: '^[0-9]+$'
+      description: Exact decimal cursor for after_id on a follow-up request with identical bounds. Omitted when no cursor is available.
+    HistoryCoverage:
+      type: string
+      enum: [partial, unverified]
+      description: |
+        Recent trades and non-Kline samples only. Partial means a gap or
+        truncation was detected. Unverified means the source does not
+        establish full coverage. Neither guarantees a continuous interval.
     HistoryJob:
       type: object
+      if: {properties: {feed: {const: kline}}}
+      then:
+        required: [kline_interval]
+        properties:
+          source: {const: samples}
+          conversion: {const: sequential}
+          schema_version: {const: 2}
+        if: {properties: {state: {const: ready}}}
+        then: {required: [missing_bars], properties: {checkpoint_next_ms: false}}
+        else: {properties: {missing_bars: false}}
+      else: {properties: {kline_interval: false, missing_bars: false, checkpoint_next_ms: false, effective_to_ms: false}}
       required:
         - id
         - exchange
@@ -1333,35 +2145,77 @@ components:
         market: {$ref: '#/components/schemas/Market'}
         symbol: {$ref: '#/components/schemas/Symbol'}
         feed: {$ref: '#/components/schemas/Feed'}
+        kline_interval: {$ref: '#/components/schemas/KlineInterval'}
+        coverage: {$ref: '#/components/schemas/HistoryCoverage'}
+        stop_reason: {$ref: '#/components/schemas/HistoryStopReason'}
+        next_after_id: {$ref: '#/components/schemas/HistoryNextAfterId'}
+        id_gap:
+          type: boolean
+          const: true
+          description: A discontinuity was detected in recent Binance aggregate IDs.
+        effective_to_ms:
+          $ref: '#/components/schemas/UInt'
+          description: |
+            Exclusive upper UTC boundary for candle openings once selected.
+            This is the earlier of the requested end rounded up to the
+            candle grid and the latest completed boundary when selected.
+            It may exceed to_ms if the last selected candle is closed.
+            The cutoff survives retries and restarts even if a missing
+            or damaged file requires rebuilding the entire export.
+        missing_bars:
+          $ref: '#/components/schemas/UInt'
+          description: |
+            Ready Kline jobs report the number of completed candle openings
+            expected in the requested UTC range but absent from the result.
+            A missing slot can reflect a quiet market or unavailable history.
+            Zero indicates a row for each eligible opening.
         source: {$ref: '#/components/schemas/HistoryKind'}
         schema_version: {$ref: '#/components/schemas/HistorySchemaVersion'}
         from_ms: {$ref: '#/components/schemas/UInt'}
         to_ms: {$ref: '#/components/schemas/NullableUInt'}
+        after_id: {$ref: '#/components/schemas/HistoryAfterId'}
         priority: {$ref: '#/components/schemas/HistoryPriority'}
         conversion: {$ref: '#/components/schemas/HistoryConversion'}
         state:
           type: string
           enum: [queued, running, paused, ready, failed]
           description: A paused background job needs explicit resume. Automatic load protection is reported separately in limits.pressure.
+        pausing:
+          type: boolean
+          const: true
+          description: While a paused job releases its resources, wait for this field to disappear before resuming or changing priority.
+        finalizing:
+          type: boolean
+          const: true
+          description: A running job is committing its final durable index. Pause is unavailable until finalization ends.
+        waiting_for_reader:
+          type: boolean
+          const: true
+          description: Present while a direct streaming converter has yielded its slot due to client backpressure.
         position: {type: [integer, 'null'], minimum: 1, description: Current waiting rank with 1 next to run. Null outside the queue.}
         files_total: {$ref: '#/components/schemas/UInt', description: Source file count. This can increase as the worker discovers additional parts.}
         downloaded: {$ref: '#/components/schemas/UInt', description: "Source files accounted for through downloads, raw cache hits or normalized reuse. Includes reused_files."}
         converted: {$ref: '#/components/schemas/UInt', description: Source files processed. Includes reused_files.}
-        downloaded_bytes: {$ref: '#/components/schemas/UInt', description: Compressed archive input bytes received over the network.}
+        downloaded_bytes: {$ref: '#/components/schemas/UInt', description: Network input bytes from exchange archives or public REST pages including Kline.}
         cached_bytes: {$ref: '#/components/schemas/UInt', description: Compressed source bytes read from the raw archive cache. Excludes normalized output.}
         reused_periods: {$ref: '#/components/schemas/UInt', description: Archive periods copied from ready sequential exports. Independent of whole-job ID reuse.}
         reused_files: {$ref: '#/components/schemas/UInt', description: Physical source files covered by reused_periods. One period may include several files.}
         reused_bytes: {$ref: '#/components/schemas/UInt', description: Compressed normalized output bytes copied from ready exports. Included in bytes.}
         input_bytes_total: {$ref: '#/components/schemas/NullableUInt', description: Total compressed input size when known.}
         checkpoint_files: {$ref: '#/components/schemas/UInt', description: Complete source periods saved for a sequential background archive export.}
+        checkpoint_next_ms:
+          $ref: '#/components/schemas/UInt'
+          description: First candle opening still to process, in UTC Unix milliseconds. An unaligned end can create a checkpoint before any rows or bytes have been written.
         rows: {$ref: '#/components/schemas/UInt', description: Normalized records produced.}
         bytes: {$ref: '#/components/schemas/UInt', description: Compressed output bytes.}
         created_ms: {$ref: '#/components/schemas/UInt'}
         expires_ms: {$ref: '#/components/schemas/NullableUInt', description: Scheduled expiry for finished background jobs. Older results may be evicted earlier.}
         error: {type: [string, 'null'], description: Failure reason when the job has failed.}
+        error_status: {type: [integer, 'null'], minimum: 100, maximum: 599, description: HTTP status of the job failure when available.}
+        retry_at_ms: {type: [integer, 'null'], minimum: 0, description: Earliest retry in UTC milliseconds while the failure is retained.}
         filename: {type: string}
         direct: {type: boolean, description: True for a downloadHistory request without a retained result.}
-        reused: {type: boolean, description: True when createHistoryJob returns a matching existing background archive job.}
+        reused: {type: boolean, description: True for a matching background archive job or a matching queued or running Kline job.}
     HistoryLimits:
       type: object
       description: |
@@ -1379,6 +2233,8 @@ components:
         - ttl_ms
         - throttled
         - pressure
+        - pressure_age_ms
+        - pending_removals
         - effective_download_bps
         - effective_cpu_percent
         - output_bps
@@ -1388,7 +2244,19 @@ components:
       properties:
         max_waiting: {type: integer, const: 12}
         scratch_bytes: {type: integer, minimum: 1, default: 1073741824, description: "Shared budget for staged files, cached inputs, checkpoints and results."}
-        used_bytes: {$ref: '#/components/schemas/UInt', description: Current reservations against scratch_bytes including raw_cache_bytes.}
+        used_bytes:
+          $ref: '#/components/schemas/UInt'
+          description: |
+            Current reservations, including raw_cache_bytes. Restored ready
+            files and checkpoints can exceed a reduced scratch_bytes budget.
+            Deleted results remain charged through unlink and the last open
+            reader. Additional growth requires enough free budget.
+        pending_removals:
+          $ref: '#/components/schemas/UInt'
+          description: Output files awaiting deletion, including failed orphan cleanup. New background jobs are blocked at 29.
+        pressure_age_ms:
+          $ref: '#/components/schemas/UInt'
+          description: Monotonic age of the last recorder pressure probe. Critical limits apply from 3000 ms until fresh samples confirm recovery.
         download_bytes_per_second: {type: integer, minimum: 1, default: 4194304, description: Configured archive input rate.}
         cpu_percent: {type: integer, minimum: 1, maximum: 100, default: 40, description: Configured conversion duty cycle target.}
         ttl_ms: {type: integer, const: 1800000, description: Maximum time to retain a job after completion.}
@@ -1397,9 +2265,12 @@ components:
           type: string
           enum: [normal, moderate, high, critical]
           description: |
-            The service monitors live admission delay, writer load and
-            available host and Linux cgroup measurements. At critical pressure
-            new archive input and conversion wait for load to subside.
+            The service monitors live admission delay, writer load, shared
+            byte budget usage and host and Linux cgroup measurements.
+            At critical pressure, export availability checks, new archive
+            input, public pages and conversion wait for load to subside.
+            Each export attempt checks pressure before and after acquiring its
+            host permit, including retries, alternate URLs and checksum requests.
         effective_download_bps: {$ref: '#/components/schemas/UInt', description: Current archive input rate. Zero during an automatic hold.}
         effective_cpu_percent: {type: integer, minimum: 0, maximum: 100, description: Current conversion target. Zero during an automatic hold.}
         output_bps: {type: integer, minimum: 16384, description: "Current rate shared across prepared downloads, direct exports and copies of normalized periods."}
@@ -1416,8 +2287,8 @@ components:
       enum: [archive, recent, samples]
       description: |
         archive reads published exchange files. recent retrieves a bounded
-        history of trades. samples retrieves public liquidation reports
-        or sampled observations such as open interest and mark prices.
+        history of trades. samples retrieves closed Kline candles, public
+        liquidation reports and sampled open interest or mark prices.
     HistorySchemaVersion:
       type: integer
       enum: [1, 2]
@@ -1433,12 +2304,64 @@ components:
           type: array
           minItems: 1
           items: {$ref: '#/components/schemas/HistoryOption'}
+    RecentLimits:
+      type: object
+      required: [planning_horizon_ms, max_request_ms, supports_after_id]
+      description: |
+        Planning bounds for recent trade history. A rolling page can return
+        fewer records than these bounds suggest. Verify IDs across joins.
+      properties:
+        planning_horizon_ms:
+          type: integer
+          enum: [86400000, 172800000]
+          description: Bootstrap considers the last 48 hours for Binance USD-M aggregates and 24 hours for other recent feeds.
+        max_request_ms:
+          type: integer
+          enum: [3600000, 86400000]
+          description: Maximum request span. One hour for MEXC Spot aggregates, 24 hours otherwise.
+        supports_after_id:
+          type: boolean
+          description: True for Binance Spot and USD-M aggregate trades only.
+        max_rows:
+          type: integer
+          const: 4000
+          description: Per-request row cap for sources supporting after_id.
+      if: {properties: {supports_after_id: {const: true}}}
+      then: {required: [max_rows]}
+      else: {properties: {max_rows: false}}
+    MergeStrategy:
+      type: string
+      enum: [native_id, trade_ms_and_id, candle_open_ms, single_source]
+      description: |
+        Applies within one exchange, market, symbol, feed and interval.
+        Match native_id on id and trade_ms_and_id on (trade_ms, id).
+        For candle_open_ms prefer the confirmed row for each open_ms.
+        With single_source select one data source for the overlap. Do not
+        infer identity from coincident prices or numeric-looking IDs.
     HistoryOption:
       type: object
-      required: [source, feed, period, max_files, utc_offset_minutes, quotes, schema_version, note]
+      allOf:
+        - if: {properties: {source: {const: recent}}}
+          then: {required: [recent_limits]}
+          else: {properties: {recent_limits: false}}
+      required: [source, feed, period, max_files, utc_offset_minutes, quotes, schema_version, note, merge_strategy]
+      if: {properties: {feed: {const: kline}}}
+      then:
+        required: [kline_intervals, max_days]
+        properties:
+          source: {const: samples}
+          period: {const: range}
+          schema_version: {const: 2}
       properties:
         source: {$ref: '#/components/schemas/HistoryKind'}
         feed: {$ref: '#/components/schemas/Feed'}
+        merge_strategy: {$ref: '#/components/schemas/MergeStrategy'}
+        recent_limits: {$ref: '#/components/schemas/RecentLimits'}
+        kline_intervals: {$ref: '#/components/schemas/KlineIntervals'}
+        max_days:
+          type: integer
+          const: 31
+          description: Kline request span in days. The exchange may retain a shorter history.
         period:
           type: string
           enum: [hour, day, month, range]
@@ -1492,7 +2415,7 @@ components:
         - {$ref: '#/components/schemas/UInt'}
         - {type: string, minLength: 1}
     NullableId:
-      description: Native identifier, or null when the exchange omits it.
+      description: Native identifier, candle opening timestamp for kline, or null when unavailable.
       oneOf:
         - {$ref: '#/components/schemas/UInt'}
         - {type: string, minLength: 1}
@@ -1511,11 +2434,15 @@ components:
       enum: [sequential, paged, recent, none]
       description: |
         Binance trades and aggregate trades use sequential IDs to detect gaps.
+        Individual USD-M trades are limited to a rolling public page.
+        The worker prioritizes newer gaps and stops retrying IDs known to
+        have left that page. Unresolved IDs remain visible in gaps.
         After an interruption, Bitget, Gate.io and OKX individual trades
         use paged history. Bybit, HTX, Hyperliquid, KuCoin and MEXC Futures
         individual trades use recent history only. These checks match native
         fills by ID and trade time within a stream. BingX trades, MEXC Spot
         trades, OKX aggregate trades and all non-trade feeds use none.
+        Kline tracks missing confirmations separately in kline_coverage.
     PendingChecks:
       $ref: '#/components/schemas/UInt'
       default: 0
@@ -1555,7 +2482,7 @@ components:
         for example BTCUSDT on KuCoin Futures and BTCUSD on Hyperliquid Futures.
     Feed:
       type: string
-      enum: [trades, agg_trades, order_book, order_book_l2, book_ticker, liquidations, open_interest, mark_price]
+      enum: [trades, agg_trades, order_book, order_book_l2, book_ticker, liquidations, open_interest, mark_price, kline]
       description: |
         These subscription capabilities apply to live streams. Check
         listHistorySources for historical feeds and data sources.
@@ -1565,6 +2492,11 @@ components:
         trade feeds use WebSockets. Binance and OKX also support agg_trades.
         All exchanges offer independent order_book snapshots, replayable
         order_book_l2 updates and book_ticker quotes on Spot and Futures.
+        All exchanges also offer kline on both markets. Tickache polls native
+        REST candles and records changes and closures. Polling targets three
+        seconds, or six seconds on BingX and Hyperliquid. Rate limits and
+        network delays can prolong this interval. Intermediate changes
+        between polls can be missed.
         Read books in GET /api/v1/exchanges to identify the data source,
         supported depths and selectable cadences for each market. Futures markets
         also offer open_interest and mark_price. BingX, HTX and KuCoin poll
@@ -1575,6 +2507,19 @@ components:
       minItems: 1
       uniqueItems: true
       items: {$ref: '#/components/schemas/Feed'}
+    KlineInterval:
+      type: string
+      enum: [1m, 5m, 15m, 30m, 1h, 4h, 1d]
+      description: |
+        Native UTC candle duration. Use only for feed=kline. Select a value
+        listed for the market in listExchanges or listHistorySources.
+        HTX daily candles open at 16:00 UTC and are excluded.
+    KlineIntervals:
+      type: array
+      minItems: 1
+      uniqueItems: true
+      items: {$ref: '#/components/schemas/KlineInterval'}
+      description: Supported UTC-aligned durations, with the default duration first.
     BookDepth:
       type: integer
       minimum: 1
@@ -1640,7 +2585,7 @@ components:
         Runtime order_book_l2 synchronization state. These counters are
         independent of trade ID recovery. A fresh snapshot restores current
         depth but cannot recreate intervening updates.
-      required: [sync_state, sequence_gaps, resync_count, checksum_errors]
+      required: [sync_state, sequence_gaps, resync_count, reserve_refills, checksum_errors]
       properties:
         sync_state:
           type: string
@@ -1649,16 +2594,33 @@ components:
         sequence_gaps:
           $ref: '#/components/schemas/UInt'
           description: Detected continuity failures requiring a fresh snapshot. Sequence checks depend on the source.
+        reserve_refills:
+          $ref: '#/components/schemas/UInt'
+          description: Successful Binance and MEXC reserve extensions verified against every visible level at the same update ID. These preserve continuity.
         resync_count:
           $ref: '#/components/schemas/UInt'
           description: Accepted replacement snapshots marked with a gap after a disconnect or reset.
         checksum_errors:
           $ref: '#/components/schemas/UInt'
           description: Failed checksum validations where the venue supplies a supported checksum.
+    CachePolicy:
+      type: object
+      additionalProperties: false
+      properties:
+        max_bytes: {type: integer, minimum: 0, maximum: 9007199254740991, default: 0, description: Logical cache budget in bytes. Zero disables the per-stream limit.}
+        priority: {type: string, enum: [low, normal, high], default: normal, description: Lower priorities yield capacity to higher recording priorities before a global limit is reached.}
+        auto_trim: {type: boolean, default: false, description: Allow early retirement of the oldest sealed archives while retaining the newest recovery checkpoint.}
+      if:
+        required: [auto_trim]
+        properties: {auto_trim: {const: true}}
+      then:
+        required: [max_bytes]
+        properties: {max_bytes: {minimum: 1}}
     Configuration:
       type: object
-      required: [exchange, market, symbol, feed, interval_minutes, retention_hours]
+      required: [exchange, market, symbol, feed, retention_hours]
       properties:
+        cache_policy: {$ref: '#/components/schemas/CachePolicy'}
         exchange: {$ref: '#/components/schemas/ExchangeInput'}
         market: {$ref: '#/components/schemas/Market'}
         symbol:
@@ -1666,13 +2628,19 @@ components:
           description: Normalized to 2–40 uppercase ASCII letters and digits. Spaces, slashes, underscores and hyphens are stripped.
           examples: [SOLUSDT, sol/usdt]
         feed: {$ref: '#/components/schemas/Feed'}
+        kline_interval: {$ref: '#/components/schemas/KlineInterval', default: 1m}
         depth: {$ref: '#/components/schemas/BookDepth'}
         update_ms: {$ref: '#/components/schemas/BookUpdateMs'}
         interval_minutes:
           type: integer
           minimum: 1
           maximum: 1440
-          description: A positive divisor of 1440. Windows align to midnight UTC.
+          description: |
+            UTC receipt file duration in minutes. Required for feeds other
+            than Kline. Omit for automatic Kline windows. Explicit settings
+            must divide 1440 evenly and, on a new Kline stream, be a whole
+            multiple of the candle interval. Responses include the effective
+            duration even when the request omitted it.
         retention_hours:
           type: integer
           minimum: 1
@@ -1684,7 +2652,13 @@ components:
               market: {const: spot}
           then:
             properties:
-              feed: {enum: [trades, agg_trades, order_book, order_book_l2, book_ticker]}
+              feed: {enum: [trades, agg_trades, order_book, order_book_l2, book_ticker, kline]}
+        - if: {properties: {feed: {const: kline}}}
+          else: {required: [interval_minutes]}
+        - if: {required: [kline_interval]}
+          then: {properties: {feed: {const: kline}}}
+        - if: {properties: {exchange: {const: htx}}}
+          then: {properties: {kline_interval: {not: {const: 1d}}}}
         - if:
             anyOf:
               - required: [depth]
@@ -1704,10 +2678,358 @@ components:
           then:
             properties:
               exchange: {enum: [binance, bitget, bybit, gate, gate.io, gateio, htx, okx]}
+    ReceiveHistogram:
+      type: object
+      required: [epoch, bins]
+      description: |
+        Available on GET /api/v1/status with receive_histogram=true. Each pair contains
+        the inclusive upper bound in milliseconds and the cumulative sample count
+        in that bin only. Bounds increase strictly. Empty bins are omitted.
+        Counts sum to samples at the root or received for a stream.
+        To measure an interval, subtract the initial counts by matching upper bound.
+        Treat a missing initial bin as zero. Restart the measurement on an epoch
+        change, missing previously nonempty bin or decreasing count.
+      properties:
+        epoch:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          description: Opaque lifetime of these counters. The process uses instance_id. A replacement stream can change epoch without a restart.
+        bins:
+          type: array
+          maxItems: 2896
+          items:
+            type: array
+            minItems: 2
+            maxItems: 2
+            prefixItems:
+              - {type: number, minimum: 0}
+              - {type: integer, minimum: 1, maximum: 18446744073709551615}
     ReceiveLatency:
       type: [number, 'null']
       minimum: 0
       description: Local p99.9 in milliseconds from a complete frame or REST body to queue admission, including parsing and backpressure. Null before the first sample.
+    SharedSocketQueue:
+      type: object
+      description: |
+        Process-wide budget for payloads delivered through shared WebSocket
+        queues. Raw messages count once across their listeners. Decoded
+        liquidation batches count per owned copy. This excludes the separate
+        writer queue and does not measure total process memory.
+      required: [used_bytes, limit_bytes, rejected_payloads, full_readers]
+      properties:
+        used_bytes:
+          $ref: '#/components/schemas/UInt'
+          description: Estimated payload bytes retained in queues and by readers.
+        limit_bytes: {type: integer, const: 8388608}
+        rejected_payloads:
+          $ref: '#/components/schemas/UInt'
+          description: Payloads denied by the shared byte limit since startup.
+        full_readers:
+          $ref: '#/components/schemas/UInt'
+          description: Reader disconnects caused by full message queues since startup.
+    WriterQueue:
+      type: object
+      required: [used_bytes, limit_bytes, waits]
+      description: |
+        Shared byte budget for incoming live rows and initial replay batches
+        across streams. Reservations estimate command size and owned payload
+        capacities. Process memory includes other allocations. One oversized
+        entry can occupy the full budget until the writer takes it.
+      properties:
+        used_bytes: {$ref: '#/components/schemas/UInt', description: Current byte reservations.}
+        limit_bytes:
+          type: integer
+          minimum: 1048576
+          maximum: 1073741824
+          default: 33554432
+          description: Shared budget configured with TICKACHE_WRITER_QUEUE_BYTES.
+        waits: {$ref: '#/components/schemas/UInt', description: Cumulative admissions that had to wait for byte capacity.}
+    ReceiveWindow:
+      type: object
+      required: [samples, p99_ms, p999_ms]
+      properties:
+        samples: {$ref: '#/components/schemas/UInt'}
+        p99_ms: {type: [number, 'null'], minimum: 0}
+        p999_ms: {type: [number, 'null'], minimum: 0}
+    ReceiveOutlier:
+      type: [object, 'null']
+      description: |
+        Measurements of a single live admission. Null before the first row
+        at or above the threshold. Stage durations use a monotonic clock.
+        The receipt timestamp uses UTC Unix milliseconds.
+      required: [received_ms, total_ms, input_ms, normalize_ms, admission_ms, publish_ms, enqueue_ms]
+      properties:
+        received_ms: {$ref: '#/components/schemas/UInt'}
+        total_ms: {type: number, minimum: 2, description: Local receipt through writer queue handoff.}
+        input_ms: {type: number, minimum: 0, description: Decoding and routing including earlier fills from the same frame.}
+        shared_dispatch_ms: {type: number, minimum: 0, description: Portion of input_ms before a shared socket hands this frame to the stream.}
+        inflate_ms: {type: number, minimum: 0, description: Portion of input_ms through gzip expansion and UTF-8 validation for this frame.}
+        decode_ms: {type: number, minimum: 0, description: Remainder of input_ms after shared dispatch or gzip expansion. Includes earlier rows in the same frame.}
+        normalize_ms: {type: number, minimum: 0, description: Recorder preparation including validation and book projection.}
+        admission_ms: {type: number, minimum: 0, description: Wait for a queue slot and byte budget.}
+        publish_ms: {type: number, minimum: 0, description: Optional provisional delivery and encoded buffer accounting.}
+        enqueue_ms: {type: number, minimum: 0, description: Backlog accounting and handoff to the writer queue.}
+        fill_position: {type: integer, minimum: 1, description: One-based position in an instrumented Bybit trade frame.}
+        frame_fills: {type: integer, minimum: 1, description: Number of fills in that frame.}
+    QueueActivity:
+      type: object
+      description: |
+        Admitted data rows waiting for a writer, excluding control commands
+        and reservations. Recent maxima include the current second, the two
+        previous seconds and outstanding rows. Reads never reset the counters.
+      required: [pending_rows, recent_peak_rows, oldest_ms, recent_max_wait_ms, high_total_ms, timer_promotions]
+      properties:
+        pending_rows: {$ref: '#/components/schemas/UInt'}
+        recent_peak_rows: {$ref: '#/components/schemas/UInt'}
+        oldest_ms:
+          $ref: '#/components/schemas/NullableUInt'
+          description: Age of the oldest pending data row. Null when empty.
+        recent_max_wait_ms:
+          $ref: '#/components/schemas/UInt'
+          description: Maximum observed queue wait including any row still waiting.
+        high_total_ms:
+          $ref: '#/components/schemas/UInt'
+          description: Time at or above 75 percent of row capacity since writer startup.
+        timer_promotions:
+          $ref: '#/components/schemas/UInt'
+          description: Waiting maintenance operations that acquired recording or idle written-reader capacity because a data row was queued behind them.
+    DiskRotation:
+      type: [object, 'null']
+      description: |
+        One pooled disk operation that sealed a window. Null before the first
+        measured seal. All durations use a monotonic clock except publication
+        lag, which compares the local wall clock with the UTC receipt boundary.
+        Components are truncated separately to microsecond precision.
+      required: [end_ms, trigger, borrowed, total_ms, permit_ms, dispatch_ms, work_ms, seal_ms, publication_lag_ms, sync_ms, write_ms, encode_ms]
+      properties:
+        end_ms: {$ref: '#/components/schemas/UInt', description: Exclusive UTC receipt window end in Unix milliseconds.}
+        trigger: {type: string, enum: [row, timer]}
+        borrowed: {type: boolean, description: Used a spare written-reader slot.}
+        total_ms: {type: number, minimum: 0, description: Permit wait plus dispatch and work for this operation.}
+        permit_ms: {type: number, minimum: 0, description: Wait for disk capacity.}
+        dispatch_ms: {type: number, minimum: 0, description: Time from admission until the blocking worker started.}
+        work_ms: {type: number, minimum: 0, description: Blocking operation including the seal and any adjacent work in this handoff.}
+        seal_ms: {type: number, minimum: 0, description: Portion of work spent sealing and publishing the window.}
+        publication_lag_ms: {$ref: '#/components/schemas/NullableUInt', description: Elapsed wall time from the UTC boundary through publication. Null for a rollback or a window overdue at startup.}
+        sync_ms: {type: [number, 'null'], minimum: 0, description: Timed durability calls within work. Null if none were measured.}
+        write_ms: {type: [number, 'null'], minimum: 0, description: Instrumented writes within work. Null if none were measured.}
+        encode_ms: {type: [number, 'null'], minimum: 0, description: Codec time excluding nested writes. Null if no encoding was measured.}
+    WriterTiming:
+      type: object
+      required: [prepare_p999_ms, admission_p999_ms, queue_p999_ms, append_p999_ms, receive_to_append_p999_ms, receive_to_live_p999_ms, oldest_to_sync_p999_ms, sync_samples, live_samples]
+      description: |
+        Per-stream live processing p99.9 durations in milliseconds since the
+        writer started. A stage is null before its first sample. Kline samples
+        only changed current candles. Each percentile is computed separately.
+      properties:
+        receive_outliers:
+          type: object
+          description: |
+            Count and two bounded examples since stream startup. Independent of the
+            rolling histogram windows and thresholds selected by monitoring clients.
+            Kline includes only changed current candles.
+          required: [threshold_ms, rows_total, worst, latest]
+          properties:
+            threshold_ms: {type: integer, const: 2, description: Inclusive local receive threshold in milliseconds.}
+            rows_total: {$ref: '#/components/schemas/UInt'}
+            worst: {$ref: '#/components/schemas/ReceiveOutlier', description: Largest measured total_ms. The first sample wins ties.}
+            latest: {$ref: '#/components/schemas/ReceiveOutlier', description: Last qualifying row in admission order.}
+        receive_windows:
+          type: object
+          description: |
+            Local receipt through admission. The windows use monotonic
+            five-second buckets including the current partial bucket.
+            Estimates use histogram upper bounds. Below 1000 samples
+            p99.9 is the maximum observed bucket.
+          required: [1m, 5m, 15m]
+          properties:
+            1m: {$ref: '#/components/schemas/ReceiveWindow'}
+            5m: {$ref: '#/components/schemas/ReceiveWindow'}
+            15m: {$ref: '#/components/schemas/ReceiveWindow'}
+        receive_to_admitted_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Time from receipt through publication in the optional admitted buffer.
+        admitted_samples: {$ref: '#/components/schemas/UInt'}
+        seal_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Time spent finalizing and publishing an archive, excluding scheduling delays.
+        seal_samples: {$ref: '#/components/schemas/UInt'}
+        shared_dispatch_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Receipt to shared reader delivery. Overlaps input time. Null for direct feeds.
+        shared_frames: {$ref: '#/components/schemas/UInt'}
+        input_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Receipt through exchange decoding and delivery to the recorder, including earlier rows from a batch.
+        max_trade_batch:
+          type: integer
+          minimum: 0
+          description: Largest instrumented Bybit trade frame by fill count. Zero until observed.
+        multifill_frames: {$ref: '#/components/schemas/UInt'}
+        multifill_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Bybit multi-fill frame receipt through final fill admission.
+        refill_attempts: {$ref: '#/components/schemas/UInt'}
+        refill_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Local Binance and MEXC depth reserve join time including rejected attempts.
+        depth_busy_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Binance depth frame receipt until processing completes before the next socket poll.
+        normalize_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Recorder input to preparation for admission, including validation and any local L2 projection.
+        prepare_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Complete frame or response receipt to normalized row ready for admission.
+        admission_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Wait for byte budget and FIFO queue capacity.
+        queue_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Time from queue admission until the writer begins handling the row.
+        append_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Ordinary appends excluding the operations counted by barrier_append_samples.
+        append_samples: {$ref: '#/components/schemas/UInt'}
+        disk_wait_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Wait for a shared blocking worker on row and timer barriers, including semaphore contention and dispatch. Null for dedicated writers.
+        disk_wait_samples: {$ref: '#/components/schemas/UInt'}
+        disk_rotations:
+          type: object
+          description: Correlated timings for pooled row and timer operations that sealed windows since stream startup. Dedicated writers do not use this pool.
+          required: [samples, borrowed, latest, worst]
+          properties:
+            samples: {$ref: '#/components/schemas/UInt'}
+            borrowed: {$ref: '#/components/schemas/UInt', description: Number of these rotations using idle written-reader capacity.}
+            latest: {$ref: '#/components/schemas/DiskRotation'}
+            worst: {$ref: '#/components/schemas/DiskRotation', description: Highest measured total_ms. First sample wins ties.}
+        disk_permit_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Wait for permission to submit pooled disk work. Uses disk_wait_samples.
+        disk_dispatch_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Delay between admission and worker execution. Uses disk_wait_samples.
+        disk_work_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Elapsed time inside the blocking operation. Uses disk_wait_samples.
+        disk_encode_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Combined codec time per operation with compression, including inline hashing and excluding nested writes.
+        disk_write_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Combined buffered archive and journal writes and flushes per operation with writes.
+        disk_sync_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Combined timed file and directory durability calls per operation with syncs.
+        disk_encode_samples: {$ref: '#/components/schemas/UInt'}
+        disk_write_samples: {$ref: '#/components/schemas/UInt'}
+        disk_sync_samples: {$ref: '#/components/schemas/UInt'}
+        barrier_append_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Processing rows that require opening a window, rotation, a separate index checkpoint or late handling, including disk scheduling.
+        barrier_append_samples: {$ref: '#/components/schemas/UInt'}
+        receive_to_append_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Complete message receipt through storage acceptance, including time in the queue.
+        receive_to_live_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Receipt through publication in the active server replay buffer. Client processing is excluded.
+        oldest_to_sync_p999_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Age of the oldest pending timed receipt at each completed sync.
+        sync_samples: {$ref: '#/components/schemas/UInt'}
+        live_samples: {$ref: '#/components/schemas/UInt'}
+    LiveBurst:
+      type: object
+      description: |
+        Shared extra payload capacity for written and admitted replay
+        buffers. Reservations are in 256 KiB units and exclude base limits,
+        metadata and other process memory.
+      required: [limit_bytes, reserved_bytes]
+      properties:
+        limit_bytes:
+          type: integer
+          minimum: 0
+          maximum: 67108864
+          multipleOf: 262144
+          default: 0
+          description: Global budget. Zero disables automatic growth.
+        reserved_bytes:
+          type: integer
+          minimum: 0
+          maximum: 67108864
+          multipleOf: 262144
+          description: Current reservations against the shared budget.
+    LiveDelivery:
+      type: object
+      required: [readers, max_pending_events, retained_events, retained_bytes, retained_ms, base_events, base_bytes, limit_events, limit_bytes, target_ms, short_span, burst_denials, trimmed_events, evicted_events, evicted_by_bytes, expired_cursors, lag_resets]
+      properties:
+        readers: {$ref: '#/components/schemas/UInt'}
+        retained_events: {$ref: '#/components/schemas/UInt'}
+        retained_bytes:
+          $ref: '#/components/schemas/UInt'
+          description: Bytes of retained serialized envelopes.
+        retained_ms:
+          $ref: '#/components/schemas/UInt'
+          description: Time between the oldest and newest retained publications. Zero with fewer than two events. No fixed replay duration is guaranteed.
+        base_events: {type: integer, minimum: 16, maximum: 4096, default: 512}
+        base_bytes: {type: integer, minimum: 262144, maximum: 1048576, default: 262144}
+        limit_events: {type: integer, minimum: 16, maximum: 4096, description: Current event limit including any burst grants.}
+        limit_bytes: {type: integer, minimum: 262144, maximum: 1048576, description: Current byte limit including any burst grants.}
+        target_ms:
+          type: integer
+          minimum: 0
+          maximum: 60000
+          description: Desired replay duration in milliseconds. The default is 250 with no reserve or 1000 with a positive burst budget. Zero disables growth and short-span warnings for this stream.
+        short_span:
+          type: boolean
+          description: True when this buffer generation hit capacity and its nonempty retained span is below target_ms.
+        burst_denials:
+          $ref: '#/components/schemas/UInt'
+          description: Failed attempts to borrow from an exhausted shared burst budget.
+        trimmed_events:
+          $ref: '#/components/schemas/UInt'
+          description: Old events removed while shrinking a burst buffer after readers advanced.
+        evicted_events:
+          $ref: '#/components/schemas/UInt'
+          description: Events displaced by the capacity limits.
+        evicted_by_bytes:
+          $ref: '#/components/schemas/UInt'
+          description: Subset of evicted_events caused by exceeding the byte budget, including simultaneous event limit hits.
+        expired_cursors:
+          $ref: '#/components/schemas/UInt'
+          description: Resume attempts with an evicted cursor in the current generation.
+        max_pending_events:
+          $ref: '#/components/schemas/UInt'
+          description: Largest current HTTP reader backlog, including control events.
+        lag_resets:
+          $ref: '#/components/schemas/UInt'
+          description: Observed cursor resets caused by a reader falling behind the replay buffer.
     Recovery:
       type: object
       description: Progress of automatic trade recovery. See recovery_mode for available history.
@@ -1735,7 +3057,7 @@ components:
       required: [local_queue_p999_ms, idle_ms, min_samples]
       properties:
         local_queue_p999_ms: {type: number, const: 2}
-        idle_ms: {type: integer, const: 30000}
+        idle_ms: {type: integer, enum: [30000, 120000], description: 120000 for open interest and mark price. 30000 for other feeds.}
         min_samples:
           type: integer
           enum: [5, 20]
@@ -1745,9 +3067,12 @@ components:
       description: |
         Counts of order book and quote observations in the rolling quality window. A row
         can contribute to several counts. The checks preserve every record
-        and are independent of the timing assessment.
-      required: [unordered, locked, crossed, missing_side, source_repeats, source_regressions]
+        and count consecutive unordered, crossed or one-sided updates.
+        A locked quote alone does not count as an anomaly.
+      required: [status, consecutive_anomalies, unordered, locked, crossed, missing_side, source_repeats, source_regressions]
       properties:
+        status: {type: string, enum: [insufficient, normal, anomalous, persistent]}
+        consecutive_anomalies: {$ref: '#/components/schemas/UInt'}
         unordered:
           $ref: '#/components/schemas/UInt'
           description: Bids failed to decrease strictly or asks failed to increase strictly, including duplicate prices.
@@ -1766,6 +3091,27 @@ components:
         source_regressions:
           $ref: '#/components/schemas/UInt'
           description: Source time moved backwards between adjacent timestamped observations.
+    ClockSkewDetails:
+      type: object
+      description: |
+        Diagnostics over up to 2048 receipts in the last 60 seconds. Negative
+        minima are null when absent. One record can have several causes.
+        Receipt ahead of server time and a future candle poll depend on the
+        sampling clock. A repeated warning need not indicate another input.
+      required: [last_ms, affected_rows, receipt_ahead, receipt_regressions, source_ahead, event_ahead, event_before_source, min_receipt_interval_ms, min_source_age_ms, min_exchange_processing_ms, min_delivery_ms, poll_ahead_ms]
+      properties:
+        last_ms: {$ref: '#/components/schemas/NullableUInt', description: Receipt time of the last affected input or the future candle poll.}
+        affected_rows: {$ref: '#/components/schemas/UInt'}
+        receipt_ahead: {$ref: '#/components/schemas/UInt'}
+        receipt_regressions: {$ref: '#/components/schemas/UInt'}
+        source_ahead: {$ref: '#/components/schemas/UInt'}
+        event_ahead: {$ref: '#/components/schemas/UInt'}
+        event_before_source: {$ref: '#/components/schemas/UInt'}
+        min_receipt_interval_ms: {type: [integer, 'null'], maximum: -1}
+        min_source_age_ms: {type: [integer, 'null'], maximum: -1}
+        min_exchange_processing_ms: {type: [integer, 'null'], maximum: -1}
+        min_delivery_ms: {type: [integer, 'null'], maximum: -1}
+        poll_ahead_ms: {$ref: '#/components/schemas/NullableUInt'}
     Quality:
       type: object
       description: |
@@ -1773,16 +3119,22 @@ components:
         The last row's timestamps remain available after it leaves this window.
         A missing exchange timestamp leaves the corresponding measurements
         unavailable. Local queue latency is measured independently.
-      required: [assessment, reason, window_ms, capacity, samples, server_ms, last_received_ms, last_event_ms, since_update_ms, negative_deltas, clock_skew, exchange_processing_ms, delivery_ms, local_queue_ms, receipt_interval_ms, max_receipt_interval_ms, thresholds]
+        Kline contributes at most one sample per response containing a
+        changed current candle. Final and recovered candles count toward
+        stored rows and coverage without adding latency samples.
+      required: [assessment, reason, window_ms, capacity, samples, server_ms, last_received_ms, last_event_ms, since_update_ms, negative_deltas, clock_skew, clock_skew_rows_total, exchange_processing_ms, delivery_ms, local_queue_ms, receipt_interval_ms, max_receipt_interval_ms, thresholds]
       properties:
         assessment:
           type: string
-          enum: [healthy, slow, idle, insufficient, clock_skew, no_timestamp, waiting, paused, suspended, retrying, connecting, failed]
+          enum: [healthy, slow, idle, insufficient, book_anomaly, clock_skew, no_timestamp, receipt_only, waiting, paused, suspended, retrying, connecting, failed]
           description: |
             A live liquidation stream can report waiting after 30 seconds
             without a new liquidation. This is normal for sparse events.
             The no_timestamp assessment indicates that the exchange omitted
             source time, so source age cannot be measured.
+            For Kline, receipt_only assesses polling freshness and local
+            processing. The candle's open_ms identifies a time bucket,
+            so measuring delay from that timestamp would overstate latency.
         reason: {type: string}
         window_ms: {type: integer, const: 60000}
         capacity: {type: integer, const: 2048}
@@ -1792,10 +3144,17 @@ components:
         last_event_ms: {$ref: '#/components/schemas/NullableUInt'}
         since_update_ms:
           type: [integer, 'null']
-          description: Milliseconds since the last receipt. Can be negative if the local clock moves backwards.
+          description: |
+            Milliseconds since the last recorded update. Can be negative if the
+            local clock moves backwards. A Kline poll with no candle changes
+            advances last_poll_ms without resetting this value.
         negative_deltas:
           $ref: '#/components/schemas/UInt'
           description: Number of negative age, exchange processing and delivery measurements. A row can contribute more than one.
+        clock_skew_details: {$ref: '#/components/schemas/ClockSkewDetails'}
+        clock_skew_rows_total:
+          $ref: '#/components/schemas/UInt'
+          description: Number of observations with one or more negative deltas or receipt regressions since worker creation. Excludes comparisons to the report clock.
         clock_skew:
           type: boolean
           description: True for a negative delay, a local receipt timestamp moving backwards or a receipt timestamp in the future.
@@ -1850,12 +3209,18 @@ components:
           required: [last_source_ms, since_source_ms, source_age_ms]
           properties:
             last_source_ms: {$ref: '#/components/schemas/NullableUInt'}
+            last_poll_ms:
+              $ref: '#/components/schemas/NullableUInt'
+              description: |
+                Kline only. UTC receipt time of the latest valid poll containing
+                the current candle. Null until such a poll arrives. This time can
+                advance even if the candle is unchanged and no row is recorded.
             since_source_ms:
               type: [integer, 'null']
               description: Server time minus the last record's source timestamp, or null when unavailable.
             source_age_ms:
               $ref: '#/components/schemas/Summary'
-              description: Local receipt time minus exchange source time in milliseconds, measured only for timestamped records.
+              description: Local receipt time minus exchange source time in milliseconds. Kline excludes candle opening times from latency calculations.
             thresholds:
               type: object
               required: [source_age_p95_ms]
@@ -1874,20 +3239,48 @@ components:
           type: string
           description: |
             Live feeds require a healthy writer and a first receipt. L2 also
-            requires a synchronized book. A quiet liquidation feed may be
+            requires a synchronized book. Three consecutive book anomalies
+            in the rolling minute cause book_anomaly and fail readiness.
+            A quiet liquidation feed may be
             ready with waiting. The receipt_only state uses local time.
             An age of at least 30000 ms causes idle or stale_source, with
-            120000 ms for open interest and mark price. A timestamp more
+            120000 ms for open interest and mark price. Delayed books
+            also use source_limit_ms at receipt. A timestamp more
             than 1000 ms ahead of server time causes clock_skew.
         receive_age_ms:
           $ref: '#/components/schemas/NullableUInt'
-          description: Age of the latest live receipt in milliseconds.
+          description: |
+            Age of the latest live receipt in milliseconds. Kline uses the
+            last valid response containing the current candle, including
+            unchanged values. Older close confirmations do not refresh it.
         source_age_ms:
           $ref: '#/components/schemas/NullableUInt'
-          description: Age of the latest exchange timestamp in milliseconds. Clock skew can affect this value.
+          description: Age of the latest exchange timestamp in milliseconds. Null for Kline. Clock skew can affect this value.
+        source_limit_ms: {$ref: '#/components/schemas/UInt', description: Book source delay threshold at receipt.}
+        idle_limit_ms: {$ref: '#/components/schemas/UInt', description: Book receipt silence threshold.}
         watchdog_reconnects:
           $ref: '#/components/schemas/UInt'
-          description: Reconnects triggered by the stream watchdog.
+          description: |
+            Reconnects triggered by a book, trade or indicator watchdog.
+            Local writer or dispatch congestion resets the book watchdog
+            grace period. For Binance
+            Spot trades and Spot or USD-M aggregate trades, an advancing
+            REST ID must confirm an idle socket. A stream with no first row
+            requires two advancing REST observations. The watchdog waits
+            another 15 seconds and checks the writer and in-flight messages
+            before reconnecting. For eligible opaque IDs, two fresh REST
+            checks must demonstrate progress during the same silence.
+            If socket trades already lag by 30 seconds at receipt, two
+            advancing REST heads no more than five seconds old and a
+            further delayed socket receipt still behind the first head
+            after 15 seconds can also trigger reconnection.
+            Probes never enter the recorded data.
+            WebSocket mark price and open interest channels use a 120-second
+            silence threshold plus 15 seconds of grace. Shared tickers on
+            Bitget, Gate.io and MEXC also time out before the first tick.
+            A stalled shared producer is retired for all subscribers. After
+            the first update, change-only streams must show activity. The
+            indicator watchdog skips REST polls and has a five-minute cooldown.
     Readiness:
       type: object
       required: [ready, streams]
@@ -1909,6 +3302,9 @@ components:
         The service checks enabled limits at startup and roughly every two
         seconds. Queued writes and temporary files can exceed these thresholds.
         A suspension stops capture while downloads and retention continue.
+        A stream awaiting journal recovery can also report suspended with
+        details in last_error. Reads, cache clears and attempts to reconfigure
+        or forget that stream return HTTP 409 until the journal can be restored.
         Enabled streams resume automatically when cache usage is at most 95%
         of the maximum and free space is at least 105% of the reserve.
         A zero value disables the corresponding limit.
@@ -1930,16 +3326,35 @@ components:
     StorageForecast:
       type: object
       description: |
-        Estimate at the configured retention of each stream. Includes current
-        usage for paused streams. A forecast with fewer sampled than enabled
-        streams is incomplete. Actual storage pressure controls capture.
-      required: [enabled_streams, sampled_streams, projected_cache_bytes, cache_limit_exceeded, disk_reserve_at_risk]
+        Current logical usage plus growth capped by retention and individual
+        stream byte limits. Paused, suspended and unsampled streams contribute
+        only current usage. A forecast with fewer sampled than enabled streams
+        is incomplete. Actual storage pressure controls capture.
+      required: [enabled_streams, sampled_streams, estimated_streams, incomplete_streams, projected_cache_bytes, cache_limit_exceeded, disk_reserve_at_risk]
       properties:
         enabled_streams: {type: integer, minimum: 0, maximum: 32}
         sampled_streams: {type: integer, minimum: 0, maximum: 32}
+        estimated_streams:
+          type: integer
+          minimum: 0
+          maximum: 32
+          description: Streams counted by file discovery instead of a manifest. Includes paused streams and excludes incomplete scans.
+        incomplete_streams:
+          type: integer
+          minimum: 0
+          maximum: 32
+          description: Streams with incomplete cache accounting, including paused streams. The projection can understate usage.
         projected_cache_bytes:
           $ref: '#/components/schemas/UInt'
-          description: Sum of each stream's current logical cache size or projected archive bytes, whichever is larger.
+          description: Projected logical usage after applying stream limits to growth. Includes all current usage even above a stream limit.
+        cache_limit_eta_ms:
+          type: [integer, 'null']
+          minimum: 0
+          description: Estimated milliseconds to the cache limit at recent complete-window rates, with growth capped by retention and individual byte limits. Zero when reached. Null if disabled, unmeasurable or beyond projected growth.
+        disk_reserve_eta_ms:
+          type: [integer, 'null']
+          minimum: 0
+          description: Estimated milliseconds until free bytes reach the configured reserve. Excludes external writes and temporary files. Null if disabled, unmeasurable or beyond projected growth.
         cache_limit_exceeded:
           type: boolean
           description: True if projected bytes reach or exceed a nonzero logical cache limit.
@@ -1957,7 +3372,7 @@ components:
         The service preserves damaged files in the stream's .quarantine directory
         for manual inspection. Automatic expiry and cache clearing leave them
         in place. Clients should check this status when assessing coverage.
-      required: [quarantined_windows, quarantined_journals, last_quarantined_start_ms, last_reason, last_verified_start_ms, verified_windows, check_errors]
+      required: [quarantined_windows, quarantined_journals, last_quarantined_start_ms, last_reason, last_verified_start_ms, last_verified_at_ms, verified_windows, verified_bytes, pending_revisions, deferred_revisions, check_errors]
       properties:
         quarantined_windows:
           $ref: '#/components/schemas/UInt'
@@ -1974,9 +3389,23 @@ components:
         last_verified_start_ms:
           $ref: '#/components/schemas/NullableUInt'
           description: Start time of the most recently verified window, if known.
+        last_verified_at_ms:
+          $ref: '#/components/schemas/NullableUInt'
+          description: Unix time in milliseconds when the writer accepted the last successful check. Null until a check succeeds after startup or a cache clear.
         verified_windows:
           $ref: '#/components/schemas/UInt'
           description: Successful background checks since the writer started, including repeated checks.
+        verified_bytes:
+          $ref: '#/components/schemas/UInt'
+          description: Compressed archive bytes covered by successful background checks since the writer started, including repeated checks.
+        pending_revisions:
+          type: integer
+          minimum: 0
+          maximum: 64
+          description: Number of distinct newly sealed or revised windows waiting for priority verification. Excludes the current read and the regular sweep.
+        deferred_revisions:
+          $ref: '#/components/schemas/UInt'
+          description: Number of keys displaced from the priority queue since startup or a cache clear. Retained windows remain covered by the regular sweep.
         check_errors:
           $ref: '#/components/schemas/UInt'
           description: Errors while checking or isolating windows since the writer started.
@@ -1986,19 +3415,23 @@ components:
         Per-stream disk allocation, writer settings and counters. Cumulative
         write counts exclude repairs, metadata and filesystem overhead. They
         start when the writer opens and persist across cache clears.
-      required: [input_bytes, journal_bytes, archive_bytes, write_bytes_per_second, compression_ratio, last_flush_ms, last_seal_ms, peak_seal_ms, last_publication_lag_ms, peak_publication_lag_ms, peak_queue_depth, journal_format, journal_codec, batch_bytes, adaptive_batching, journal_sync_ms, journal_synced_bytes, compact_snapshots, allocated_bytes, quarantine_bytes, allocation_sample_ms, forecast_windows, projected_archive_bytes]
+      required: [input_bytes, journal_bytes, archive_bytes, write_bytes_per_second, compression_ratio, last_flush_ms, last_seal_ms, peak_seal_ms, last_seal_sync_ms, peak_seal_sync_ms, last_publication_lag_ms, peak_publication_lag_ms, peak_queue_depth, journal_format, journal_codec, batch_bytes, adaptive_batching, journal_sync_ms, journal_synced_bytes, compact_snapshots, allocated_bytes, quarantine_bytes, allocation_sample_ms, forecast_windows, projected_archive_bytes, budget_pressure]
       properties:
+        budget_pressure:
+          type: [string, 'null']
+          enum: [stream_limit, priority_reserve, null]
+          description: Per-stream suspension reason. Check storage_pressure separately for shared limits.
         forecast_windows:
           type: integer
           minimum: 0
           maximum: 60
-          description: Eligible windows among the 60 most recent retained archives. Zero for paused streams.
+          description: Eligible windows among the 60 most recent retained archives. Paused and suspended streams retain estimates but add no projected growth to the global forecast.
         projected_archive_bytes:
           $ref: '#/components/schemas/NullableUInt'
           description: |
             Mean gzip size of complete, gap-free windows with no pending checks
             times the number of intervals needed for retention, rounded up.
-            Assumes activity in every interval. Null with zero forecast windows.
+            Assumes activity in every interval and ignores individual byte limits. Null with zero forecast windows.
         allocated_bytes:
           $ref: '#/components/schemas/NullableUInt'
           description: |
@@ -2011,7 +3444,7 @@ components:
           description: Allocated bytes in quarantine, included in allocated_bytes. Null if unavailable.
         allocation_sample_ms:
           $ref: '#/components/schemas/NullableUInt'
-          description: Unix timestamp in milliseconds of the allocation sample, if available.
+          description: Unix timestamp in milliseconds of the most recent allocation sample, if available. Unchanged sealed windows reuse prior counts between full scans every 30 passes.
         journal_sync_ms:
           $ref: '#/components/schemas/UInt'
           description: Configured interval between periodic journal syncs. Zero disables periodic syncs.
@@ -2064,6 +3497,14 @@ components:
           type: [number, 'null']
           minimum: 0
           description: Longest snapshot publication duration since the writer started, in milliseconds.
+        last_seal_sync_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Milliseconds spent in file and directory sync calls within the last seal. Null before the first seal.
+        peak_seal_sync_ms:
+          type: [number, 'null']
+          minimum: 0
+          description: Highest sync time per seal since the writer started, in milliseconds.
         last_publication_lag_ms:
           $ref: '#/components/schemas/NullableUInt'
           description: Milliseconds between a live UTC window boundary and durable publication. Excludes overdue startup replay and negative clock differences.
@@ -2079,9 +3520,45 @@ components:
           type: [string, 'null']
           enum: [lz4, zstd, gzip, legacy, null]
           description: Active journal format or null when no window is open. After restarting an indexed gzip window the active journal uses a standalone codec until rotation.
+    KlineCoverage:
+      type: object
+      required: [from_open_ms, through_open_ms, last_finalized_open_ms, missing_intervals, pending_intervals, overdue_intervals]
+      description: |
+        UTC candle openings in retained indexed files and the open window.
+        Present once tracking starts, even before a first observation. Startup
+        rebuilds missing indexes for all retained Kline files. A fresh
+        feed can still lack closes.
+        After a restart the recorder can recheck missing confirmations in
+        the last 60 completed intervals, bounded by retention. Use History
+        to check earlier or unresolved intervals.
+      properties:
+        from_open_ms:
+          $ref: '#/components/schemas/UInt'
+          description: Earlier of the first indexed opening and the expected start bounded by retention, in Unix milliseconds.
+        through_open_ms:
+          $ref: '#/components/schemas/NullableUInt'
+          description: Opening of the latest elapsed interval, inclusive. Null until the first interval has ended.
+        last_finalized_open_ms:
+          $ref: '#/components/schemas/NullableUInt'
+          description: Latest opening with a final value in the index, or null if none has been recorded.
+        missing_intervals:
+          $ref: '#/components/schemas/UInt'
+          description: Sum of pending and overdue intervals without a final value.
+        pending_intervals:
+          type: integer
+          minimum: 0
+          maximum: 1
+          description: Newest elapsed candle without a final value during the first 30 seconds after UTC close.
+        overdue_intervals:
+          $ref: '#/components/schemas/UInt'
+          description: Older unconfirmed openings including possible intervals with no trades.
     Stream:
+      required: [interval_minutes, cache_policy, config_version, mutation_version]
       allOf:
         - {$ref: '#/components/schemas/Configuration'}
+        - if: {properties: {feed: {const: kline}}}
+          then: {required: [kline_interval]}
+          else: {properties: {kline_coverage: false}}
         - if:
             properties:
               feed: {enum: [order_book, order_book_l2]}
@@ -2098,18 +3575,36 @@ components:
           then:
             required: [book_mode]
         - type: object
-          required: [id, state, last_error, last_received_ms, received, receive_p999_ms, queue_depth, queue_capacity, current_rows, next_close_ms, snapshot_count, cache_bytes, storage, integrity, freshness, gaps, recovered, recovery_mode, recovery, late_rows, reconnects]
+          required: [id, state, last_error, last_received_ms, received, receive_p999_ms, timing, live_delivery, admitted_delivery, queue_depth, queue_capacity, current_rows, next_close_ms, snapshot_count, cache_bytes, cache_accounting, storage, integrity, freshness, gaps, recovered, recovery_mode, recovery, late_rows, reconnects]
           properties:
-            id: {type: string, examples: [binance-futures-SOLUSDT-trades, binance-futures-SOLUSDT-order_book_l2-d50-u250]}
+            config_version: {type: string, pattern: '^[0-9a-f]{64}$', description: Stable identifier of the saved settings and intended recording state.}
+            mutation_version:
+              type: string
+              pattern: '^[0-9a-f]{64}$'
+              description: |
+                Opaque version for pausing, forgetting or clearing this stream.
+                Covers config_version, the sealed manifest and whether the open
+                journal contains rows. Additional rows in a nonempty journal
+                alone leave the version unchanged. Send in double quotes as
+                If-Match on DELETE. Use config_version for subscription POST.
+            id: {type: string, examples: [binance-futures-SOLUSDT-trades, binance-futures-SOLUSDT-order_book_l2-d50-u250, binance-futures-SOLUSDT-kline-1m]}
             exchange: {$ref: '#/components/schemas/Exchange'}
             symbol: {$ref: '#/components/schemas/Symbol'}
             book_mode: {$ref: '#/components/schemas/BookMode'}
             book_sync: {$ref: '#/components/schemas/BookSync'}
-            state: {type: string, enum: [connecting, live, retrying, paused, suspended, failed]}
+            kline_coverage: {$ref: '#/components/schemas/KlineCoverage'}
+            state: {type: string, enum: [connecting, live, retrying, paused, suspended, clearing, reconfiguring, failed]}
             last_error: {type: [string, 'null']}
             last_received_ms: {$ref: '#/components/schemas/NullableUInt'}
-            received: {$ref: '#/components/schemas/UInt'}
+            received:
+              $ref: '#/components/schemas/UInt'
+              description: Live admission samples. For Kline, counts polls with a changed current candle, excluding final confirmations.
+            timing: {$ref: '#/components/schemas/WriterTiming'}
+            live_delivery: {$ref: '#/components/schemas/LiveDelivery'}
+            admitted_delivery: {$ref: '#/components/schemas/LiveDelivery'}
             receive_p999_ms: {$ref: '#/components/schemas/ReceiveLatency'}
+            receive_histogram: {$ref: '#/components/schemas/ReceiveHistogram'}
+            queue_activity: {$ref: '#/components/schemas/QueueActivity'}
             queue_depth: {type: integer, minimum: 0, maximum: 2048}
             queue_capacity:
               type: integer
@@ -2117,11 +3612,21 @@ components:
               maximum: 2048
               description: Maximum queued writer commands for this stream. Deep books use smaller queues to bound memory.
             current_rows: {$ref: '#/components/schemas/UInt'}
-            next_close_ms: {$ref: '#/components/schemas/UInt'}
+            next_close_ms:
+              $ref: '#/components/schemas/UInt'
+              description: Next UTC receipt file boundary. A candle can still be awaiting confirmation at this time.
             snapshot_count: {$ref: '#/components/schemas/UInt'}
             cache_bytes:
               $ref: '#/components/schemas/UInt'
-              description: Estimated bytes in published archives plus the active journal, pending uncompressed rows and current gzip output.
+              description: Estimated bytes in published archives, expired archives pending removal, the active journal, pending uncompressed rows and current gzip output.
+            cache_accounting:
+              type: string
+              enum: [manifest, estimated, incomplete]
+              description: |
+                The normal manifest reports logical cache usage. Estimated
+                uses a fallback scan of known journal and archive files.
+                Incomplete means discovery failed and the reported bytes
+                can be stale or understated.
             storage: {$ref: '#/components/schemas/StreamStorage'}
             integrity: {$ref: '#/components/schemas/StreamIntegrity'}
             freshness: {$ref: '#/components/schemas/Freshness'}
@@ -2162,8 +3667,31 @@ components:
       allOf:
         - {$ref: '#/components/schemas/Subscriptions'}
         - type: object
-          required: [role, reader_token_enabled, uptime_ms, samples, receive_p999_ms, cpu_percent, memory_bytes, host_cpu_percent, host_memory_bytes, host_memory_total_bytes, disk_free_bytes, storage_pressure, storage_forecast]
+          required: [server_ms, cache_policy_supported, cache_version, role, reader_token_enabled, history_ready, live_burst, instance_id, uptime_ms, samples, receive_p999_ms, cpu_percent, memory_bytes, host_cpu_percent, host_memory_bytes, host_memory_total_bytes, disk_free_bytes, storage_pressure, storage_forecast, writer_queue, shared_socket_queue]
           properties:
+            server_ms: {$ref: '#/components/schemas/UInt', description: Current recorder time in UTC Unix milliseconds.}
+            cache_policy_supported: {type: boolean, const: true}
+            cache_clears:
+              type: array
+              maxItems: 16
+              description: Admin only. Tracked clears in the current instance. Absence of a receipt does not prove a clear failed.
+              items:
+                type: object
+                required: [clear_id, stream_id, state]
+                properties:
+                  clear_id: {type: string, pattern: '^[0-9a-f]{32}-[0-9a-f]{32}$'}
+                  stream_id: {type: [string, 'null'], description: Null for a bulk clear.}
+                  state: {type: string, enum: [running, completed, failed]}
+                  error: {type: string}
+                  error_status: {type: integer, minimum: 400, maximum: 599}
+            cache_version:
+              type: string
+              pattern: '^[0-9a-f]{64}$'
+              description: Opaque aggregate of all stream mutation_version values. Send in double quotes as If-Match to clear all caches conditionally.
+            instance_id:
+              type: string
+              pattern: '^[0-9a-f]{32}$'
+              description: Opaque recorder identifier that changes on process startup and in-process restart.
             role:
               type: string
               enum: [admin, reader]
@@ -2171,37 +3699,67 @@ components:
             reader_token_enabled:
               type: boolean
               description: True when a read-only credential is configured.
+            history_ready:
+              type: boolean
+              description: True after background History recovery. While false, jobs and direct downloads return HTTP 503 with Retry-After.
+            live_burst: {$ref: '#/components/schemas/LiveBurst'}
             uptime_ms: {$ref: '#/components/schemas/UInt'}
             samples: {$ref: '#/components/schemas/UInt'}
             receive_p999_ms: {$ref: '#/components/schemas/ReceiveLatency'}
+            receive_histogram: {$ref: '#/components/schemas/ReceiveHistogram'}
             cpu_percent: {type: [number, 'null'], description: Process CPU with 100% per fully used logical core.}
             memory_bytes: {$ref: '#/components/schemas/NullableUInt'}
             host_cpu_percent: {type: [number, 'null']}
             host_memory_bytes: {$ref: '#/components/schemas/NullableUInt'}
             host_memory_total_bytes: {$ref: '#/components/schemas/NullableUInt'}
             disk_free_bytes: {$ref: '#/components/schemas/NullableUInt'}
+            shared_socket_queue: {$ref: '#/components/schemas/SharedSocketQueue'}
+            writer_queue: {$ref: '#/components/schemas/WriterQueue'}
             storage_pressure: {$ref: '#/components/schemas/StoragePressure'}
             storage_forecast: {$ref: '#/components/schemas/StorageForecast'}
     LiveCursor:
       type: string
       pattern: '^[0-9a-f]{32}:(0|[1-9][0-9]{0,19})$'
-      description: Opaque stream generation and sequence. Persist after processing the event. Clearing the cache or restarting the service invalidates old cursors.
+      description: Opaque stream generation and sequence. Persist after processing the event. Cursors expire on restart, cache clear or 60 seconds without readers. A busy stream can evict them sooner.
+    LiveRecovery:
+      type: object
+      required: [live_path, snapshots_path]
+      description: |
+        Relative to the authenticated /api/v1 base. Open live_path first
+        and buffer arrivals while reconciling. A path indicates support,
+        not proof of complete data or a durable checkpoint.
+      properties:
+        live_path: {type: string, description: Live edge in the requested delivery mode without a cursor.}
+        snapshots_path: {type: string, description: Retained closed files for this subscription.}
+        open_path: {type: string, description: Current prefix for trades or Kline.}
+        bootstrap_path: {type: string, description: Cold and warm start planner for trade feeds.}
+        replay_path: {type: string, description: Binance trade replay. Supply after_id from the last processed native ID.}
+        awaiting_snapshot: {const: true, description: Discard the previous L2 book and wait for a snapshot record.}
     LiveEvent:
       description: One JSON object from a live NDJSON response.
       oneOf:
         - type: object
-          description: First event. The cursor is the current edge on a new connection or the supplied after cursor on resume.
+          description: First event. On resume the cursor equals after. Otherwise it precedes retained L2 replay or identifies the current edge.
           required: [type, id, schema_version, cursor]
           properties:
             type: {const: ready}
+            awaiting_snapshot:
+              type: boolean
+              const: true
+              description: L2 cursor has no acknowledged baseline. The next record is a snapshot, including after a resume with this cursor.
+            replay_through:
+              $ref: '#/components/schemas/LiveCursor'
+              description: Inclusive end of retained L2 replay at join or resume. Never acknowledge it before processing the corresponding event.
+            delivery: {const: admitted, description: Present for the provisional admission buffer.}
             id: {type: string, description: Subscription ID.}
             schema_version: {$ref: '#/components/schemas/RowSchemaVersion'}
             cursor: {$ref: '#/components/schemas/LiveCursor'}
         - type: object
-          description: A normalized record accepted by the writer. It can still be in memory.
+          description: A normalized record in the selected delivery mode. It can still be in memory.
           required: [type, cursor, window_start_ms, data]
           properties:
             type: {const: record}
+            provisional: {const: true, description: Present for admitted records before storage filtering.}
             cursor: {$ref: '#/components/schemas/LiveCursor'}
             window_start_ms: {$ref: '#/components/schemas/UInt', description: Start of the assigned receipt window.}
             data:
@@ -2209,13 +3767,16 @@ components:
                 - {$ref: '#/components/schemas/Trade'}
                 - {$ref: '#/components/schemas/MarketRecord'}
         - type: object
-          description: A window was published or its contents or metadata changed. Re-list the manifest.
+          description: |
+            A window was published, revised or withdrawn after an integrity
+            check. Refresh the manifest and exclude withdrawn data until
+            the affected interval is reconciled.
           required: [type, cursor, start_ms, change]
           properties:
             type: {const: snapshot}
             cursor: {$ref: '#/components/schemas/LiveCursor'}
             start_ms: {$ref: '#/components/schemas/UInt'}
-            change: {type: string, enum: [sealed, revised]}
+            change: {type: string, enum: [sealed, revised, withdrawn]}
         - type: object
           description: Collection was interrupted. Check subscription status and reconcile the affected windows.
           required: [type, cursor]
@@ -2233,15 +3794,17 @@ components:
           properties:
             type: {const: reset}
             reason: {type: string, enum: [lagged, cleared]}
+            recovery: {$ref: '#/components/schemas/LiveRecovery'}
     CoverageRange:
       type: object
+      description: Half-open UTC interval in receipt time. Bootstrap history_ranges use trade_ms and candle coverage ranges use open_ms.
       required: [from_ms, to_ms]
       properties:
-        from_ms: {$ref: '#/components/schemas/UInt', description: Inclusive receipt time in UTC Unix milliseconds.}
-        to_ms: {$ref: '#/components/schemas/UInt', description: Exclusive receipt time in UTC Unix milliseconds.}
+        from_ms: {$ref: '#/components/schemas/UInt', description: Inclusive start in UTC Unix milliseconds.}
+        to_ms: {$ref: '#/components/schemas/UInt', description: Exclusive end in UTC Unix milliseconds.}
     TradeCoverage:
       type: object
-      required: [id, from_ms, to_ms, time_basis, snapshot_count, partial_windows, gaps, pending_checks, recovered, covered_ranges, missing_ranges, warning_ranges, note]
+      required: [id, from_ms, to_ms, time_basis, manifest_version, snapshot_count, partial_windows, gaps, pending_checks, recovered, covered_ranges, missing_ranges, warning_ranges, note]
       description: |
         Ranges are clipped to the requested interval. Counts describe entire
         overlapping snapshots. A window can contain recovered trades with
@@ -2251,6 +3814,7 @@ components:
         from_ms: {$ref: '#/components/schemas/UInt', description: Inclusive start.}
         to_ms: {$ref: '#/components/schemas/UInt', description: Exclusive end.}
         time_basis: {type: string, const: received_ms}
+        manifest_version: {$ref: '#/components/schemas/ManifestVersion'}
         snapshot_count: {$ref: '#/components/schemas/UInt', description: Number of overlapping sealed windows.}
         partial_windows: {$ref: '#/components/schemas/UInt', description: Number of overlapping windows marked partial.}
         gaps: {$ref: '#/components/schemas/GapCount'}
@@ -2269,9 +3833,130 @@ components:
           description: Sealed intervals with partial coverage, missing metadata, pending checks, ID gaps or unresolved interruptions.
           items: {$ref: '#/components/schemas/CoverageRange'}
         note: {type: string}
+    PeriodCoverage:
+      type: object
+      required: [id, feed, checked_ms, manifest_version, live_ready, sealed_complete, snapshot_count, partial_windows, skipped_ids, pending_checks, receipt]
+      properties:
+        id: {type: string, description: Subscription ID.}
+        feed: {$ref: '#/components/schemas/Feed'}
+        checked_ms: {$ref: '#/components/schemas/UInt', description: Server time at the start of inspection.}
+        manifest_version: {$ref: '#/components/schemas/ManifestVersion'}
+        live_ready: {type: boolean, description: Current stream readiness independent of historical coverage.}
+        sealed_complete:
+          type: boolean
+          description: |
+            True for verified sequential trade receipt coverage or at least
+            one selected candle with every selected opening finalized in
+            sealed files. Always false for opaque IDs and other observations.
+        snapshot_count: {$ref: '#/components/schemas/UInt', description: Sealed files overlapping the receipt interval.}
+        partial_windows: {$ref: '#/components/schemas/UInt', description: Overlapping files marked partial.}
+        skipped_ids: {$ref: '#/components/schemas/UInt', description: Known missing IDs across those whole files.}
+        pending_checks: {$ref: '#/components/schemas/UInt', description: Pending interruption checks in those whole files.}
+        receipt:
+          $ref: '#/components/schemas/TradeContinuity'
+          description: Only sequential trades can verify receipt windows. Other feeds distinguish missing from uncertain coverage.
+        candles: {$ref: '#/components/schemas/CandlePeriodCoverage'}
+    CandlePeriodCoverage:
+      type: object
+      description: |
+        Kline only. Select UTC openings in [from_ms, to_ms). Each expected
+        opening belongs to exactly one of four categories. The last range
+        ends at or before to_ms. An absent final need not imply a lost update.
+      required: [interval_ms, expected, sealed, unsealed, pending, overdue, sealed_ranges, unsealed_ranges, pending_ranges, overdue_ranges, retry_candidates]
+      properties:
+        interval_ms: {$ref: '#/components/schemas/UInt', description: Candle duration.}
+        expected: {$ref: '#/components/schemas/UInt', description: Selected openings on the UTC grid.}
+        sealed: {$ref: '#/components/schemas/UInt', description: Finals found in any retained sealed receipt file.}
+        unsealed: {$ref: '#/components/schemas/UInt', description: Finals found only in the open journal.}
+        pending: {$ref: '#/components/schemas/UInt', description: No final yet and less than 30 seconds past the closing boundary.}
+        overdue: {$ref: '#/components/schemas/UInt', description: No final at least 30 seconds past the closing boundary.}
+        sealed_ranges:
+          type: array
+          items: {$ref: '#/components/schemas/CoverageRange'}
+        unsealed_ranges:
+          type: array
+          items: {$ref: '#/components/schemas/CoverageRange'}
+        pending_ranges:
+          type: array
+          items: {$ref: '#/components/schemas/CoverageRange'}
+        overdue_ranges:
+          type: array
+          items: {$ref: '#/components/schemas/CoverageRange'}
+        retry_candidates:
+          type: array
+          description: Overdue openings within the enabled poller's lookback of at most 60 intervals, bounded by tracking start and retention. No recovery guarantee.
+          items: {$ref: '#/components/schemas/CoverageRange'}
+    TradeContinuity:
+      type: object
+      description: |
+        Verified, missing and uncertain ranges partition the requested
+        half-open interval in UTC receipt time. Recovery classifications
+        describe subsets of the uncertain ranges. They may overlap if a
+        window contains several interruptions. Some spans may belong to
+        neither subset. Verification checks each intersecting window and
+        its join with the preceding retained window when adjacent. Verify
+        archive bytes separately.
+      required: [id, from_ms, to_ms, time_basis, manifest_version, sequential_ids, complete, verified_ranges, verified_from_ms, verified_to_ms, missing_ranges, uncertain_ranges, recoverable_ranges, unrecoverable_ranges, expired_ranges, pending_recovery, note]
+      properties:
+        id: {type: string, description: Subscription ID.}
+        from_ms: {$ref: '#/components/schemas/UInt', description: Inclusive start.}
+        to_ms: {$ref: '#/components/schemas/UInt', description: Exclusive end.}
+        time_basis: {type: string, const: received_ms}
+        manifest_version: {$ref: '#/components/schemas/ManifestVersion'}
+        sequential_ids:
+          type: boolean
+          description: The adapter supports continuity checks using sequential native IDs.
+        complete:
+          type: boolean
+          description: |
+            True only when the entire range is covered by sealed, non-partial
+            windows with source metadata and consecutive IDs within and
+            across adjacent windows. Opaque IDs cannot establish this.
+        verified_ranges:
+          type: array
+          description: Spans that meet the metadata and ID continuity checks.
+          items: {$ref: '#/components/schemas/CoverageRange'}
+        verified_from_ms:
+          $ref: '#/components/schemas/NullableUInt'
+          description: Inclusive start of the longest verified span, or null if none.
+        verified_to_ms:
+          $ref: '#/components/schemas/NullableUInt'
+          description: Exclusive end of the longest verified span, or null if none.
+        missing_ranges:
+          type: array
+          description: Intervals with no sealed window, including open or expired windows.
+          items: {$ref: '#/components/schemas/CoverageRange'}
+        uncertain_ranges:
+          type: array
+          description: Sealed spans that cannot be verified, including streams with opaque IDs.
+          items: {$ref: '#/components/schemas/CoverageRange'}
+        recoverable_ranges:
+          type: array
+          description: Candidates with a detected gap or pending check and adapter recovery support. Success depends on available history.
+          items: {$ref: '#/components/schemas/CoverageRange'}
+        unrecoverable_ranges:
+          type: array
+          description: Unrecoverable reconciliations and expired ID ranges.
+          items: {$ref: '#/components/schemas/CoverageRange'}
+        expired_ranges:
+          type: array
+          description: Binance USD-M individual trade gaps known to predate the public tail. A subset of unrecoverable_ranges. Expiry alone does not keep a window pending.
+          items: {$ref: '#/components/schemas/CoverageRange'}
+        pending_recovery:
+          type: boolean
+          description: True if there are recovery candidates. Inspect the subscription's recovery state for actual worker activity.
+        note: {type: string}
+    RecentFallback:
+      $ref: '#/components/schemas/HistoryJobRequest'
+      required: [source, to_ms, priority, conversion]
+      properties:
+        feed: {enum: [trades, agg_trades]}
+        source: {const: recent}
+        priority: {const: normal}
+        conversion: {const: sequential}
     TradeBootstrap:
       type: object
-      required: [coverage, live_path, open_path, snapshots_path, archive_supported, recent_supported, history, note]
+      required: [coverage, overlap_ms, history_ranges, live_path, open_path, snapshots_path, archive_supported, recent_supported, recent_limits, history, recent_fallback, recent_fallbacks, merge_strategy, deferred_archive_ranges, note]
       description: |
         Append each returned path to /api/v1 on the configured service. Support
         flags describe source capabilities for this subscription. They
@@ -2280,16 +3965,53 @@ components:
         coverage: {$ref: '#/components/schemas/TradeCoverage'}
         live_path: {type: string, description: Live event stream.}
         open_path: {type: string, description: Provisional rows in the current window.}
-        snapshots_path: {type: string, description: Manifest selected using time_basis=source_ms.}
+        snapshots_path: {type: string, description: Manifest selected with time_basis=source_ms and pinned to coverage.manifest_version. Refresh the plan on HTTP 409.}
+        overlap_ms:
+          type: integer
+          const: 5000
+          description: Minimum overlap at joins before clipping to the requested range. Delivery delays can exceed this margin.
+        history_ranges:
+          type: array
+          description: Candidate trade_ms intervals derived from missing and suspect receipt windows with adjacent source times and overlap. Deduplicate fills after downloading.
+          items: {$ref: '#/components/schemas/CoverageRange'}
+        merge_strategy:
+          type: object
+          properties:
+            archive: {$ref: '#/components/schemas/MergeStrategy'}
+            recent: {$ref: '#/components/schemas/MergeStrategy'}
+        deferred_archive_ranges:
+          type: array
+          description: Source intervals that still require an unpublished adjacent file. Check recent coverage or refresh the plan later.
+          items: {$ref: '#/components/schemas/CoverageRange'}
         archive_supported: {type: boolean}
         recent_supported: {type: boolean}
+        recent_limits:
+          description: Request planning limits, or null when recent history is unsupported.
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/RecentLimits'
+        recent_fallbacks:
+          type: array
+          description: |
+            Candidate jobs in chronological order, split by archive period
+            and recent request span. Submit only the requests for unavailable
+            archives. An empty array means no candidate within the horizon.
+          items: {$ref: '#/components/schemas/RecentFallback'}
+        recent_fallback:
+          description: |
+            Single alternative for existing clients. It covers the last
+            eligible span, clipped to the latest 24 hours where possible.
+            It can overlap recent_fallbacks. Null when no candidate exists.
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/RecentFallback'
         history:
           type: array
           description: |
             Candidate createHistoryJob bodies for missing or suspect spans.
-            A recent trade request comes first when available, uses normal
-            priority and covers at most the last 24 hours. Closed archive
-            periods follow at low priority and can overlap sealed data. Some
+            Recent trade requests come first at normal priority, split
+            according to recent_limits. Closed archive periods follow at
+            low priority and can overlap sealed data. Some
             spans may have no candidate. An empty list cannot prove completeness.
           items:
             $ref: '#/components/schemas/HistoryJobRequest'
@@ -2305,6 +4027,30 @@ components:
             then: {properties: {priority: {const: low}}}
             else: {properties: {priority: {const: normal}}}
         note: {type: string}
+    TradeReplayEvent:
+      type: object
+      description: One NDJSON line from streamSealedTrades. Only checkpoints commit staged records.
+      oneOf:
+        - required: [type, window_start_ms, provisional, data]
+          properties:
+            type: {const: record}
+            window_start_ms: {$ref: '#/components/schemas/UInt'}
+            provisional: {const: true}
+            data:
+              $ref: '#/components/schemas/Trade'
+              properties:
+                id: {$ref: '#/components/schemas/UInt'}
+        - required: [type, window_start_ms, next_after_id, rows]
+          properties:
+            type: {const: checkpoint}
+            window_start_ms: {$ref: '#/components/schemas/UInt'}
+            next_after_id: {$ref: '#/components/schemas/UInt', description: Last verified ID selected in this window.}
+            rows: {$ref: '#/components/schemas/UInt', minimum: 1, description: Selected rows in this window only.}
+        - required: [type, next_after_id, rows]
+          properties:
+            type: {const: complete}
+            next_after_id: {$ref: '#/components/schemas/UInt', description: Final verified ID or after_id for an empty response.}
+            rows: {$ref: '#/components/schemas/UInt', description: Total number of records in this response.}
     TradeReplay:
       type: object
       required: [records, next_after_id, has_more]
@@ -2332,12 +4078,43 @@ components:
     RowSchemaVersion:
       type: integer
       enum: [1, 2]
-      description: Version 1 covers trades and agg_trades. Version 2 covers order_book, order_book_l2, book_ticker, liquidations, open_interest and mark_price.
+      description: Version 1 covers trades and agg_trades. Version 2 covers order_book, order_book_l2, book_ticker, liquidations, open_interest, mark_price and kline.
+    ManifestVersion:
+      type: string
+      pattern: '^[a-f0-9]{32}$'
+      description: Opaque per-stream version of the complete manifest. Use across pages for a consistent list.
+    WindowSummary:
+      type: object
+      description: |
+        Totals for all whole windows selected by time_basis, from_ms and to_ms.
+        Order, page size and cursor leave these values unchanged. For an empty
+        selection the timestamps are null and all counts are zero. Interpret
+        book freshness counts only for book feeds.
+      required: [first_start_ms, last_end_ms, source_min_ms, rows, bytes, gaps, recovered, pending_checks, partial_windows, unknown_source_windows, stale_book_windows, unknown_book_windows]
+      properties:
+        first_start_ms: {$ref: '#/components/schemas/NullableUInt', description: Start of the earliest matching receipt window in UTC milliseconds.}
+        last_end_ms: {$ref: '#/components/schemas/NullableUInt', description: Exclusive end of the latest matching receipt window in UTC milliseconds.}
+        source_min_ms: {$ref: '#/components/schemas/NullableUInt', description: Earliest known source timestamp in UTC milliseconds or null when unavailable.}
+        rows: {$ref: '#/components/schemas/UInt', description: Total records in matching files.}
+        bytes: {$ref: '#/components/schemas/UInt', description: Sum of compressed file lengths.}
+        gaps: {$ref: '#/components/schemas/GapCount'}
+        recovered: {$ref: '#/components/schemas/RecoveredCount'}
+        pending_checks: {$ref: '#/components/schemas/UInt', description: Outstanding reconnect checks.}
+        partial_windows: {$ref: '#/components/schemas/UInt', description: Windows marked partial.}
+        unknown_source_windows: {$ref: '#/components/schemas/UInt', description: Windows with incomplete or missing source timestamp coverage.}
+        stale_book_windows: {$ref: '#/components/schemas/UInt', description: Windows with stale or idle periods.}
+        unknown_book_windows: {$ref: '#/components/schemas/UInt', description: Windows without book freshness metadata.}
     Manifest:
       type: object
-      required: [schema_version, format, time_basis, selection_basis, snapshots]
+      required: [manifest_version, schema_version, format, time_basis, selection_basis, snapshots, total_count]
       properties:
+        total_count: {$ref: '#/components/schemas/UInt', description: Number of matching windows before applying after_start_ms or limit.}
+        summary: {$ref: '#/components/schemas/WindowSummary', description: Included when summary=true.}
+        manifest_version: {$ref: '#/components/schemas/ManifestVersion'}
         schema_version: {$ref: '#/components/schemas/RowSchemaVersion'}
+        next_after_start_ms:
+          $ref: '#/components/schemas/UInt'
+          description: Last returned receipt start_ms. Pass as after_start_ms with the same order and filters to continue. Omitted on the final page.
         format: {type: string, const: ndjson.gz}
         time_basis:
           type: string
@@ -2347,7 +4124,7 @@ components:
           type: string
           enum: [received_ms, source_ms]
           description: Time basis used to select whole files. Storage boundaries always follow receipt time.
-        snapshots: {type: array, items: {$ref: '#/components/schemas/Snapshot'}}
+        snapshots: {type: array, maxItems: 10000, items: {$ref: '#/components/schemas/Snapshot'}}
       if:
         properties:
           schema_version: {const: 1}
@@ -2365,6 +4142,30 @@ components:
               properties:
                 gaps: {const: 0}
                 recovered: {const: 0}
+    BookFreshness:
+      type: object
+      required: [observed_from_ms, source_limit_ms, idle_limit_ms, stale_ms, idle_ms, intervals, truncated]
+      description: |
+        Receipt-time assessment from the first observation to the end of
+        a book window. The two durations do not overlap. The time before the
+        first receipt is unassessed. Absent on legacy windows without a report.
+      properties:
+        observed_from_ms: {$ref: '#/components/schemas/UInt'}
+        source_limit_ms: {$ref: '#/components/schemas/UInt'}
+        idle_limit_ms: {$ref: '#/components/schemas/UInt'}
+        stale_ms: {$ref: '#/components/schemas/UInt'}
+        idle_ms: {$ref: '#/components/schemas/UInt'}
+        truncated: {type: boolean, description: Additional intervals were omitted. Totals include them.}
+        intervals:
+          type: array
+          maxItems: 32
+          items:
+            type: object
+            required: [from_ms, to_ms, reason]
+            properties:
+              from_ms: {$ref: '#/components/schemas/UInt', description: Inclusive UTC millisecond.}
+              to_ms: {$ref: '#/components/schemas/UInt', description: Exclusive UTC millisecond.}
+              reason: {type: string, enum: [idle, stale_source]}
     Snapshot:
       type: object
       description: A closed receipt window. Legacy entries can omit the digest and source-time metadata.
@@ -2380,8 +4181,9 @@ components:
           description: |
             Opaque version of this window's archive and coverage metadata.
             Compare for equality within one stream and start_ms. The value
-            can change while sha256 stays the same. Use sha256 for gzip
-            integrity and If-Match requests.
+            can change while sha256 stays the same. Use the quoted revision
+            for preview If-Match. Use sha256 for gzip verification and the
+            single-file download If-Match header.
         sha256:
           type: string
           pattern: '^[0-9a-f]{64}$'
@@ -2392,6 +4194,7 @@ components:
         source_min_ms:
           $ref: '#/components/schemas/UInt'
           description: Earliest known trade_ms or source_ms, inclusive. Absent when none are known.
+        book_freshness: {$ref: '#/components/schemas/BookFreshness'}
         source_max_ms:
           $ref: '#/components/schemas/UInt'
           description: Latest known trade_ms or source_ms, inclusive. Bounds cannot establish continuity.
@@ -2471,8 +4274,8 @@ components:
             window opens a receipt window. checkpoint refreshes a running book.
         gap:
           type: boolean
-          default: false
-          description: True on resync and reset. The missing changes before this snapshot are unknown.
+          const: true
+          description: Present on resync and reset only. The missing changes before this snapshot are unknown.
       if:
         properties:
           kind: {const: snapshot}
@@ -2490,11 +4293,74 @@ components:
             gap: {const: true}
         else:
           properties:
-            gap: {const: false}
+            gap: false
       else:
         properties:
+          book_mode: false
           reason: false
-          gap: {const: false}
+          gap: false
+    Kline:
+      type: object
+      description: |
+        Native OHLCV candle shared by live records, recorded windows and
+        exchange History. The subscription or export identifies the venue,
+        market and symbol. Within that scope, use interval and open_ms as
+        the key. UTC timestamps are in Unix milliseconds. The service sets
+        id and source_ms to open_ms and computes the inclusive close_ms as
+        open_ms plus the candle duration in milliseconds minus one.
+        Live observations replace the current cumulative values. Summing
+        successive updates to the same candle would double-count volume.
+        A daily recording groups updates by received_ms, so it can contain
+        final values for candles opened on earlier UTC dates.
+      required: [feed, id, source_ms, event_ms, received_ms, interval, open_ms, close_ms, open, high, low, close, volume, volume_unit, closed]
+      properties:
+        feed: {const: kline}
+        id: {$ref: '#/components/schemas/UInt', description: Same value as open_ms.}
+        source_ms: {$ref: '#/components/schemas/UInt', description: Candle opening used for exchange-time selection.}
+        event_ms: {type: 'null', description: These REST observations carry no separate publication timestamp.}
+        received_ms: {$ref: '#/components/schemas/UInt', description: Local time when the recorder or History worker received the page.}
+        interval: {$ref: '#/components/schemas/KlineInterval'}
+        open_ms: {$ref: '#/components/schemas/UInt', description: First millisecond of the UTC-aligned candle.}
+        close_ms: {$ref: '#/components/schemas/UInt', description: Last millisecond in the interval, including for a forming candle.}
+        open: {$ref: '#/components/schemas/Decimal'}
+        high: {$ref: '#/components/schemas/Decimal'}
+        low: {$ref: '#/components/schemas/Decimal'}
+        close: {$ref: '#/components/schemas/Decimal', description: Latest price while forming and final price after closure.}
+        volume: {$ref: '#/components/schemas/Decimal', description: Accumulated volume in volume_unit.}
+        volume_unit: {$ref: '#/components/schemas/QuantityUnit', enum: [base, contracts, quote]}
+        quote_volume: {$ref: '#/components/schemas/Decimal', description: Accumulated turnover in quote currency when supplied.}
+        trade_count: {$ref: '#/components/schemas/UInt', description: Cumulative number of trades when supplied.}
+        closed:
+          type: boolean
+          description: |
+            False for a forming candle. Closure requires an elapsed interval.
+            An explicit pending signal from the venue prevents finalization.
+            Live and History share the same checks. Without a finality flag,
+            an early close needs two matching post-close samples at least two
+            seconds apart. The confirming request must begin at least six
+            seconds after close. A first read at least 15 seconds after close
+            can stand alone. History rechecks affected openings within each
+            page up to four times. If any remains provisional, retry the failed job or
+            repeat the direct request after HTTP 503. Missing openings stay empty.
+            A sealed recorder window can contain both states.
+      examples:
+        - feed: kline
+          id: 1797622560000
+          source_ms: 1797622560000
+          event_ms: null
+          received_ms: 1797795386979
+          interval: 1m
+          open_ms: 1797622560000
+          close_ms: 1797622619999
+          open: '57.7700'
+          high: '57.7900'
+          low: '57.7600'
+          close: '57.7900'
+          volume: '16033.60'
+          volume_unit: base
+          quote_volume: '926367.284800'
+          trade_count: 1175
+          closed: true
     MarketRecord:
       type: object
       description: |
@@ -2503,7 +4369,7 @@ components:
         Repeated prices, timestamps or IDs can represent distinct observations.
       required: [feed, id, source_ms, event_ms, received_ms]
       properties:
-        feed: {type: string, enum: [order_book, order_book_l2, book_ticker, liquidations, open_interest, mark_price]}
+        feed: {type: string, enum: [order_book, order_book_l2, book_ticker, liquidations, open_interest, mark_price, kline]}
         id: {$ref: '#/components/schemas/NullableId'}
         source_ms:
           $ref: '#/components/schemas/NullableUInt'
@@ -2515,6 +4381,7 @@ components:
           $ref: '#/components/schemas/UInt'
           description: Local receipt time for live data or retrieval time for exchange history.
       oneOf:
+        - {$ref: '#/components/schemas/Kline'}
         - type: object
           description: Independent snapshot with up to 200 levels per side. Live subscriptions default to five. Historical depth depends on the source file.
           required: [bids, asks, quantity_unit]
@@ -2604,8 +4471,12 @@ components:
         source_ms to filter the observation to [from_ms, to_ms). The feed
         determines which MarketRecord fields are present. Replay L2 in
         file order, including checkpoints at source file boundaries.
+        Each historical Kline is closed. Its source_ms equals open_ms.
+        Consecutive rows can be separated by missing intervals.
       allOf:
         - {$ref: '#/components/schemas/MarketRecord'}
+        - if: {properties: {feed: {const: kline}}}
+          then: {properties: {closed: {const: true}}}
         - type: object
           properties:
             source_ms: {$ref: '#/components/schemas/HistoryTimestamp'}
@@ -2635,12 +4506,17 @@ components:
           oneOf:
             - properties: {first_id: {type: 'null'}, last_id: {type: 'null'}}
             - properties: {first_id: {type: integer}, last_id: {type: integer}}
+    PositiveTradeAmount:
+      type: string
+      maxLength: 64
+      description: Strictly positive decimal price or quantity. Leading and trailing zeros are allowed.
+      pattern: '^(?:[0-9]*[1-9][0-9]*(?:\.[0-9]+)?|0+\.[0-9]*[1-9][0-9]*)$'
     TradeFields:
       type: object
       required: [price, quantity, buyer_maker, trade_ms, event_ms, received_ms]
       properties:
-        price: {$ref: '#/components/schemas/Decimal'}
-        quantity: {$ref: '#/components/schemas/Decimal'}
+        price: {$ref: '#/components/schemas/PositiveTradeAmount'}
+        quantity: {$ref: '#/components/schemas/PositiveTradeAmount'}
         quantity_unit:
           type: string
           const: contracts

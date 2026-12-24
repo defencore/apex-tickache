@@ -1,13 +1,11 @@
 //! BingX spot and USDT perpetuals. Native REST fills can disagree with
 //! WebSocket fills on quantity (spot) or time (swap), so recovery stays disabled.
 use super::common::{
-    Catalog, Client, Instruments, Pairs, Socket, check_amount, deserialize_ms, epoch_ms, pace,
+    Catalog, Client, Instruments, Pairs, Socket, check_trade_amount, deserialize_ms, epoch_ms, pace,
 };
 use crate::{
     engine::{BookFault, Sink},
-    model::{
-        Exchange, Feed, Market, MarketData, Observation, Subscription, Trade, TradeId, now_ms,
-    },
+    model::{Exchange, Feed, Market, MarketData, Observation, Subscription, Trade, TradeId},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -112,8 +110,8 @@ impl Fill<'_> {
             !self.t.is_empty() && self.t.len() <= 128,
             "Invalid BingX trade ID"
         );
-        check_amount(&self.p)?;
-        check_amount(&self.q)?;
+        check_trade_amount(&self.p)?;
+        check_trade_amount(&self.q)?;
         Ok(Trade {
             id: TradeId::Text(self.t),
             recovered: false,
@@ -347,7 +345,7 @@ pub struct Bingx {
 impl Bingx {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            client: Client::new()?,
+            client: Client::new("bingx")?,
             spot: Catalog::default(),
             swaps: Catalog::default(),
             next_connection: Mutex::new(Instant::now()),
@@ -374,13 +372,7 @@ impl Bingx {
         loop {
             pace(&self.next_interest, Duration::from_secs(1)).await;
             let next = Instant::now() + Duration::from_secs(5);
-            let bytes = self.client.get(&url).await?;
-            let received = Instant::now();
-            let received_ms = now_ms();
-            ensure!(
-                bytes.len() <= 64 << 10,
-                "Oversized BingX open interest response"
-            );
+            let (bytes, received, received_ms) = self.client.sample(&url, sink).await?;
             let row = observation(&Packet::decode(&bytes)?, config, symbol, received_ms)?;
             if first {
                 sink.connected();
@@ -400,6 +392,7 @@ impl Exchange for Bingx {
             Feed::OrderBook,
             Feed::OpenInterest,
             Feed::MarkPrice,
+            Feed::Kline,
         ]
     }
 
@@ -412,6 +405,14 @@ impl Exchange for Bingx {
         (feed == Feed::OpenInterest).then_some(5)
     }
 
+    async fn kline_symbol(&self, config: &Subscription) -> Result<String> {
+        self.catalog(config.market)
+            .await?
+            .get(&config.symbol)
+            .cloned()
+            .context("Inactive BingX symbol")
+    }
+
     async fn pairs(&self, market: Market) -> Result<Vec<String>> {
         Ok(self.catalog(market).await?.keys().cloned().collect())
     }
@@ -421,12 +422,7 @@ impl Exchange for Bingx {
             self.supports(config.market, config.feed),
             "Unsupported BingX feed"
         );
-        let symbol = self
-            .catalog(config.market)
-            .await?
-            .get(&config.symbol)
-            .cloned()
-            .context("Inactive BingX symbol")?;
+        let symbol = self.kline_symbol(config).await?;
         let symbol = symbol.as_str();
         let topic = match config.feed {
             Feed::Trades => format!("{symbol}@trade"),
@@ -455,10 +451,12 @@ impl Exchange for Bingx {
             } else {
                 ack_deadline
             };
-            let (text, received, received_ms) = timeout_at(deadline.into(), socket.receive_gzip())
-                .await
-                .context("BingX subscription or heartbeat timed out")??;
-            match text.as_str() {
+            let (text, received, received_ms, inflated) =
+                timeout_at(deadline.into(), socket.receive_gzip())
+                    .await
+                    .context("BingX subscription or heartbeat timed out")??;
+            sink.compressed_frame(received, inflated);
+            match text {
                 "Ping" => {
                     socket.send("Pong").await?;
                     continue;
@@ -469,7 +467,8 @@ impl Exchange for Bingx {
             let packet = Packet::decode(text.as_bytes())?;
             // Spot heartbeats require the original nonce, swaps send plain Ping.
             if let Some(ping) = packet.ping {
-                socket.send(json!({"pong":ping}).to_string()).await?;
+                let reply = json!({"pong":ping}).to_string();
+                socket.send(reply).await?;
                 continue;
             }
             if packet.data.is_some() {
@@ -527,10 +526,11 @@ async fn live_bingx_spot_depth_continuity() -> Result<()> {
     let mut sequence = None;
     let mut updates = 0;
     loop {
-        let (text, _, received_ms) = timeout_at(deadline, socket.receive_gzip()).await??;
+        let (text, _, received_ms, _) = timeout_at(deadline, socket.receive_gzip()).await??;
         let packet = Packet::decode(text.as_bytes())?;
         if let Some(ping) = packet.ping {
-            socket.send(json!({"pong":ping}).to_string()).await?;
+            let reply = json!({"pong":ping}).to_string();
+            socket.send(reply).await?;
             continue;
         }
         if packet.data.is_none() {
@@ -550,4 +550,56 @@ async fn live_bingx_spot_depth_continuity() -> Result<()> {
             return Ok(());
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn recent_trades_use_the_same_cached_instrument_as_live() -> Result<()> {
+    use super::{common::PublicPages, history_trades::direct_symbol};
+    let adapter = Bingx::new()?;
+    let schemas: serde_json::Value = serde_json::from_str(include_str!("../../web/schemas.json"))?;
+    for (market, key, catalog) in [
+        (Market::Spot, "spot.trades", &adapter.spot),
+        (Market::Futures, "futures.trades", &adapter.swaps),
+    ] {
+        let example = &schemas["bingx"][key]["example"];
+        let frame: serde_json::Value = serde_json::from_str(example["original"].as_str().unwrap())?;
+        let native = frame["dataType"]
+            .as_str()
+            .unwrap()
+            .strip_suffix("@trade")
+            .unwrap();
+        let (base, quote) = native.rsplit_once('-').unwrap();
+        let mut pairs = Pairs::default();
+        pairs.add(base, quote, native);
+        catalog.load(async { Ok(pairs.finish()) }).await?;
+        let received = example["received_ms"].as_u64().unwrap();
+        let q: crate::exchange::archives::Request = serde_json::from_value(serde_json::json!({
+            "exchange": "bingx", "market": market, "symbol": example["symbol"],
+            "feed": "trades", "source": "recent", "from_ms": received - 60_000,
+            "to_ms": received
+        }))?;
+        let plan = q.plan(received)?;
+        let mut cfg = Subscription {
+            exchange: plan.request.exchange,
+            market: plan.request.market,
+            symbol: plan.request.symbol,
+            feed: Feed::Trades,
+            depth: None,
+            update_ms: None,
+            kline_interval: None,
+            interval_minutes: 1,
+            retention_hours: 1,
+        };
+        let mut pages = PublicPages::new(None);
+        assert_eq!(direct_symbol(&adapter, &cfg, &mut pages).await?, native);
+        // An inactive symbol cannot be guessed from a recognizable quote.
+        cfg.symbol = schemas["bingx"]["spot.kline"]["example"]["symbol"]
+            .as_str()
+            .unwrap()
+            .into();
+        assert_ne!(cfg.symbol, example["symbol"].as_str().unwrap());
+        assert!(direct_symbol(&adapter, &cfg, &mut pages).await.is_err());
+    }
+    Ok(())
 }

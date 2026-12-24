@@ -3,7 +3,7 @@
 mod observations;
 
 use super::common::{
-    Catalog, Client, Instruments, Pairs, Socket, check_amount, decimal, epoch_ms, pace,
+    Catalog, Client, Instruments, Pairs, Socket, check_trade_amount, decimal, epoch_ms, pace,
 };
 use super::ticker::{Channels, Output, SocketStream};
 use crate::{
@@ -120,8 +120,8 @@ impl Fill<'_> {
                 signed_size(self.size.context("Missing Gate contract size")?)
             }
         };
-        check_amount(&quantity)?;
-        check_amount(&self.price)?;
+        check_trade_amount(&quantity)?;
+        check_trade_amount(&self.price)?;
         Ok(Trade {
             id: TradeId::Text(id.into()),
             recovered: event_ms.is_none(),
@@ -177,7 +177,7 @@ impl Gate {
 
     pub fn new() -> Result<Self> {
         Ok(Self {
-            client: Client::new()?,
+            client: Client::new("gate")?,
             spot: Catalog::default(),
             futures: Catalog::default(),
             next_request: Mutex::new(Instant::now()),
@@ -185,10 +185,10 @@ impl Gate {
         })
     }
 
-    async fn get(&self, path: &str) -> Result<Vec<u8>> {
+    async fn get(&self, path: &str) -> Result<super::common::TimedBody> {
         pace(&self.next_request, Duration::from_millis(125)).await;
         self.client
-            .get_with_header(&format!("{API}/{path}"), DECIMAL, "1")
+            .get_header_timed(&format!("{API}/{path}"), DECIMAL, "1", 256 << 10, None)
             .await
     }
 
@@ -279,7 +279,12 @@ impl Exchange for Gate {
             Feed::Liquidations,
             Feed::OpenInterest,
             Feed::MarkPrice,
+            Feed::Kline,
         ]
+    }
+
+    async fn kline_symbol(&self, config: &Subscription) -> Result<String> {
+        self.pair(config).await
     }
 
     async fn pairs(&self, market: Market) -> Result<Vec<String>> {
@@ -294,7 +299,38 @@ impl Exchange for Gate {
         }
     }
 
+    async fn history_with_anchor(
+        &self,
+        config: &Subscription,
+        cursor: &TradeId,
+    ) -> Result<Vec<Trade>> {
+        self.history_page(config, Some(cursor)).await
+    }
+
     async fn history(&self, config: &Subscription, before: Option<&TradeId>) -> Result<Vec<Trade>> {
+        let mut rows = self.history_page(config, before).await?;
+        if let Some(cursor) = before {
+            ensure!(
+                rows.first().is_some_and(|r| &r.id == cursor),
+                "Gate history does not cover the requested cursor"
+            );
+            rows.remove(0);
+        }
+        Ok(rows)
+    }
+
+    async fn stream(&self, config: &Subscription, sink: &mut Sink) -> Result<()> {
+        let pair = self.pair(config).await?;
+        self.channels.stream::<Self>(config, pair, sink).await
+    }
+}
+
+impl Gate {
+    async fn history_page(
+        &self,
+        config: &Subscription,
+        before: Option<&TradeId>,
+    ) -> Result<Vec<Trade>> {
         ensure!(
             config.feed == Feed::Trades,
             "Gate history requires a trade stream"
@@ -317,11 +353,10 @@ impl Exchange for Gate {
             Some(_) => bail!("Invalid Gate trade ID"),
             None => format!("{route}={pair}&limit=100"),
         };
-        let body = self
+        let (body, _, received) = self
             .get(&path)
             .await
             .context("Fetching Gate trade history")?;
-        let received = now_ms();
         let fills: Vec<Fill<'_>> = serde_json::from_slice(&body)?;
         ensure!(fills.len() <= 101, "Oversized Gate history page");
         let mut previous = None;
@@ -334,25 +369,10 @@ impl Exchange for Gate {
                     id < last_id && row.trade_ms <= last_ms,
                     "Unordered Gate trade history"
                 );
-            } else if let Some(cursor) = before {
-                ensure!(
-                    &row.id == cursor,
-                    "Gate history does not cover the requested cursor"
-                );
-                continue;
             }
             rows.push(row);
         }
-        ensure!(
-            before.is_none() || previous.is_some(),
-            "Gate history cursor unavailable"
-        );
         Ok(rows)
-    }
-
-    async fn stream(&self, config: &Subscription, sink: &mut Sink) -> Result<()> {
-        let pair = self.pair(config).await?;
-        self.channels.stream::<Self>(config, pair, sink).await
     }
 }
 
@@ -577,6 +597,7 @@ async fn live_gate_history_cursor() -> Result<()> {
             market,
             symbol: "SOLUSDT".into(),
             feed: Feed::Trades,
+            kline_interval: None,
             interval_minutes: 15,
             retention_hours: 48,
             depth: None,
@@ -585,6 +606,8 @@ async fn live_gate_history_cursor() -> Result<()> {
         let recent = gate.history(&cfg, None).await?;
         ensure!(recent.len() >= 2, "Insufficient live Gate history");
         let older = gate.history(&cfg, Some(&recent[0].id)).await?;
+        let anchored = gate.history_with_anchor(&cfg, &recent[0].id).await?;
+        assert_eq!(anchored[0].key(), recent[0].key());
         assert!((recent.len() - 1..=100).contains(&older.len()));
         for (expected, trade) in recent[1..].iter().zip(older) {
             assert_eq!(expected.key(), trade.key());

@@ -1,149 +1,100 @@
-# Recorder performance on real market data
+# Measuring recorder performance
 
-These checks used real public feeds on Apple silicon running macOS. Use a [24–72 hour soak](soak.md) on the deployment host to set capacity limits.
+Start with a short capacity test on the target machine. Measure local admission, live delivery and publication separately. A fast aggregate p99.9 can hide a slow individual stream. Check sample counts, freshness, gaps and reconnects before comparing resource use.
 
-## History exports during live recording
-
-On 2026-12-20 UTC an isolated release build recorded Binance USD-M SOLUSDT aggregate trades while preparing two low-priority [sequential exports](../README.md#queue-historical-exports) of Binance Spot BTCUSDT aggregate trades. The recorder used compact snapshots, indexed gzip and a separate archive worker process. The first result remained available when the second job started. Times run from submission until the job reached `ready` and exclude downloading the result to the client.
-
-| UTC dates in May 2025 | Rows | Network input | Reused gzip output | Time to ready | Peak sampled RSS |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| May 5–6 | 1,611,053 | 24,062,857 B | 0 B | 20.58 s | 29.98 MiB |
-| May 5–7 | 2,483,264 | 13,044,544 B | 36,276,491 B | 12.31 s | 30.84 MiB |
-
-The second job copied two complete gzip members and fetched only May 7. Both downloads had contiguous aggregate IDs and underlying fill ranges. The overlapping rows matched after excluding retrieval time. Verify a repeat run with `reused_periods`, `reused_bytes` and `downloaded_bytes` on the job. Input and output use different formats, so their byte counts are not interchangeable.
-
-RSS sums the recorder and worker samples taken roughly every 200 ms. It can double-count shared pages or miss brief peaks. The live stream had 106 arrivals by the second completion, zero reported ID gaps and a local p99.9 of 0.113 ms. With this few arrivals that percentile is the maximum observation. The run tests reuse under light live load and cannot establish a sustained VPS latency bound.
-
-In a separate [History matrix test](../src/api/tests/history_matrix.rs), all 85 public source options returned usable data for the sampled symbols and dates. The test checked 25,420 rows across ten exchanges, including L2 replay, time bounds and schema round trips. Counts can change as recent API pages move. The [source matrix](history-coverage.drawio.png) describes integrated feeds. Always check availability for the desired pair and interval.
-
-## 32 streams across ten exchanges
-
-This earlier live recording test ran on 2026-12-19 UTC without concurrent History conversion.
-
-**Local p99.9 was 0.555 ms overall and at most 0.940 ms per stream** during the two-writer run. Both were below the 2 ms target for this workload. The timer starts when the recorder has a complete message or REST body and ends when a decoded row enters the writer queue. This measurement excludes exchange delivery, disk sync and publication.
-
-The recorder ran for 130 seconds after readiness with two shared writer threads, adaptive batches, indexed gzip (ATJ3) and one-minute UTC windows. Four live readers stayed connected while four download workers verified the closed windows at the end.
-
-| Check | Observed result |
-| --- | --- |
-| Intake | 85,913 records including startup, 84,058 after readiness |
-| Highest stream p99.9 | 0.940 ms on OKX Futures BTCUSDT `order_book` across 1,143 samples |
-| Busiest queue by occupancy | 1,116 of 2,048 slots on Binance Futures BTCUSDT `book_ticker` |
-| Recorder resources | 43.56 MiB peak sampled RSS. CPU averaged 3.48% and peaked at 5.89% of one logical core |
-| Readiness and live readers | 65 of 65 polls ready. Four readers received 57,979 records with zero interruptions |
-| Publication | Up to 525 ms from the UTC boundary to durable publication |
-| Download and verification | 64 archives containing 71,891 rows in 47.02 ms over loopback |
-| Continuity | Zero reported gaps, late rows, reconnects, Binance trade ID breaks, L2 sequence gaps or checksum errors |
-
-The first window of each stream was marked partial because recording began mid-minute. The next 32 windows covered a full minute each. The download total excludes rows in open windows. The live total covers only the four subscriptions with readers.
-
-The 32 full windows from the same minute contained 1,644,228 compressed bytes. Extrapolating that one minute to 48 hours gives about 4.41 GiB of gzip data, above the default 4 GiB logical limit. This illustrates sensitivity to the workload. Different intervals, traffic and book depth change the result. New capacity reports include the final [storage forecast](../README.md#estimate-cache-size) at the test subscriptions’ actual retention settings.
-
-### Observed 32-stream runs
-
-All runs used compact snapshots and a five-second sync target. Build `7440dab` used adaptive batches. The market workload, number of UTC boundaries and other activity on the Mac varied between runs. These results cannot isolate the effect of the writer pool or codec.
-
-| Metric | Baseline Zstd | Zstd | Indexed gzip | Indexed gzip with pool |
-| --- | ---: | ---: | ---: | ---: |
-| Build | `00e46a4` | `7440dab` | `7440dab` | `7440dab` |
-| Writers | Dedicated | Dedicated | Dedicated | Pool of 2 |
-| Time after readiness | 78 s | 78 s | 78 s | 130 s |
-| Received records | 28,594 | 49,611 | 55,567 | 85,913 |
-| Overall p99.9 | 0.554 ms | 0.386 ms | 0.476 ms | 0.555 ms |
-| Highest stream p99.9 | 1.893 ms | **8.703 ms** | 1.026 ms | 0.940 ms |
-| Peak sampled RSS | 51.97 MiB | 46.98 MiB | 47.44 MiB | 43.56 MiB |
-| Max publication lag | 226 ms | 631 ms | 559 ms | 525 ms |
-| Readiness polls passed | 39/39 | 39/39 | 39/39 | 65/65 |
-| Verified archives | 64 | 64 | 32 | 64 |
-
-**Check each stream even when readiness passes.** All four runs reported zero reconnects, late records, detected ID discontinuities and L2 sequence gaps. Four streams in the `7440dab` Zstd run exceeded 2 ms. Each had fewer than 1,000 samples, where nearest-rank p99.9 equals the largest sample. In the two-writer run, 15 of 32 streams also had fewer than 1,000 samples.
+Use the same release build, subscription mix, delivery mode and storage settings when comparing runs. Vary one setting at a time. Exchange traffic changes between runs. Repeat measurements across multiple UTC window boundaries, then use the [soak procedure](soak.md) to test sustained operation.
 
 ## Test a release build
 
-[capacity.py](../deploy/capacity.py) starts a temporary loopback recorder, waits for every subscription to become ready, then opens four Binance live readers. The default measurement period is 78 seconds. Four workers download the sealed windows while recording continues. Each download is checked for length, SHA-256, gzip decoding and row count. The script checks initial L2 checkpoints and consecutive Binance trade IDs across files. It exits with an error for failed readiness polls or detected coverage issues. Check the report separately for reconnects, sequence gaps, publication delays and individual latency targets.
+[capacity.py](../deploy/capacity.py) starts a temporary loopback recorder, waits for every subscription to become ready, then opens four Binance live readers. The default measurement period is 78 seconds. Four workers download the sealed windows while recording continues. Each download is checked for length, SHA-256, gzip decoding and row count. The script reconstructs every L2 window from its opening checkpoint, applies all deltas and resets with exact decimal prices, and compares the visible best prices and quantities after each event. It also checks consecutive Binance trade IDs across files. It exits with an error for failed readiness polls or detected coverage issues. Check the report separately for reconnects, sequence gaps, publication delays and individual latency targets.
 
-The process uses public exchange connections and shares any IP rate limits with other applications. Its working directory, credentials and captures are temporary. Each run requires a new report filename. Reports contain measurements and snapshot metadata. Keep them private. A recorder already running on port 8787 is left alone.
+The run pins the active subscription IDs and fails if they change. See `expected_stream_ids`, `workload_changed_polls` and `first_workload_change` for details. With `--strict`, inspect [integrity_issues](soak.md#stream-integrity) for coverage and verification failures. For book streams, strict mode also checks [sealed freshness intervals](soak.md#measure-the-local-consumer). A delayed update or a long silence can fail this check even when a subsequent poll shows a healthy stream.
+
+Use `--mixed-reads` to overlap capture with repeated checked downloads, small warm-start replay requests and conversion of a real Binance open-interest archive at most once per minute. The report records completed operations under `mixed_reads`. This adds client CPU and network use. Compare equivalent runs. The default per-stream check uses rolling one-minute readings at each poll. `--receive-window total` checks the cumulative history at each poll. A stream below the minimum sample count remains unqualified. Use `--strict` without an insufficient-sample override for an acceptance run.
+
+Subscription setup stops on the first catalog failure by default. For a connectivity check, `--discovery-retries 3` retries only subscriptions that received HTTP 502 during startup. It waits 5, 10 and 20 seconds between attempts. Successful subscriptions stay on the same recorder. The report counts extra subscription attempts by exchange and market under `discovery_retries`. Catalog caching can combine several attempts into one upstream request. No retries are added during the measured interval. All readiness and latency requirements still apply.
+
+The process uses public exchange connections and shares any IP rate limits with other applications. Its working directory, credentials and captures are temporary. Each run requires a new report filename. Reports contain measurements and snapshot metadata. Keep them private. The test leaves other running recorders untouched.
+
+Pass `--queue-bytes` to exercise a specific shared writer budget. Check `writer_queue.waits` for admissions that had to wait for bytes. Each timeline sample includes queue usage. The per-stream `timing` object separates preparation, admission, time in the FIFO and storage append. It also reports receipt through append, publication to the live buffer and the age of the oldest timed receipt at sync. A reader lag reset fails the run. The script warns when all sealed windows are partial or any stream has local receive p99.9 at or above 2 ms. By default a latency warning alone leaves the exit status unchanged. Use `--strict` to fail on eligible per-stream breaches. With `--insufficient warn`, streams below the sample threshold remain unverified.
+
+For a short comparison, allow streams with too few samples to finish with a warning. Inspect their status before accepting the results. The second capacity test requests a strict run while recording and downloading simultaneously. Low-frequency streams can remain below the required sample count. For these streams, review the [freshness and availability checks](soak.md#low-frequency-streams).
 
 ```sh
 cargo build --locked --release
-python3 deploy/capacity.py target/release/apex-tickache target/gzip-pool-32.json \
-  --streams 32 --writers 2 --codec gzip --seconds 130
-python3 deploy/capacity.py target/release/apex-tickache target/zstd-32.json --streams 32 --codec zstd
-python3 deploy/capacity.py target/release/apex-tickache target/gzip-32.json --streams 32 --codec gzip
+python3 deploy/capacity.py target/release/apex-tickache target/gzip-burst-32.json \
+  --streams 32 --writers 2 --codec gzip --seconds 155 --delivery admitted \
+  --queue-bytes 33554432 --live-buffer-events 512 --live-buffer-bytes 262144 \
+  --live-burst-bytes 2097152 --live-target-ms 1000 --strict --insufficient warn
+python3 deploy/capacity.py target/release/apex-tickache target/gzip-mixed-32.json \
+  --streams 32 --writers 2 --codec gzip --seconds 600 --delivery admitted \
+  --queue-bytes 33554432 --live-burst-bytes 2097152 --live-target-ms 1000 \
+  --mixed-reads --receive-window total --strict
 ```
 
-Use `--streams 12` for six exchanges or `--streams 32` for all ten. Use `--writers 2` to try a shared pool. The default is dedicated writers. Set `--batch-bytes 8192` for the previous fixed target or `--batch-bytes 0` for adaptive batching. The script uses compact snapshots and a five-second sync target. Percentiles include startup. CPU and memory samples cover the recorder process only.
+Use `--streams 12` for six exchanges or `--streams 32` for all ten. Use `--writers 2` to try a shared pool. The default is dedicated writers. Set `--batch-bytes 8192` for a fixed 8 KiB target or `--batch-bytes 0` for adaptive batching. The script uses compact snapshots and a five-second sync target. Percentiles include startup. CPU and memory samples cover the recorder process only.
 
-## Processing and download comparisons against 00e46a4
+## Investigate a slow admission
 
-### Binance frame decoding
+Find the stream in `GET /api/v1/status` and inspect `timing.receive_outliers`. The recorder counts each live admission taking at least `threshold_ms` (2 ms) in `rows_total`. It keeps only `worst` and `latest` for the current stream instance. Both are null before the first qualifying admission. The two entries can refer to the same row. They contain timings and no market payload.
 
-A set of 16,959 public BTCUSDT messages was decoded using the previous implementation, the updated implementation and a separate simd-json 0.19 experiment. Times below are the median nanoseconds per message across 17 interleaved optimized runs. They include dropping each typed result, exclude network and writer work, and include copying to mutable input for simd-json. Fields matched the reference decoder.
+Use `received_ms` to correlate a sample with other activity on the host. The five stages below use a monotonic clock and sum to that row's `total_ms`. Each duration is in milliseconds.
 
-| Input | Messages | Previous | Updated | simd-json |
-| --- | ---: | ---: | ---: | ---: |
-| USD-M best quotes | 14,157 | 337.88 | 154.52 | 332.25 |
-| Spot best quotes | 1,363 | 245.97 | 138.52 | 244.77 |
-| Spot trades | 577 | 244.46 | 228.28 | 279.05 |
-| USD-M aggregate trades | 280 | 313.10 | 310.81 | 313.68 |
-| USD-M L2 | 582 | 4,760.76 | 4,247.05 | 4,406.12 |
+| Stage | Where to look |
+| --- | --- |
+| `input_ms` | Frame decoding, shared routing and earlier rows from a batch. Bybit trade frames include the one-based `fill_position` and total `frame_fills`. |
+| `normalize_ms` | Validation, normalization and local book projection. |
+| `admission_ms` | Waiting for a queue slot or for free space in the shared byte budget. |
+| `publish_ms` | Optional provisional delivery to admitted readers and accounting for the encoded buffer. |
+| `enqueue_ms` | Tracking the backlog and handing the row to the writer queue. |
 
-The recorder reuses validated UTF-8 from socket reads and borrows fields where ownership allows it. Only two exact compact quote layouts use the specialized decoder. Other layouts use Serde. The SIMD experiment remains outside the production dependency tree.
+For instrumented frames, two optional fields break down `input_ms` on the same row. Read them as parts of `input_ms` and count that stage once in the total.
 
-### Book prices
+- On shared sockets, `shared_dispatch_ms` covers receipt through routing and handoff to the subscription. This includes queueing and scheduling.
+- On compressed HTX and BingX frames, `inflate_ms` covers receipt through gzip expansion, checksum and UTF-8 validation. The socket reuses the output buffer up to 128 KiB and limits expanded frames to 1 MiB.
+- In either case, `decode_ms` covers the remaining time until the row handler starts, including any earlier rows in that frame. A missing breakdown means the row had no matching frame measurement.
 
-The sorted L2 book can index positive prices using integers with eight fractional digits and up to ten whole digits. Other precision and scale combinations fall back to exact decimal comparisons. The original price and quantity strings are preserved for checksums and public output. The two indexes and scratch buffers can add about 26 KiB for a 1,024-level book.
+Writer processing, disk sync and exchange transport fall outside this interval. One slow row can coexist with a passing p99.9. A rolling percentile can also reflect a different period from the slowest recorded row. Use the [sample floor and integrity checks](soak.md#latency-checks) when deciding whether to accept a workload.
 
-For the same 1,000-level seeds and 650 updates described below, 21 alternating optimized runs at 100 visible levels gave median BTCUSDT times of 6.775 and 5.051 ms. SOLUSDT took 1.530 and 0.875 ms. Both builds produced identical levels and best quotes.
+## Diagnose simultaneous window rotations
 
-### Concurrent downloads
+Read `timing.disk_rotations` on each subscription. Shared writers keep the most recent measured seal in `latest` and the operation with the largest `total_ms` in `worst`. Both objects describe one actual rotation. Dedicated writers skip the blocking pool and report zero samples.
 
-A bulk response holds a 40-byte descriptor per selected window in place of a 216-byte snapshot with additional heap allocations. Reads run off the network runtime in bounded jobs of up to 64 KiB and 16 members. Eight simultaneous transfers are allowed. In 25 alternating runs reading 48 SOLUSDT archives (110,284 bytes), median elapsed time fell from 2.630 to 0.913 ms for one reader and from 7.208 to 3.102 ms for eight readers. The cached-file check excluded HTTP transport. All public bytes matched.
+- Match `end_ms` across streams to find seals at the same UTC boundary. `trigger` distinguishes a row that crossed the boundary from a maintenance timer.
+- `total_ms` covers `permit_ms` spent waiting for a slot, `dispatch_ms` until a blocking thread picked up the request and `work_ms` on that thread. Timings exclude the stream FIFO before submission. Rounding may differ by a few microseconds.
+- `seal_ms` is part of work. A row handoff may also open the next journal. A timer can retire older files. The measured encoding, writing and synchronization times are also included in work and can overlap the seal. A missing measurement is null.
+- `publication_lag_ms` uses wall time from the window boundary through publication. It can include time before submission and excludes work completed after publication. Compare it independently against your download deadline.
+- `borrowed` counts rotations using idle written-reader slots. The individual samples also report a Boolean for that operation. A connected written reader prevents new loans. The runtime retains its eight-thread blocking limit and all durability calls.
 
-## Earlier comparison against f696ea4
-
-### Live admission and publication
-
-A release recorder with dedicated writers ran 12 subscriptions for 78 seconds after all streams became ready. It used one-minute windows, compact snapshots, Zstd, a 5,000 ms journal sync target and the default storage limits. Binance USD-M supplied BTCUSDT, ETHUSDT and SOLUSDT aggregate trades and 100-level L2, plus BTCUSDT best quotes. Five other BTCUSDT books covered Bybit Futures (200), Gate.io Spot (100), HTX Futures (150), KuCoin Spot (500) and MEXC Futures (500).
-
-The process accepted 69,038 records including startup. Local admission p99.9 was 0.176 ms overall and at most 1.005 ms per stream. All 39 readiness polls passed. Peak sampled process memory was 31.91 MiB and peak sampled CPU was 4.38% of one logical core. All 22 closed windows passed digest and row-count checks. The largest publication lag was 294 ms. No reconnects, late rows or sequence gaps were recorded.
-
-Best quotes made up 62,120 rows. A combined socket reader had overflowed during an earlier burst test. Using a dedicated quote socket removed that intermediate queue. Check individual streams as well as totals. With fewer than 1,000 samples, nearest-rank p99.9 is the largest observation. These figures describe one short run and do not establish an exchange delivery or VPS latency guarantee.
-
-### L2 projection
-
-Each Binance USD-M capture started with a 1,000-level REST seed joined to the WebSocket sequence, followed by 650 consecutive depth updates at the 100 ms setting. Both implementations processed the same decoded frames. Every emitted bid, ask and best quote matched, including decimal text and quantities. A separate comparison forced a checkpoint every 79 frames.
-
-Median elapsed time across 11 alternating optimized runs includes the seed and all updates. It excludes transport, JSON decoding, input cloning and storage.
-
-| Instrument | Visible levels per side | Previous, ms | Updated, ms |
-| --- | ---: | ---: | ---: |
-| BTCUSDT | 5 | 22.270 | 6.728 |
-| BTCUSDT | 100 | 23.675 | 7.319 |
-| BTCUSDT | 500 | 25.322 | 8.026 |
-| SOLUSDT | 5 | 22.457 | 1.587 |
-| SOLUSDT | 100 | 22.061 | 1.601 |
-| SOLUSDT | 500 | 22.162 | 1.623 |
-
-Small updates now modify the sorted book in place. The writer receives quantity changes and prices crossing the visible boundary. Dense updates retain a linear merge. SOLUSDT saw fewer insertions and removals during this capture, so its improvement was larger.
-
-### Simultaneous window publication
-
-Twelve independent writers closed one-minute windows together. Each writer replayed the same [667 BTCUSDT aggregate trades](storage-comparison.md) into a Zstd journal and compact snapshot. Each timing covers one writer from the rotation tick to publication, excluding preparation and validation. There were 144 timings per build and scenario. All 576 decompressed downloads matched the original JSON Lines.
-
-| State before rotation | Previous median, ms | Updated median, ms | Previous p95, ms | Updated p95, ms |
-| --- | ---: | ---: | ---: | ---: |
-| Last trade still buffered | 96.928 | 63.230 | 125.171 | 86.930 |
-| Journal already synced | 80.685 | 43.260 | 106.848 | 62.925 |
-
-Repeat the test with a single UTC minute of consecutive Binance Futures aggregate trades. Place the decompressed export in `agg_trades.jsonl` in a private directory. Omit the environment variable for a smaller check with the repository's recorded trades.
+For an isolated local disk comparison, stop other benchmarks first. This command uses temporary stores and a small SOLUSDT sample. It does not start the server or connect to an exchange.
 
 ```sh
-TICKACHE_BENCH_DIR=/path/to/captures cargo test --release --locked \
-  --bin apex-tickache simultaneous_window_seals -- --ignored --nocapture
+TICKACHE_JOURNAL_CODEC=gzip TICKACHE_COMPACT_SNAPSHOTS=1 \
+  cargo test --locked --bin apex-tickache compare_simultaneous_rotations -- --ignored --nocapture --test-threads=1
 ```
 
-### Monitoring overhead
+Eight rounds alternate the order of the two policies to reduce warm-up bias. Each round releases 32 independent stores together on two writer threads. All run the same timer rotation at recording priority and check the compressed archive digest. `borrow=false` protects the written reserve. `borrow=true` permits lending. Compare the maxima of per-operation waits and total times across rounds. This replay isolates scheduling with identical input. More simultaneous writes can increase service time on a saturated disk. It cannot predict production throughput or the service's live receive percentile.
 
-Replaying the same 27,793 BTCUSDT best quotes gave identical quality reports and percentiles. The full 2,048-sample ring and two histograms occupied 84,976–85,488 bytes per active stream, down from 161,104. Histogram pages are allocated as new latency ranges occur. This figure excludes the rest of the process and temporary response buffers. Median report time including both histogram reads fell from 0.03619 to 0.03112 ms. Updating the metrics cost about 22 ns per row, up from 21.2 ns.
+## History exports during live recording
+
+1. Measure live recording with the intended readers and no exports. Record per-stream admission latency, writer backlog, publication lag and free disk space.
+2. Queue a [low-priority sequential export](../README.md#queue-historical-exports) for two complete exchange archive periods. Measure submission to `ready` independently of client download time.
+3. Keep that result available and extend the same request by one complete period. Compare `reused_periods`, `reused_bytes` and `downloaded_bytes`. The first two describe reused output. The last counts network input in the source format.
+4. Verify coverage and compare overlapping records. A new download can have a different retrieval timestamp. Check source times and native trade IDs where available. A continuous sequence alone cannot prove complete time coverage.
+
+A [separate conversion worker](history-limits.md) consumes CPU and memory outside the recorder process. Include its resources when [evaluating a mixed workload](soak.md#include-history-in-a-mixed-workload). Watch temporary disk usage even for short time ranges because an exchange can require a full archive download.
+
+## Restart and replay checks
+
+Run the optional integration checks with access to public exchange endpoints. These tests use temporary recorders. The crash checks interrupt their own processes after a journal sync, restart them and verify published records and digests.
+
+```sh
+cargo test --locked --test service live_kline_restart_at_close -- --ignored --nocapture
+cargo test --locked --test service crash_recovery -- --ignored --nocapture --test-threads=1
+cargo test --locked --bin apex-tickache live_public_page_matrix -- --ignored --nocapture --test-threads=1
+cargo test --locked --bin apex-tickache live_kline_history_matrix -- --ignored --nocapture --test-threads=1
+```
+
+The [History source matrix](history-coverage.drawio.png) lists supported exchange and market combinations. Check availability for your symbols and dates. For the full set of integration tests, see [verification commands](../README.md#run-verification-checks).
+
+When measuring [trade replay](../README.md#cold-and-warm-start), record page size and verification mode. On Unix, `verify=blocks` can reduce repeated I/O for sealed members and growing journals after a full check. Measure the first scan separately from later pages. Compare the decoded records across page sizes and validate the final cursor, coverage and manifest revision.

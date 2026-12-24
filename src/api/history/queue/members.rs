@@ -7,7 +7,81 @@ use crate::{
     model::{Feed, now_ms},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::{Arc, atomic::Ordering::Relaxed};
+
+/// A contiguous block of compressed output, ending at an exclusive offset.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(in crate::api::history) struct DigestBlock {
+    pub(in crate::api::history) end: u64,
+    pub(in crate::api::history) sha256: [u8; 32],
+}
+
+impl DigestBlock {
+    pub(super) fn complete(blocks: &[Self], length: u64) -> bool {
+        let mut offset = 0;
+        for block in blocks {
+            if block.end <= offset {
+                return false;
+            }
+            offset = block.end;
+        }
+        offset == length
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Digests {
+    blocks: Vec<DigestBlock>,
+    pending: Option<DigestBlock>,
+}
+
+impl Digests {
+    fn commit(&mut self, length: u64) {
+        // Only the exact synced boundary is eligible. Saving an older
+        // checkpoint must leave a completed but unwritten member private.
+        if self.pending.is_some_and(|b| b.end == length) {
+            self.blocks.push(self.pending.take().unwrap());
+        }
+    }
+}
+
+// Each encoder owns one independent gzip member. Hash the exact compressed
+// bytes on its blocking thread and publish only the fixed-size result.
+#[derive(Default)]
+pub(in crate::api::history) struct OutputHash {
+    hash: Sha256,
+    bytes: u64,
+}
+
+impl OutputHash {
+    pub(in crate::api::history) fn encode(
+        &mut self,
+        job: &Job,
+        bytes: &[u8],
+        finish: bool,
+        cpu: &mut super::CpuBudget,
+    ) -> anyhow::Result<()> {
+        if job.direct {
+            return Ok(());
+        }
+        for chunk in bytes.chunks(64 << 10) {
+            cpu.pace();
+            anyhow::ensure!(!cpu.cancelled(), "History export cancelled");
+            self.hash.update(chunk);
+        }
+        self.bytes += bytes.len() as u64;
+        if finish && self.bytes > 0 {
+            let end = job.checkpoint.lock().unwrap().bytes + std::mem::take(&mut self.bytes);
+            let block = DigestBlock {
+                end,
+                sha256: self.hash.finalize_reset().into(),
+            };
+            job.digests.lock().unwrap().pending = Some(block);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct Block {
@@ -79,7 +153,12 @@ impl Member {
 
 impl Queue {
     pub(in crate::api::history) fn member(&self, plan: &Plan, file: &Archive) -> Option<Member> {
-        if file.status == Availability::Missing || plan.request.conversion != Conversion::Sequential
+        if file.refresh
+            || file.status == Availability::Missing
+            || plan.request.conversion != Conversion::Sequential
+            // An OKX boundary may depend on trades in either neighbor.
+            // Reuse the verified whole export only for an identical query.
+            || (plan.request.exchange == "okx" && plan.request.feed.is_trade())
         {
             return None;
         }
@@ -113,6 +192,77 @@ impl Queue {
 }
 
 impl Job {
+    #[cfg(test)]
+    pub(in crate::api::history) fn hash_output(&self, bytes: &[u8]) {
+        OutputHash::default()
+            .encode(
+                self,
+                bytes,
+                true,
+                &mut self.cpu_budget_with_cancel(self.cancel.child_token()),
+            )
+            .unwrap();
+    }
+
+    pub(in crate::api::history) fn commit_digest(&self, length: u64) -> anyhow::Result<()> {
+        let mut digests = self.digests.lock().unwrap();
+        digests.commit(length);
+        anyhow::ensure!(
+            digests.blocks.last().map_or(0, |b| b.end) == length,
+            "Missing history checkpoint digest"
+        );
+        Ok(())
+    }
+
+    // Sequential archive periods store the digest alongside the reusable
+    // member metadata. Reused periods already have a verified digest.
+    pub(in crate::api::history) fn take_period_digest(&self, end: u64) -> anyhow::Result<[u8; 32]> {
+        self.digests
+            .lock()
+            .unwrap()
+            .pending
+            .take()
+            .filter(|b| b.end == end)
+            .map(|b| b.sha256)
+            .ok_or_else(|| anyhow::anyhow!("Missing archive period digest"))
+    }
+
+    pub(super) fn restore_digests(&self, blocks: Vec<DigestBlock>) {
+        *self.digests.lock().unwrap() = Digests {
+            blocks,
+            ..Default::default()
+        };
+    }
+
+    pub(in crate::api::history) fn digest_blocks(&self, length: u64) -> Vec<DigestBlock> {
+        let mut digests = self.digests.lock().unwrap();
+        digests.commit(length);
+        let mut blocks: Vec<_> = digests
+            .blocks
+            .iter()
+            .copied()
+            .take_while(|b| b.end <= length)
+            .collect();
+        drop(digests);
+        let mut end = blocks.last().map_or(0, |b| b.end);
+        if end < length {
+            let members = self.members.lock().unwrap();
+            for b in members.iter().take_while(|b| b.valid(length)) {
+                if b.offset == end {
+                    end += b.length;
+                    blocks.push(DigestBlock {
+                        end,
+                        sha256: b.sha256,
+                    });
+                }
+            }
+        }
+        if end != length {
+            blocks.clear();
+        }
+        blocks
+    }
+
     pub fn mark_spill(&self) {
         self.spill.store(true, Relaxed);
     }
@@ -161,11 +311,21 @@ impl Job {
         &self,
         file: &Archive,
         done: usize,
-        digest: [u8; 32],
+        end: u64,
         hit: Option<Member>,
-    ) {
+    ) -> anyhow::Result<()> {
         let mut checkpoint = self.checkpoint.lock().unwrap();
         let offset = checkpoint.bytes;
+        // The encoder may finish before its last bytes reach the file.
+        // Accept only the exact prefix the spooler has actually synced.
+        let expected = match &hit {
+            Some(member) => offset.checked_add(member.block.length),
+            None => Some(self.output.load(Relaxed)),
+        };
+        anyhow::ensure!(
+            expected == Some(end) && end >= offset,
+            "History period length mismatch"
+        );
         let spill = self.spill.swap(false, Relaxed);
         if let Some(hit) = hit {
             let b = hit.block;
@@ -181,6 +341,7 @@ impl Job {
         } else {
             let progress = self.progress(done);
             if progress.bytes > offset {
+                let digest = self.take_period_digest(end)?;
                 self.members.lock().unwrap().push(Block {
                     schema: self.schema_version,
                     start_ms: file.start_ms,
@@ -196,6 +357,7 @@ impl Job {
             }
         }
         *checkpoint = self.progress(done);
+        Ok(())
     }
 }
 
@@ -214,10 +376,12 @@ mod tests {
             exchange: "binance".into(),
             market: Market::Futures,
             feed: Feed::OpenInterest,
+            kline_interval: None,
             symbol: "SOLUSDT".into(),
             source: Some(Kind::Archive),
             from_ms: start,
             to_ms: Some(start + DAY),
+            after_id: None,
             priority: Priority::Low,
             conversion: Conversion::Sequential,
         }

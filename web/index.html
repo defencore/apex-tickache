@@ -67,6 +67,7 @@
       <p role="alert" class="error" id="problem" hidden></p>
       <p role="alert" class="error" id="storage-alert" hidden></p>
       <p role="alert" class="error" id="integrity-alert" hidden></p>
+      <div role="status" class="caution" id="clear-alert" hidden></div>
       <section id="streams" aria-label="Streams">
         <div class="between toolbar">
           <input id="filter" type="search" aria-label="Filter streams" placeholder="Filter streams" autocomplete="off">
@@ -77,7 +78,10 @@
       <section id="snapshots" aria-label="Snapshots" hidden>
         <div class="between toolbar">
           <select id="source" aria-label="Snapshot stream"></select>
-          <button id="download" class="primary" disabled>Download range</button>
+          <div class="row">
+            <button id="download-open" hidden disabled>Download today</button>
+            <button id="download" class="primary" disabled>Download range</button>
+          </div>
         </div>
         <p id="coverage" class="sub" hidden></p>
         <div id="files" class="panel"></div>
@@ -103,7 +107,10 @@
               <input id="history-symbol" required type="text" maxlength="80" spellcheck="false" list="history-pairs" placeholder="SOLUSDT">
               <datalist id="history-pairs"></datalist>
             </div>
-            <div><label for="history-feed">Data type</label><select id="history-feed" required></select></div>
+            <div class="feed-options">
+              <div><label for="history-feed">Data type</label><select id="history-feed" required></select></div>
+              <div hidden><label for="history-kline-interval">Candle</label><select id="history-kline-interval" aria-label="Candle interval"></select></div>
+            </div>
             <div><label for="history-source">Source</label><select id="history-source" required></select></div>
             <div class="history-dates">
               <div><label for="history-from">From (UTC)</label><input type="datetime-local" id="history-from" required step="0.001" min="2017-01-01T00:00"></div>
@@ -116,6 +123,13 @@
             <div><label for="history-conversion">Archive conversion</label><select id="history-conversion"></select></div>
             <p class="sub" id="history-mode"></p>
             <button type="button" id="history-enqueue" hidden>Add to queue</button>
+          </div>
+          <div class="two" id="history-resume" hidden>
+            <div>
+              <label for="history-after-id">After aggregate ID (optional)</label>
+              <input id="history-after-id" type="text" inputmode="numeric" spellcheck="false" aria-describedby="history-resume-note">
+            </div>
+            <p class="hint" id="history-resume-note">Keep the same UTC range. Enter the last ID you saved to start with the next aggregate.</p>
           </div>
           <p class="hint" id="history-note"></p>
           <div class="row" id="history-direct" hidden>
@@ -215,10 +229,7 @@
           <div class="between schema-caption">
             <p id="schema-capture" aria-live="polite"></p>
             <div class="row">
-              <select id="schema-example" aria-label="L2 example" hidden>
-                <option value="example">Initial snapshot</option>
-                <option value="delta">Next delta</option>
-              </select>
+              <select id="schema-example" aria-label="L2 example" hidden></select>
               <button class="link" id="schema-definition" aria-expanded="false" aria-controls="schema-definition-panel">View JSON Schema</button>
             </div>
           </div>
@@ -265,7 +276,7 @@
               <li>Use the base URL above. On the server itself, the default is <code>http://127.0.0.1:8787/api/v1</code>. From another machine, use the server’s HTTPS address.</li>
               <li>Send a token in the <code>Authorization: Bearer</code> header. Use <code>data/reader-token</code> for live data, downloads and monitoring. Admins use <code>data/token</code> and can issue a reader token in <strong>Service → Access tokens</strong>. Keep tokens out of URLs.</li>
               <li>Choose a request below. Use <strong>Send request</strong> to test a read here, or <strong>Copy curl</strong> and paste the command into Bash or zsh. The dashboard uses your connected session automatically.</li>
-              <li>Choose <strong>Live records</strong> to follow new events. Supply the last processed cursor to resume. Use the snapshot list to check for closed or revised windows.</li>
+              <li>Choose <strong>Live records</strong> to follow new events. Supply the last processed cursor to resume. Use the snapshot list to check for closed, revised or withdrawn windows.</li>
               <li>For trades, use <strong>Cold / warm start</strong> to inspect coverage, plan a backfill and read the open window. Binance streams also support replay after a trade ID.</li>
               <li>For a snapshot, start with <strong>List streams</strong>, select a stream in <strong>List snapshots</strong>, then use the window’s <code>start_ms</code> to preview or download it. Only closed windows are available.</li>
               <li>For <strong>History</strong>, check <a data-diagram href="./history-coverage.drawio.png">History sources</a> and follow the <a data-diagram href="./history-flow.drawio.png">Export flow</a> for exchange data or saved recordings.</li>
@@ -286,13 +297,17 @@
                 <summary>How to read storage and timing fields</summary>
                 <p>Inspect <code>subscriptions[].storage</code> for each stream. The server sets the writer options for all streams. Each subscription has its own UTC window and retention period.</p>
                 <dl>
-                  <div><dt><code>projected_archive_bytes</code><br><code>forecast_windows</code></dt><dd>The recorder averages complete windows among the last 60 archives. The estimate assumes activity in every interval of the retention period. The estimate is <code>null</code> for a paused stream or when no eligible window is available.</dd></div>
+                  <div><dt><code>projected_archive_bytes</code><br><code>forecast_windows</code></dt><dd>The recorder averages complete windows among the last 60 archives, including for paused streams. The estimate assumes activity in every interval of the retention period. It is <code>null</code> without eligible windows.</dd></div>
+                  <div><dt><code>cache_policy</code><br><code>storage.budget_pressure</code></dt><dd>Each stream can set <code>max_bytes</code> (zero means unlimited) and <code>priority</code> (low, normal or high). At the limit, recording pauses unless <code>auto_trim</code> allows deleting the oldest closed files early. Check <code>budget_pressure</code> for the reason.</dd></div>
+                  <div><dt><code>config_version</code></dt><dd>To edit or resume a saved stream, send this value in double quotes as the <code>If-Match</code> header. For a new stream send <code>If-None-Match: *</code>. After HTTP 412, reload the saved settings before retrying.</dd></div>
                   <div><dt><code>storage_forecast</code><br><code>projected_cache_bytes</code></dt><dd>Only <code>GET /api/v1/status</code> includes this top-level forecast. For each stream it counts the larger of current cache use and projected archives. Paused and unsampled streams contribute current bytes only. The estimate is partial while <code>sampled_streams</code> is below <code>enabled_streams</code>.</dd></div>
+                  <div><dt><code>cache_limit_eta_ms</code><br><code>disk_reserve_eta_ms</code></dt><dd>Estimated time left at recent archive rates. Growth stops at each stream’s retention target. Zero means the threshold is reached. A null estimate can mean the threshold is disabled, out of reach or missing reliable samples.</dd></div>
                   <div><dt><code>cache_limit_exceeded</code><br><code>disk_reserve_at_risk</code></dt><dd>These forecast flags warn when projected usage reaches the cache limit or growth could consume available space above the disk reserve. A <code>null</code> disk flag means free space is unknown. Check <code>storage_pressure.suspended</code> for an actual recording pause.</dd></div>
                   <div><dt><code>journal_codec</code><br><code>journal_format</code></dt><dd><code>journal_codec</code> applies to new windows. After a restart, <code>journal_format</code> can differ until the current window closes. A value of <code>null</code> means no window is open. Indexed gzip (ATJ3) reuses archive bytes. LZ4 and Zstd use separate journals.</dd></div>
                   <div><dt><code>batch_bytes</code><br><code>adaptive_batching</code></dt><dd>The current write target is 8, 16, 32 or 64 KiB. Set <code>TICKACHE_BATCH_BYTES=0</code> to adapt the target to traffic. A larger row stays intact.</dd></div>
                   <div><dt><code>journal_sync_ms</code><br><code>journal_synced_bytes</code></dt><dd><code>journal_sync_ms</code> sets the interval between checkpoints. Zero disables periodic sync. The byte count resets on rotation and excludes replayed bytes. In ATJ3 it measures synced index bytes. A crash can lose rows since the last checkpoint.</dd></div>
                   <div><dt><code>compact_snapshots</code></dt><dd>With <code>TICKACHE_COMPACT_SNAPSHOTS=1</code>, eligible windows store gzip and metadata together (ATC1). Downloads still contain only gzip-compressed NDJSON.</dd></div>
+                  <div><dt><code>kline_coverage</code></dt><dd><code>missing_intervals</code> counts elapsed candles without a final update from <code>from_open_ms</code> through <code>through_open_ms</code>. The latest close stays pending for up to 30 seconds. Check <code>overdue_intervals</code> for older gaps and verify them in History. Some exchanges skip candles without trades.</dd></div>
                   <div><dt><code>last_publication_lag_ms</code><br><code>peak_publication_lag_ms</code></dt><dd>Time from the UTC boundary until the archive is available. For local intake delay, check <code>receive_p999_ms</code> on the subscription. For source age, inspect <code>freshness</code>.</dd></div>
                 </dl>
               </details>
@@ -352,12 +367,19 @@
         <span class="sub" id="pair-count" aria-live="polite"></span>
       </div>
       <div class="field">
-        <input id="pair" required type="search" spellcheck="false" autocomplete="off" placeholder="Search pairs" aria-controls="pairs">
-        <button type="button" class="link" id="browse" aria-controls="pairs" aria-expanded="false">Browse</button>
+        <input id="pair" required type="search" spellcheck="false" autocomplete="off" placeholder="Search pairs" aria-controls="pairs pair-nav" aria-describedby="pair-count">
+        <button type="button" class="link" id="browse" aria-controls="pairs pair-nav" aria-expanded="false">Browse</button>
+      </div>
+      <div id="pair-nav" class="between" hidden>
+        <button type="button" class="link" id="pair-prev" aria-controls="pairs">Previous</button>
+        <span class="sub" id="pair-page" role="status"></span>
+        <button type="button" class="link" id="pair-next" aria-controls="pairs">Next</button>
       </div>
       <div id="pairs" role="group" aria-label="Available pairs" hidden></div>
-      <label for="feed">Feed</label>
-      <select id="feed" required aria-describedby="feed-info"></select>
+      <div class="two feed-options">
+        <div><label for="feed">Feed</label><select id="feed" required aria-describedby="feed-info"></select></div>
+        <div hidden><label for="kline-interval">Candle interval</label><select id="kline-interval" aria-describedby="feed-info"></select></div>
+      </div>
       <p class="hint" id="feed-info" aria-live="polite"></p>
       <div class="two book-options" hidden>
         <div><label for="depth">Depth per side</label><select id="depth"></select></div>
@@ -367,7 +389,18 @@
         <div><label for="interval">Window (minutes)</label><input required id="interval" type="number" min="1" max="1440" step="1" list="windows" value="15"><datalist id="windows"><option>1</option><option>5</option><option>15</option><option>30</option><option>60</option><option>240</option><option>1440</option></datalist></div>
         <div><label for="retention">Retention (hours)</label><input required id="retention" type="number" min="1" max="720" step="1" value="48"></div>
       </div>
-      <p class="hint" id="estimate"></p>
+      <p class="hint" id="estimate" aria-live="polite"></p>
+      <p class="hint" id="archive-estimate" aria-live="polite" hidden></p>
+      <details id="cache-policy" hidden>
+        <summary>Cache budget and priority</summary>
+        <div class="two">
+          <div><label for="cache-mib">Budget (MiB)</label><input id="cache-mib" type="number" min="0" step="any" value="0" required aria-describedby="budget-hint"></div>
+          <div><label for="cache-priority">Priority</label><select id="cache-priority"><option value="low">Low</option><option value="normal" selected>Normal</option><option value="high">High</option></select></div>
+        </div>
+        <p class="hint" id="budget-hint">Zero means no individual limit. Recording pauses at the budget. Under shared storage pressure, lower priorities pause first.</p>
+        <label class="trim-option"><input id="cache-trim" type="checkbox" disabled aria-describedby="trim-hint"> Allow early deletion of closed files</label>
+        <p class="hint" id="trim-hint">At the limit, delete the oldest closed files until usage falls to 95% of the budget. The open file stays intact. This can shorten retention.</p>
+      </details>
       <div class="end"><button data-close type="button">Cancel</button><button class="primary">Subscribe</button></div>
     </form>
   </dialog>
@@ -379,7 +412,7 @@
       <select id="time-basis"><option value="received_ms">Recorder window time</option><option value="source_ms">Exchange source time</option></select>
       <label for="from">From (UTC)</label><input id="from" type="datetime-local" required>
       <label for="to">To (UTC, exclusive)</label><input id="to" type="datetime-local" required>
-      <p class="hint" id="size"></p>
+      <p class="hint" id="size" aria-live="polite"></p>
       <div class="end"><button data-close type="button">Cancel</button><button class="primary">Download</button></div>
     </form>
   </dialog>

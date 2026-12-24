@@ -3,7 +3,6 @@ use super::Engine;
 use crate::metrics::{Host, Latency};
 use std::time::{Duration, Instant};
 
-const STALE: Duration = Duration::from_secs(3);
 const RELIEF: Duration = Duration::from_secs(2);
 
 fn level(value: f32, thresholds: [f32; 3]) -> u8 {
@@ -36,7 +35,7 @@ impl Admission {
         let Some((last, previous)) = self.0.replace((now, counts)) else {
             return 0;
         };
-        if now.duration_since(last) > STALE {
+        if now.duration_since(last) >= Engine::HISTORY_PRESSURE_TIMEOUT {
             return 0;
         }
         let delta = std::array::from_fn::<_, 4, _>(|i| counts[i].saturating_sub(previous[i]));
@@ -72,11 +71,17 @@ pub(super) struct Governor {
 
 impl Governor {
     fn update(&mut self, now: Instant, measured: u8) -> u8 {
-        let stale = self
+        let missed = self
             .last
             .replace(now)
-            .is_none_or(|last| now.duration_since(last) > STALE);
-        if stale || measured >= self.level {
+            .is_some_and(|last| now.duration_since(last) >= Engine::HISTORY_PRESSURE_TIMEOUT);
+        // A stalled runtime can outlive the backlog buckets and invalidate
+        // the admission delta. Resume from the same hold used by readers of
+        // a stale sample until fresh probes show sustained relief.
+        if missed {
+            self.level = 3;
+            self.relief = None;
+        } else if measured >= self.level {
             self.level = measured;
             self.relief = None;
         } else if now.duration_since(*self.relief.get_or_insert(now)) >= RELIEF {
@@ -88,6 +93,8 @@ impl Governor {
 }
 
 impl Engine {
+    pub(crate) const HISTORY_PRESSURE_TIMEOUT: Duration = Duration::from_secs(3);
+
     /// No waiting on the live path. If the control plane is busy, slow down
     /// until the next probe rather than contending with subscription changes.
     pub(crate) fn history_pressure(&self, host: &Host) -> u8 {
@@ -101,7 +108,12 @@ impl Engine {
                 .unwrap_or(0)
         });
         self.history_governor.try_lock().map_or(3, |mut governor| {
-            governor.update(now, streams.max(host_level(host)))
+            governor.update(
+                now,
+                streams
+                    .max(host_level(host))
+                    .max(self.writers.budget.pressure()),
+            )
         })
     }
 }
@@ -142,7 +154,7 @@ mod tests {
         assert_eq!(admission.sample(start, &latency), 0);
         latency.record(Duration::from_secs(1));
         assert_eq!(
-            admission.sample(start + STALE + Duration::from_secs(1), &latency),
+            admission.sample(start + Engine::HISTORY_PRESSURE_TIMEOUT, &latency),
             0
         );
         assert_eq!(latency.snapshot().0, 1009);
@@ -163,8 +175,11 @@ mod tests {
         assert_eq!(observe(4500, 0), 2);
         assert_eq!(observe(6500, 0), 1);
         assert_eq!(observe(8500, 0), 0);
-        assert_eq!(observe(9000, 3), 3);
-        assert_eq!(observe(15000, 0), 0);
+        assert_eq!(observe(11500, 0), 3);
+        assert_eq!(observe(12000, 0), 3);
+        assert_eq!(observe(14000, 0), 2);
+        assert_eq!(observe(16000, 0), 1);
+        assert_eq!(observe(18000, 0), 0);
     }
 
     #[test]

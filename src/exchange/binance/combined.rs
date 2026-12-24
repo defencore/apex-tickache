@@ -1,7 +1,7 @@
 //! Each combined connection serves a bounded set of compatible streams.
 //! L2, individual fills and native best quotes have dedicated sockets.
 use super::super::shared::{self, Event, Join, Reader};
-use super::socket::{Socket, open, receive};
+use super::socket::{FRAMES_PER_TURN, Socket, open, receive};
 use anyhow::{Context, Result, ensure};
 use futures_util::SinkExt;
 use serde::Deserialize;
@@ -120,9 +120,8 @@ impl Session {
             };
             let data = frame.data.context("Missing Binance combined payload")?;
             let bytes: &Bytes = text.as_ref();
-            let payload = bytes.slice_ref(data.get().as_bytes());
             target.ready = true;
-            if target.tx.try_send(Some((payload, received, at))).is_err() {
+            if !shared::Payload::enqueue(&target.tx, bytes, data.get().as_bytes(), received, at) {
                 // Close just this reader. Its supervisor records the interruption
                 // and recovers by ID where supported. Never wait on its writer.
                 if !target.tx.is_closed() {
@@ -178,7 +177,7 @@ impl Session {
                     // A buffered socket can remain readable for an entire burst.
                     // Give readers a turn before the smallest queue can fill.
                     frames += 1;
-                    if frames == 16 {
+                    if frames == FRAMES_PER_TURN {
                         frames = 0;
                         tokio::task::yield_now().await;
                     }

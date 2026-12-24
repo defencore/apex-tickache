@@ -11,6 +11,8 @@ pub(crate) struct BookCheck {
     best_bid_vs_ask: Option<Ordering>,
 }
 
+pub(super) const PERSISTENT: usize = 3;
+
 // Input has passed check_amount. Compare positive decimals exactly without
 // parsing a float or scaling into an integer of limited precision.
 type Price<'a> = (usize, &'a str, &'a str);
@@ -35,6 +37,15 @@ fn side(levels: &[[String; 2]], direction: Ordering) -> (Option<Price<'_>>, bool
 }
 
 impl BookCheck {
+    pub(crate) fn unordered(self) -> bool {
+        self.unordered
+    }
+
+    pub(super) fn anomalous(self) -> bool {
+        // A locked book can be valid. Repeated timestamps are common too.
+        self.unordered || matches!(self.best_bid_vs_ask, None | Some(Ordering::Greater))
+    }
+
     pub(crate) fn inspect(data: &MarketData) -> Self {
         if let MarketData::OrderBookL2 {
             best_bid, best_ask, ..
@@ -60,8 +71,20 @@ impl BookCheck {
     }
 }
 
+#[derive(Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    #[default]
+    Insufficient,
+    Normal,
+    Anomalous,
+    Persistent,
+}
+
 #[derive(Default, Serialize)]
 pub(super) struct Report {
+    status: Status,
+    consecutive_anomalies: usize,
     unordered: usize,
     locked: usize,
     crossed: usize,
@@ -71,7 +94,22 @@ pub(super) struct Report {
 }
 
 impl Report {
+    pub fn anomalous(&self) -> bool {
+        self.consecutive_anomalies != 0
+    }
+
     pub fn observe(&mut self, row: &Sample, prior: Option<&Sample>) {
+        if row.book.anomalous() {
+            self.consecutive_anomalies += 1;
+            self.status = if self.consecutive_anomalies >= PERSISTENT {
+                Status::Persistent
+            } else {
+                Status::Anomalous
+            };
+        } else {
+            self.consecutive_anomalies = 0;
+            self.status = Status::Normal;
+        }
         self.unordered += usize::from(row.book.unordered);
         match row.book.best_bid_vs_ask {
             None => self.missing_side += 1,

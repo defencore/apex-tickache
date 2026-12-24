@@ -32,8 +32,34 @@ pub fn lock(dir: &Path) -> Result<File> {
 }
 
 pub fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish(path, bytes)?.confirm()
+}
+
+// A successful rename makes the new file visible even when the following
+// directory sync fails. Owners of a live copy must adopt that revision
+// before reporting the sync error, and keep any prior payload for recovery.
+#[must_use = "Apply the published change and check its durability"]
+pub(crate) struct Published(Result<()>);
+
+impl Published {
+    pub(crate) fn is_synced(&self) -> bool {
+        self.0.is_ok()
+    }
+
+    pub(crate) fn confirm(self) -> Result<()> {
+        self.0
+    }
+}
+
+pub(crate) fn publish(path: &Path, bytes: &[u8]) -> Result<Published> {
     replace_file(path, bytes)?;
-    sync_parent(path)
+    let sync = sync_parent(path);
+    if let Err(error) = &sync {
+        tracing::error!(%error, path = %path.display(), "File replaced but directory sync failed");
+    }
+    Ok(Published(
+        sync.context("File replaced but directory sync failed"),
+    ))
 }
 
 fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -55,7 +81,23 @@ fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+static FAIL_SYNC: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn fail_next_parent_sync(path: PathBuf) {
+    FAIL_SYNC.lock().unwrap().push(path);
+}
+
 pub(crate) fn sync_parent(path: &Path) -> Result<()> {
+    #[cfg(test)]
+    {
+        let mut failures = FAIL_SYNC.lock().unwrap();
+        if let Some(index) = failures.iter().position(|p| p == path) {
+            failures.swap_remove(index);
+            anyhow::bail!("Injected parent directory sync failure");
+        }
+    }
     #[cfg(not(unix))]
     let _ = path;
     #[cfg(unix)]
