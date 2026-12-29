@@ -257,8 +257,12 @@ paths:
       description: |
         This operation accepts only archive sources. Each closed file period
         overlapping the UTC interval is probed for availability. Use max_files
-        on the selected option to limit the number of calendar periods.
-        The archives array lists nominal days. OKX trade exports covering
+        on the selected option to limit the number of calendar periods
+        per call. For longer checks, send consecutive half-open ranges
+        split at exchange calendar boundaries. The dashboard does this
+        automatically. Checks only probe the exchange. For a persistent
+        multi-year export, submit the full range to createHistorySeries.
+        The archives array lists nominal periods. OKX trade exports covering
         the first or last hour can require adjacent UTC+8 files. Check
         required_neighbors separately. A missing neighbor is listed with
         status missing. Downloading that range will return HTTP 404.
@@ -534,8 +538,8 @@ paths:
         Admin only. Check server_export in listHistorySources. Choose an
         archive option or Kline samples and specify both UTC boundaries.
         The full selection can span multiple years without a live subscription.
-        One run at a time schedules consecutive parts in the shared History
-        queue with sequential conversion. Each part spans at most 31 daily
+        One run at a time schedules new parts in the shared History queue
+        with sequential conversion. Each part spans at most 31 daily
         periods, 24 hourly periods, one calendar month or 31 days of Kline.
         Smaller range limits reduce individual parts. Periods follow the
         option's file calendar. A period may require several source files.
@@ -549,6 +553,16 @@ paths:
         submit the same selection using the returned from_ms and to_ms.
         Tickache verifies each saved part's bounds, size and SHA-256 before
         reusing it. Verification failure stops the run for inspection.
+
+        With server_export_reuse, a range can reuse parts from another
+        saved series on the same recorder. Exchange, market, symbol, feed,
+        kline_interval, source and schema_version must match. The recorder
+        checks boundaries, size and SHA-256 locally and hard-links matching
+        data into the new series without downloading or converting it again.
+        For trades, agg_trades and Kline, partial matches are filtered
+        and recompressed locally. Other feeds can require a download
+        for partial overlaps. Standalone files outside
+        the managed export store are not automatically reused.
 
         Save the returned key, from_ms and to_ms for later retrieval.
         Use getHistorySeriesPart and downloadHistorySeriesPart to read
@@ -581,15 +595,15 @@ paths:
                   to_ms: 1767225600000
                   priority: low
               trades:
-                summary: Individual SOLUSDT trades for the same two years
+                summary: SOLUSDT trades for 724 UTC days from 2025-01-01 to 2026-12-26 exclusive
                 value:
                   exchange: binance
                   market: futures
                   symbol: SOLUSDT
                   source: archive
                   feed: trades
-                  from_ms: 1704067200000
-                  to_ms: 1767225600000
+                  from_ms: 1735689600000
+                  to_ms: 1798243200000
                   priority: low
       responses:
         '202':
@@ -2397,7 +2411,7 @@ components:
         the current candle opening when the request is accepted. This
         excludes the forming candle even if it closes while processing.
         Keep these effective bounds and key for future downloads.
-      required: [id, key, schema_version, state, exchange, market, symbol, feed, source, kline_interval, from_ms, to_ms, next_ms, part_to_ms, parts, rows, bytes, missing_bars, directory, job_id, error, retry_at_ms]
+      required: [id, key, schema_version, state, exchange, market, symbol, feed, source, kline_interval, from_ms, to_ms, next_ms, part_to_ms, parts, rows, bytes, reused_parts, reused_rows, reused_bytes, missing_bars, directory, job_id, error, retry_at_ms]
       allOf:
         - if: {properties: {feed: {enum: [trades, agg_trades]}}}
           then: {properties: {schema_version: {const: 1}}}
@@ -2432,7 +2446,10 @@ components:
         part_to_ms: {$ref: '#/components/schemas/UInt', description: Exclusive end of the planned or most recent part in UTC milliseconds.}
         parts: {$ref: '#/components/schemas/UInt', description: Completed parts including reused parts.}
         rows: {$ref: '#/components/schemas/UInt', description: Normalized rows in completed parts.}
-        bytes: {$ref: '#/components/schemas/UInt', description: Compressed bytes in completed parts.}
+        bytes: {$ref: '#/components/schemas/UInt', description: Logical compressed size of all completed parts including hard-linked files.}
+        reused_parts: {$ref: '#/components/schemas/UInt', description: Complete saved parts verified and reused in this run. Included in parts.}
+        reused_rows: {$ref: '#/components/schemas/UInt', description: Normalized rows from reused parts. Included in rows.}
+        reused_bytes: {$ref: '#/components/schemas/UInt', description: Compressed bytes from reused parts. Included in bytes.}
         missing_bars: {$ref: '#/components/schemas/UInt', description: Missing Kline intervals in completed parts.}
         directory:
           type: string
@@ -2745,6 +2762,7 @@ components:
       required: [sources, max_days, max_archive_bytes, server_ms, range_limits, range_defaults, range_maxima, server_export]
       properties:
         server_export: {type: boolean, description: Whether this recorder supports createHistorySeries.}
+        server_export_reuse: {type: boolean, description: Whether createHistorySeries can reuse saved parts across ranges.}
         server_ms: {$ref: '#/components/schemas/UInt', description: Recorder time in UTC Unix milliseconds for selecting a historical range.}
         sources: {type: array, items: {$ref: '#/components/schemas/HistorySource'}}
         max_days: {type: integer, minimum: 1, maximum: 367, example: 31, description: Daily archive limit. Use the option's max_days for Kline.}

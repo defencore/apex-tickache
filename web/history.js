@@ -141,17 +141,42 @@ const historyGuide = (() => {
   queueJump.onclick = queueFocus;
   function configureOptions() {
     $("#history-options").hidden = current.source === "recorded";
-    conversion.parentElement.hidden = current.source !== "archive";
-    enqueue.hidden = !canManage();
     serverOption.hidden = !supportsSeries(current);
+    $("#history-reuse").hidden = catalog?.server_export_reuse !== true;
+    $("#history-reuse").textContent = ["trades", "agg_trades", "kline"].includes(current.feed)
+      ? "Verified saved parts for this stream can be reused even for partial overlaps."
+      : "Verified whole parts saved for this stream can be reused across date ranges.";
+    const long = needsServerExport();
+    const archive = current.source === "archive";
+    const direct = ["samples", "recent"].includes(current.source);
+    conversion.parentElement.hidden = !archive || long;
+    enqueue.hidden = !canManage() || long;
+    submit.hidden = long && direct;
+    submit.classList.toggle("primary", !long);
+    serverSave.classList.toggle("primary", long);
+    $("#history-direct").hidden = !direct || long;
+    if (long) {
+      const count = archive ? counted(periods(current, from.valueAsNumber, to.valueAsNumber), "archive period")
+        : counted(Math.ceil((to.valueAsNumber - from.valueAsNumber) / day), "day");
+      $("#history-mode").textContent = count + " · Choose a priority and click Save on server to split this range automatically." +
+        (archive ? " Checking exchange availability is optional." : "");
+    } else {
+      $("#history-mode").textContent = archive ? modes[conversion.value][1]
+        : "Priority applies to waiting exports. Running jobs continue.";
+    }
     updateEnqueue();
-    $("#history-mode").textContent = current.source === "archive" ? modes[conversion.value][1]
-      : "Priority applies to waiting exports. Running jobs continue.";
   }
   conversion.onchange = configureOptions;
   function supportsSeries(option) {
     return catalog?.server_export === true && canManage() &&
       (option?.source === "archive" || (option?.source === "samples" && option.feed === "kline"));
+  }
+  function needsServerExport() {
+    if (!supportsSeries(current)) return false;
+    const start = from.valueAsNumber, end = to.valueAsNumber;
+    return current.source === "archive"
+      ? periods(current, start, end) > current.max_files
+      : end - start > current.max_days * day;
   }
   function seriesActive() {
     return series?.state === "running" || series?.state === "cancelling";
@@ -169,7 +194,8 @@ const historyGuide = (() => {
     if (!Array.isArray(data?.sources) || !data.sources.every(s => Array.isArray(s.options))) {
       throw new Error("Update the server to load history sources.");
     }
-    const changed = !sameLimits(catalog?.range_limits, data.range_limits) || catalog?.server_export !== data.server_export;
+    const changed = !sameLimits(catalog?.range_limits, data.range_limits) || catalog?.server_export !== data.server_export ||
+      catalog?.server_export_reuse !== data.server_export_reuse;
     catalog = data;
     settings.disabled = !canManage() || !supportsLimits(data);
     if (changed && !search.hidden) {
@@ -361,11 +387,11 @@ const historyGuide = (() => {
     }[option.merge_strategy];
     if (option.feed === "kline") {
       return ["Schema v" + option.schema_version + ". Up to " + counted(option.max_days, "day") +
-        " per request. Exchange limits can shorten the available range.", option.note, merge].filter(Boolean).join(" ");
+        " per direct download or queue job. Exchange limits can shorten the available range.", option.note, merge].filter(Boolean).join(" ");
     }
     const hours = (option.recent_limits?.max_request_ms ?? day) / hour;
     const limit = option.source === "archive"
-      ? "Up to " + counted(option.max_files, option.period) + " per request."
+      ? "Up to " + counted(option.max_files, option.period) + " per direct download or queue job."
       : "Request up to " + counted(hours, "hour") + " at a time. The exchange may return only part of this range.";
     const latest = allowsLatest(option) ? "Leave To empty for the latest trades." : "";
     return ["Schema v" + option.schema_version + ".", latest, limit, option.note, merge].filter(Boolean).join(" ");
@@ -433,6 +459,20 @@ const historyGuide = (() => {
     };
     return bucket(end - 1) - bucket(start) + 1;
   }
+  // Use the venue's calendar, including partial first periods and short months.
+  // Keep each probe within the normal 31-file timeout budget and server limit.
+  function archiveCheckEnd(option, start, end) {
+    const size = Math.min(31, option.max_files);
+    const offset = option.utc_offset_minutes * 60000;
+    const local = start + offset;
+    const span = option.period === "hour" ? hour : day;
+    const date = new Date(local);
+    const boundary = option.period === "month"
+      ? Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + size, 1)
+      : (Math.floor(local / span) + size) * span;
+    if (!(boundary - offset > start)) throw new Error("Invalid archive calendar or range limit.");
+    return Math.min(end, boundary - offset);
+  }
   function previousYear(option) {
     const year = new Date(serverNow()).getUTCFullYear();
     const start = Date.UTC(year - 1, 0, 1), end = Date.UTC(year, 0, 1);
@@ -496,8 +536,10 @@ const historyGuide = (() => {
   }
   function updateEnqueue() {
     const unavailable = current?.source === "archive" && !results.hidden && !selection;
-    enqueue.disabled = $("#history-fields").disabled || !!submitting || unavailable;
-    serverSave.disabled = enqueue.disabled || !lastLimits || seriesActive() || !supportsSeries(current);
+    const busy = $("#history-fields").disabled || !!submitting;
+    enqueue.disabled = busy || enqueue.hidden || unavailable;
+    // A failed exchange probe does not rule out an already saved part.
+    serverSave.disabled = busy || !lastLimits || seriesActive() || !supportsSeries(current);
     serverSave.title = seriesActive() ? "A server export is already active. See the export queue." : "";
   }
   function clearResults() {
@@ -506,7 +548,7 @@ const historyGuide = (() => {
     checkedBytes = 0;
     capacityWarning();
     results.hidden = true;
-    updateEnqueue();
+    if (current) configureOptions();
     $("#history-files").replaceChildren();
     if (!active) message("");
   }
@@ -606,7 +648,6 @@ const historyGuide = (() => {
     configureOptions();
     $("#history-resume").hidden = !supportsCursor(exchange.value, option);
     if ($("#history-resume").hidden) afterId.value = "";
-    $("#history-direct").hidden = !direct;
     $("#history-note").textContent = description(option);
     showPairs();
   }
@@ -749,14 +790,64 @@ const historyGuide = (() => {
       (current.recording?.kline_interval ? " · " + current.recording.kline_interval : "");
     $("#history-summary").textContent = summary;
     $("#history-info").textContent = note +
-      (window.showSaveFilePicker ? "" : " Use curl for exports over " + bytes(fallbackLimit) + " in this browser.");
+      (!request || window.showSaveFilePicker ? "" : " Use curl for exports over " + bytes(fallbackLimit) + " in this browser.");
     $("#history-info").classList.toggle("caution", warn);
     $("#history-files").replaceChildren(...(content ? [content] : []));
     $("#history-files").hidden = !content;
     selection = request;
+    copy.parentElement.hidden = !selection;
     copy.disabled = !selection;
     privacy();
     results.hidden = false;
+  }
+  function checkArchiveRange(params) {
+    const option = current;
+    const start = Number(params.get("from_ms")), end = Number(params.get("to_ms"));
+    const total = periods(option, start, end);
+    let cursor = start, checked = 0, available = 0, neighbors = 0;
+    const issues = [];
+    function inspect(file, neighbor) {
+      const large = file.bytes > catalog.max_archive_bytes;
+      if (!large && file.status === "available") {
+        if (!neighbor) available++;
+        return;
+      }
+      if (neighbor) neighbors++;
+      if (issues.length < 24) issues.push([file.date + (neighbor ? " (required neighbor)" : ""),
+        stamp(file.start_ms) + " – " + stamp(file.end_ms), large ? "Over size limit" : capitalize(file.status)]);
+    }
+    // Bound both background traffic and memory for multi-year hourly ranges.
+    async function batch(signal) {
+      for (let page = 0; page < 40 && cursor < end; page++) {
+        const next = archiveCheckEnd(option, cursor, end);
+        const piece = new URLSearchParams(params);
+        piece.set("from_ms", cursor);
+        piece.set("to_ms", next);
+        message("Checking exchange archives… " + number(checked) + " of " + counted(total, "period") + " checked.");
+        const data = await request("/history/archives?" + piece, "GET", undefined, false, signal);
+        signal.throwIfAborted();
+        if (data.archives?.length !== periods(option, cursor, next)) throw new Error("Incomplete archive calendar.");
+        for (const file of data.archives) inspect(file, false);
+        for (const file of data.required_neighbors ?? []) {
+          // Internal OKX neighbors are counted in their own nominal pages.
+          if (file.end_ms <= start || file.start_ms >= end) inspect(file, true);
+        }
+        checked += data.archives.length;
+        cursor = next;
+      }
+      const count = checked - available + neighbors;
+      const content = element("div", "");
+      if (cursor < end) content.append(button("Continue checking", () => runCheck(batch)));
+      if (issues.length) content.append(table(["File date", "Coverage (UTC)", "Exchange status"], issues));
+      render(number(checked) + " of " + counted(total, "period") + " checked · " + number(available) + " available on the exchange" +
+        (neighbors ? " · " + counted(neighbors, "required neighbor") + " unresolved" : ""),
+        (count > issues.length ? "Showing the first " + issues.length + " of " + number(count) + " issues. " : "") +
+        "This check only queries the exchange. " + (catalog.server_export_reuse === true
+          ? "Save on server can reuse verified saved data without a full check."
+          : "Choose Save on server to export this range in parts."),
+        count > 0, content.childElementCount ? content : null, null);
+    }
+    return runCheck(batch);
   }
   function renderArchives(data, params) {
     const files = data.archives;
@@ -844,34 +935,45 @@ const historyGuide = (() => {
       !!notes.length, null, downloadRequest(params, s, size));
   }
 
-  search.onsubmit = async event => {
-    event.preventDefault();
+  async function runCheck(check) {
     if (active) return;
-    clearResults();
-    let params;
-    try {
-      params = query();
-      symbol.value = normalize(symbol.value);
-    } catch (e) { return message(e.message, true); }
-    if (current.source === "recent" || current.source === "samples") return downloadFile(downloadRequest(params));
-    const s = current.recording;
-    if (!s && current.source === "recorded") return message("Choose a recorded pair.", true);
     const controller = new AbortController();
     setBusy(controller, true);
     try {
-      message(s ? "Checking closed recordings…" : "Checking exchange archives… Large ranges can take several minutes.");
-      const path = s ? streamPath(s) + "/snapshots" : "/history/archives";
-      const totals = s && session.cacheVersion ? "&limit=1&summary=true" : "";
-      const data = await request(path + "?" + params + totals, "GET", undefined, false, controller.signal);
-      controller.signal.throwIfAborted();
-      if (s) renderRecording(data, params, s);
-      else renderArchives(data, params);
+      await check(controller.signal);
       message("");
     } catch (e) {
       if (active === controller) message(controller.signal.aborted ? "Check cancelled." : e.message, !controller.signal.aborted);
     } finally {
       if (active === controller) setBusy(null);
     }
+  }
+  search.onsubmit = async event => {
+    event.preventDefault();
+    if (active) return;
+    clearResults();
+    const long = needsServerExport();
+    let params;
+    try {
+      params = query(long);
+      symbol.value = normalize(symbol.value);
+    } catch (e) { return message(e.message, true); }
+    if (long) {
+      if (current.source === "archive") return checkArchiveRange(params);
+      return message("Choose Save on server to export the full candle range.");
+    }
+    if (current.source === "recent" || current.source === "samples") return downloadFile(downloadRequest(params));
+    const s = current.recording;
+    if (!s && current.source === "recorded") return message("Choose a recorded pair.", true);
+    return runCheck(async signal => {
+      message(s ? "Checking closed recordings…" : "Checking exchange archives… Large ranges can take several minutes.");
+      const path = s ? streamPath(s) + "/snapshots" : "/history/archives";
+      const totals = s && session.cacheVersion ? "&limit=1&summary=true" : "";
+      const data = await request(path + "?" + params + totals, "GET", undefined, false, signal);
+      signal.throwIfAborted();
+      if (s) renderRecording(data, params, s);
+      else renderArchives(data, params);
+    });
   };
   function copyRequest(req) {
     if (!req || !session) return;
@@ -1237,6 +1339,8 @@ const historyGuide = (() => {
     bar.value = series.next_ms - series.from_ms;
     setText("#history-series-range", stamp(series.from_ms) + " – " + stamp(series.to_ms) + " UTC");
     const detail = [counted(series.parts, "part") + " saved", counted(series.rows, "row"), bytes(series.bytes)];
+    if (series.reused_parts) detail.push("Reused " + counted(series.reused_parts, "part") +
+      " (" + counted(series.reused_rows, "row") + ", " + bytes(series.reused_bytes) + ")");
     if (series.schema_version) detail.push("Schema v" + series.schema_version);
     if (series.missing_bars) detail.push(counted(series.missing_bars, "missing candle"));
     if (waitingToRetry(series)) detail.push("Retry after " + preciseStamp(series.retry_at_ms) + " UTC");
@@ -1428,6 +1532,6 @@ const historyGuide = (() => {
     search.hidden = true;
   }
   return {open, reset, sync, leave, getSources, accepts, schemaSelection, buildQuery, downloadName, sourceName, description, setDates, adjustCandleDates, dateMode, configureEnd,
-    supportsSeries, seriesPath,
+    supportsSeries, seriesPath, archiveCheckEnd,
     priorityOptions, conversionOptions, withOptions, supportsCursor, addCursor, jobBody, jobPath, prepared, nextAction, canPrioritize, waitingToRetry};
 })();

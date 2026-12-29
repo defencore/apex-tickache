@@ -26,12 +26,7 @@ async fn live_history_series_thirteen_months_of_trades() {
     verify_saved_series(q, Feed::Trades, 1, 13).await;
 }
 
-async fn verify_saved_series(q: Value, feed: Feed, version: u8, expected_parts: u64) -> u64 {
-    use sha2::{Digest, Sha256};
-    use std::io::{BufRead, BufReader};
-
-    let dir = tempdir().unwrap();
-    let client = Client::open(dir.path()).await;
+async fn run_series(client: &Client, q: Value, seconds: u64) -> Value {
     let start = q["from_ms"].as_u64().unwrap();
     let end = q["to_ms"].as_u64().unwrap();
     let run = json_body(
@@ -41,27 +36,59 @@ async fn verify_saved_series(q: Value, feed: Feed, version: u8, expected_parts: 
     )
     .await;
     let key = run["key"].as_str().unwrap();
-    assert_eq!(run["schema_version"], version);
     assert_eq!(run["from_ms"], start);
     assert_eq!(run["to_ms"], end);
-    let done = timeout(Duration::from_secs(300), async {
+    timeout(Duration::from_secs(seconds), async {
         loop {
             let job = client.get(JOBS).await["server_export"].clone();
             assert_eq!(job["key"], key);
             if job["state"] != "running" {
-                assert_eq!(job["state"], "ready", "{job}");
                 break job;
             }
-            sleep(Duration::from_millis(250)).await;
+            sleep(Duration::from_millis(if seconds > 10 { 250 } else { 20 })).await;
         }
     })
     .await
-    .unwrap();
+    .unwrap()
+}
+
+fn assert_fully_reused(done: &Value, parts: u64) {
+    assert_eq!(done["state"], "ready", "{done}");
+    assert_eq!(done["parts"], parts);
+    assert_eq!(done["reused_parts"], parts);
+    assert_eq!(done["reused_rows"], done["rows"]);
+    assert_eq!(done["reused_bytes"], done["bytes"]);
+    assert_eq!(done["missing_bars"], 0);
+    assert_eq!(done["next_ms"], done["to_ms"]);
+}
+
+async fn verify_saved_series(mut q: Value, feed: Feed, version: u8, expected_parts: u64) -> u64 {
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader};
+
+    let dir = tempdir().unwrap();
+    let client = Client::open(dir.path()).await;
+    let start = q["from_ms"].as_u64().unwrap();
+    let end = q["to_ms"].as_u64().unwrap();
+    let done = run_series(&client, q.clone(), 300).await;
+    let key = done["key"].as_str().unwrap();
+    assert_eq!(done["schema_version"], version);
+    assert_eq!(done["state"], "ready", "{done}");
+    assert_eq!(done["reused_parts"], 0);
     assert_eq!(done["missing_bars"], 0);
     assert_eq!(done["next_ms"], end);
     client.close().await;
 
     let mut reader = Client::open(dir.path()).await;
+    // Both live ranges start with a full 31-day part. Reuse that file
+    // across keys and clip the second part after the restart.
+    q["to_ms"] = (start + 45 * 86_400_000).into();
+    let overlap = run_series(&reader, q, 60).await;
+    assert_ne!(overlap["key"], key);
+    assert_fully_reused(&overlap, 2);
+    if feed == Feed::Kline {
+        assert_eq!(overlap["rows"], 45);
+    }
     reader.token = reader.issue("/reader-token").await;
     let mut cursor = start;
     let mut parts = 0;
@@ -129,6 +156,115 @@ async fn verify_saved_series(q: Value, feed: Feed, version: u8, expected_parts: 
         "Verified {count} {feed:?} records via {parts} authenticated downloads ({total} bytes)"
     );
     count
+}
+
+#[tokio::test]
+async fn saved_trade_series_links_and_clips_across_keys_and_rejects_corruption() {
+    use flate2::{Compression, write::GzEncoder};
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let dir = tempdir().unwrap();
+    // The first recorded Binance page is contiguous, including several fills
+    // sharing the timestamp at the exclusive upper bound.
+    let trades = exchange::recorded_trades();
+    let rows = &trades[..32];
+    let start = rows[0].trade_ms;
+    let split = rows[10].trade_ms;
+    let cut = rows[24].trade_ms;
+    let end = rows.last().unwrap().trade_ms + 1;
+    let key = format!("binance-futures-SOLUSDT-trades-archive-{start}-{end}-v1");
+    let saved = dir.path().join("exports").join(&key);
+    let mut expected = Vec::new();
+    for (from, to) in [(start, split), (split, end)] {
+        let folder = saved.join(from.to_string());
+        fs::create_dir_all(&folder).unwrap();
+        let mut data = Vec::new();
+        let mut count = 0;
+        for row in rows.iter().filter(|row| (from..to).contains(&row.trade_ms)) {
+            let mut line = serde_json::to_vec(row).unwrap();
+            line.push(b'\n');
+            if (split..cut).contains(&row.trade_ms) {
+                expected.extend_from_slice(&line);
+            }
+            // Force the clip reader across concatenated gzip members.
+            let mut gzip = GzEncoder::new(&mut data, Compression::fast());
+            gzip.write_all(&line).unwrap();
+            gzip.finish().unwrap();
+            count += 1;
+        }
+        let receipt = json!({"from_ms":from,"to_ms":to,"rows":count,"bytes":data.len(),
+            "missing_bars":0,"schema_version":1,"sha256":format!("{:x}",Sha256::digest(&data))});
+        fs::write(folder.join("part.json"), receipt.to_string()).unwrap();
+        fs::write(folder.join("data.ndjson.gz"), data).unwrap();
+    }
+
+    // Make accidental network fallback fail before the first HTTP request.
+    fs::write(
+        dir.path().join("history-cooldowns.json"),
+        json!({"data.binance.vision":now_ms() + 60_000}).to_string(),
+    )
+    .unwrap();
+    let client = Client::open(dir.path()).await;
+    let query = |from, to| {
+        json!({"exchange":"binance","market":"futures","symbol":"sol/usdt",
+        "source":"archive","feed":"trades","from_ms":from,"to_ms":to})
+    };
+    let done = run_series(&client, query(start, cut), 5).await;
+    assert_ne!(done["key"], key);
+    assert_fully_reused(&done, 2);
+    assert_eq!(
+        done["rows"],
+        rows.iter().filter(|r| r.trade_ms < cut).count()
+    );
+    let target = dir.path().join(done["directory"].as_str().unwrap());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let name = format!("{start}/data.ndjson.gz");
+        assert_eq!(
+            fs::metadata(saved.join(&name)).unwrap().ino(),
+            fs::metadata(target.join(name)).unwrap().ino()
+        );
+    }
+    let file = format!("{split}/data.ndjson.gz");
+    let clipped = fs::read(target.join(&file)).unwrap();
+    let mut decoded = Vec::new();
+    MultiGzDecoder::new(clipped.as_slice())
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded, expected);
+    let part = client
+        .get(&format!(
+            "/history/series/{}/parts/{split}",
+            done["key"].as_str().unwrap()
+        ))
+        .await;
+    assert_eq!(part["to_ms"], cut);
+    assert_eq!(part["sha256"], format!("{:x}", Sha256::digest(&clipped)));
+
+    // Only the original part covers this suffix. Corrupt bytes outside the
+    // slice without changing its length. No replacement should be published.
+    let original = saved.join(file);
+    let mut data = fs::read(&original).unwrap();
+    data[4] ^= 1; // Change gzip MTIME without invalidating the compressed rows.
+    fs::write(original, data).unwrap();
+    let failed = run_series(&client, query(cut, end), 5).await;
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("Saved part {split} failed verification"))
+    );
+    assert_eq!(failed["parts"], 0);
+    assert!(
+        !dir.path()
+            .join(failed["directory"].as_str().unwrap())
+            .join(cut.to_string())
+            .exists()
+    );
+    client.close().await;
 }
 
 #[tokio::test]

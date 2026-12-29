@@ -131,7 +131,7 @@ fn initialize(dir: &Path, first: bool) -> Result<()> {
     Ok(())
 }
 
-fn load(path: &Path, start: u64, end: u64, version: u8) -> Result<(Receipt, File)> {
+pub(super) fn load(path: &Path, start: u64, end: u64, version: u8) -> Result<(Receipt, File)> {
     let meta = path.join(META);
     let data = path.join(DATA);
     let m = fs::symlink_metadata(&meta)?;
@@ -180,13 +180,13 @@ pub(super) fn open_saved(
     load(&path, start, u64::MAX, version).map_err(|_| conflict())
 }
 
-fn verify(
+pub(super) fn verify(
     path: &Path,
     start: u64,
     end: u64,
     version: u8,
     mut keep_going: impl FnMut() -> bool,
-) -> Result<Receipt> {
+) -> Result<(Receipt, File)> {
     let (receipt, mut f) = load(path, start, end, version)?;
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 256 << 10];
@@ -202,7 +202,7 @@ fn verify(
         format!("{:x}", hash.finalize()) == receipt.sha256,
         "Part checksum mismatch"
     );
-    Ok(receipt)
+    Ok((receipt, f))
 }
 
 pub(super) fn prepare(
@@ -217,7 +217,7 @@ pub(super) fn prepare(
     let path = dir.join(start.to_string());
     match fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_dir() => {
-            return verify(&path, start, end, version, keep_going).map(Part::Complete).map_err(|e| {
+            return verify(&path, start, end, version, keep_going).map(|(r, _)| Part::Complete(r)).map_err(|e| {
                 tracing::warn!(%e, start, "Server export verification failed");
                 ApiError::new(StatusCode::CONFLICT, format!("Saved part {start} failed verification. Inspect it on the server before retrying."))
             });
@@ -254,6 +254,32 @@ pub(super) fn prepare(
 }
 
 impl Stage {
+    pub(super) fn link(&self, source: &Path, verified: &File) -> Result<()> {
+        let output = self
+            .temp
+            .as_ref()
+            .context("Already published")?
+            .path()
+            .join(DATA);
+        fs::remove_file(&output)?;
+        fs::hard_link(source.join(DATA), &output)?;
+        let linked = fs::symlink_metadata(output)?;
+        let original = verified.metadata()?;
+        ensure!(
+            linked.is_file() && linked.len() == original.len(),
+            "Invalid saved file"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                linked.dev() == original.dev() && linked.ino() == original.ino(),
+                "Saved file changed during verification"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) async fn publish(&mut self, receipt: &Receipt) -> Result<(), ApiError> {
         let temp = self.temp.take().context("Already published")?;
         let path = self.path.clone();

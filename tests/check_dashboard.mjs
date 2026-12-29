@@ -612,6 +612,57 @@ try {
       Number(params.get("to_ms")) - Number(params.get("from_ms")) >= 365 * 86400000;
   }), "Saving History limits must refresh the catalog without losing dates or the selected instrument");
   assert(await run(async () => {
+    const {el, fill, select} = controls;
+    const day = 86400000;
+    const start = Date.UTC(serverNow() >= Date.UTC(2026, 11, 26) ? 2025 : 2023, 0, 1);
+    const end = start + 724 * day;
+    fill("history-from", iso(start));
+    fill("history-to", iso(start + 367 * day));
+    if (el("history-enqueue").hidden || !el("history-submit").classList.contains("primary")) return false;
+    fill("history-to", iso(end));
+    select("history-priority", "high");
+    const save = el("history-server-save");
+    if (save.disabled || !save.classList.contains("primary") || !el("history-enqueue").hidden || el("history-reuse").hidden ||
+        !el("history-conversion").parentElement.hidden || el("history-submit").hidden ||
+        !el("history-mode").textContent.includes("724 archive periods")) return false;
+    // Capture and abort the dashboard's actual requests before they reach a venue or write an export.
+    const send = window.fetch, calls = [];
+    try {
+      window.fetch = (url, init) => {
+        const dest = new URL(url, location.href);
+        if (dest.pathname.startsWith("/api/v1/history/") && !(dest.pathname.endsWith("/jobs") && init.method === "GET")) {
+          calls.push({dest, method: init.method, body: init.body});
+          if (init.method === "GET") el("history-cancel").click();
+          return send(url, {...init, signal: AbortSignal.abort()});
+        }
+        return send(url, init);
+      };
+      await el("history-search").onsubmit(new Event("submit"));
+      if (calls.length !== 1 || calls[0].method !== "GET" || !calls[0].dest.pathname.endsWith("/history/archives") ||
+          Number(calls[0].dest.searchParams.get("from_ms")) !== start ||
+          Number(calls[0].dest.searchParams.get("to_ms")) !== start + 31 * day ||
+          el("history-status").textContent !== "Check cancelled." || save.disabled) return false;
+      await save.onclick();
+      if (calls.length !== 2 || calls[1].method !== "POST" || !calls[1].dest.pathname.endsWith("/history/series")) return false;
+      const body = JSON.parse(calls[1].body);
+      return body.symbol === "SOLUSDT" && body.from_ms === start && body.to_ms === end &&
+        body.priority === "high" && body.conversion === "sequential";
+    } finally {
+      window.fetch = send;
+    }
+  }), "A 724-day check must be cancellable, with a separate one-click server export of the whole range");
+  assert(await run(async () => {
+    const {sources} = await historyGuide.getSources();
+    const offer = (venue, feed) => sources.find(s => s.exchange === venue && s.market === "futures")
+      .options.find(o => o.feed === feed && o.source === "archive");
+    const start = Date.UTC(2024, 1, 29, 15, 59, 59, 999), end = Date.UTC(2027, 0, 1);
+    const next = historyGuide.archiveCheckEnd;
+    return next(offer("okx", "trades"), start, end) === Date.UTC(2024, 2, 30, 16) &&
+      next(offer("gate", "trades"), start, end) === Date.UTC(2025, 2, 1) &&
+      next(offer("gate", "order_book"), start, end) === Date.UTC(2024, 2, 1, 15) &&
+      next(offer("binance", "trades"), start, start + 1) === start + 1;
+  }), "Check pages must respect exchange offsets, leap months, configured hourly limits and exclusive end times");
+  assert(await run(async () => {
     const {select, el} = controls;
     const {sources, server_export} = await historyGuide.getSources();
     const start = Date.UTC(2023, 0, 1), end = el("history-to");
@@ -649,6 +700,16 @@ try {
     return trades && !el("history-after-id").value && el("history-note").textContent.includes("open_ms") &&
       !el("history-server-option").hidden;
   }), "History should identify merge keys and discard aggregate cursors after changing feeds");
+  assert(await run(() => {
+    const {el, fill} = controls;
+    fill("history-from", iso(Date.UTC(2023, 0, 1)));
+    fill("history-to", iso(Date.UTC(2025, 0, 1)));
+    if (!el("history-submit").hidden || !el("history-direct").hidden || !el("history-enqueue").hidden ||
+        el("history-server-save").disabled || !el("history-server-save").classList.contains("primary")) return false;
+    fill("history-to", iso(Date.UTC(2023, 0, 2)));
+    return !el("history-submit").hidden && !el("history-direct").hidden && !el("history-enqueue").hidden &&
+      !el("history-server-save").classList.contains("primary");
+  }), "Long Kline ranges should only offer server export and restore direct actions after shortening");
   await run(() => {
     performance.clearResourceTimings();
     controls.el("refresh").click();

@@ -129,13 +129,14 @@
           <div id="history-options" hidden>
             <div><label for="history-priority">Priority</label><select id="history-priority"></select></div>
             <div><label for="history-conversion">Archive conversion</label><select id="history-conversion"></select></div>
-            <p class="sub" id="history-mode"></p>
+            <p class="sub" id="history-mode" aria-live="polite"></p>
             <button type="button" id="history-enqueue" hidden>Add to queue</button>
           </div>
           <div id="history-server-option" hidden>
             <p class="sub" id="history-server-hint"><strong>Multi-year export</strong> · Save NDJSON.gz parts on the server, one at a time. No browser download.
-              <span id="history-server-budget"></span> Saved parts use persistent storage and leave at least 2 GiB free. Repeat the same range to resume.</p>
-            <button type="button" id="history-server-save" aria-describedby="history-server-hint" disabled>Save on server</button>
+              <span id="history-reuse" hidden></span> Repeat the same range to resume.
+              <span id="history-server-budget"></span> Saved parts use persistent storage and leave at least 2 GiB free.</p>
+            <button type="button" id="history-server-save" aria-describedby="history-mode history-server-hint" disabled>Save on server</button>
           </div>
           <div class="two" id="history-resume" hidden>
             <div>

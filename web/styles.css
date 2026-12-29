@@ -266,6 +266,7 @@ pre { font: 13px/1.6 var(--mono); padding: 14px; background: var(--bg); overflow
 #history-results .hint { margin-top: 4px; }
 #history-results > .hint { padding-inline: 20px; }
 #history-files { margin-top: 14px; border-top: 1px solid var(--line); max-height: 50vh; overflow: auto; }
+#history-files > div > button { margin: 12px 20px; }
 #history-files td .row { gap: 10px; }
 #history-files .schema-link { white-space: nowrap; }
 #history-queue { margin-block: 16px; scroll-margin: 12px; }
@@ -287,6 +288,9 @@ pre { font: 13px/1.6 var(--mono); padding: 14px; background: var(--bg); overflow
 #history-series p:empty { display: none; }
 @media (min-width: 901px) {
   #history-jobs td:nth-child(3) { width: 35%; }
+}
+@media (min-width: 1011px) {
+  #history-options:has(> div[hidden]):has(> button[hidden]) #history-mode { grid-column: 2 / -1; align-self: center; }
 }
 .history-queue-heading { padding: 14px 20px; }
 .history-queue-heading h2 { font-size: 16px; }

@@ -53,6 +53,7 @@ fn source_catalog(app: &App, limits: RangeLimits) -> Json<Value> {
         "range_defaults": RangeLimits::default(),
         "range_maxima": RangeLimits::MAX,
         "server_export": true,
+        "server_export_reuse": true,
     }))
 }
 
@@ -508,21 +509,25 @@ pub(super) async fn download(
     Ok(response.map(|body| delivery::direct(app.history, app.stop, revoked, body, slot, transfer)))
 }
 
-fn filename(q: &Request) -> String {
+fn stream_name(q: &Request) -> String {
     let label = |v: Value| v.as_str().unwrap_or_default().to_owned();
     let mut feed = label(json!(q.feed));
     if let Some(interval) = &q.kline_interval {
         feed.push('-');
         feed.push_str(interval);
     }
-    let series = format!(
+    format!(
         "{}-{}-{}-{}-{}",
         q.exchange,
         label(json!(q.market)),
         q.symbol,
         feed,
         label(json!(q.source)),
-    );
+    )
+}
+
+fn filename(q: &Request) -> String {
+    let series = stream_name(q);
     if q.feed == Feed::Kline
         && let Some(date) = crate::download::utc_day(q.from_ms, q.window().end)
     {

@@ -1,5 +1,7 @@
 //! A long export uses one transient queue slot at a time. Completed parts
 //! live outside the scratch queue. Their receipts are the resume cursor.
+mod clip;
+mod reuse;
 mod storage;
 
 use super::{ApiError, App, Plan, Request, delivery, execute, filename, jobs, klines, queue};
@@ -37,6 +39,9 @@ struct Status {
     parts: u64,
     rows: u64,
     bytes: u64,
+    reused_parts: u64,
+    reused_rows: u64,
+    reused_bytes: u64,
     missing_bars: u64,
     job_id: Option<String>,
     error: Option<String>,
@@ -92,6 +97,9 @@ impl Run {
                 parts: 0,
                 rows: 0,
                 bytes: 0,
+                reused_parts: 0,
+                reused_rows: 0,
+                reused_bytes: 0,
                 missing_bars: 0,
                 job_id: None,
                 error: None,
@@ -262,10 +270,12 @@ impl Run {
             .to_owned();
         let end = self.request.window().end;
         let mut remaining = self.request.clone();
+        let mut saved = reuse::Catalog::find(self, &base, app, revoked).await?;
         loop {
             if self.cancel.is_cancelled() || revoked.is_cancelled() || app.stop.is_cancelled() {
                 return Err(queue::cancelled());
             }
+            let source = saved.select(&mut plan, end);
             let part_end = plan.request.window().end;
             let slot = app.history.submit(&plan, true)?;
             slot.job
@@ -278,7 +288,7 @@ impl Run {
                 p.part_to_ms = part_end;
             }
             let mut result = 'work: {
-                let part = self.part(app, revoked, &slot, plan, &base);
+                let part = self.part(app, revoked, &slot, plan, &base, source);
                 tokio::pin!(part);
                 let stopped = tokio::select! {
                     biased;
@@ -297,14 +307,14 @@ impl Run {
             };
             // Once a whole part is synced, finish the atomic publication
             // even if a stop arrives. Never detach a publisher on cancellation.
-            if let Ok((Some(stage), receipt)) = &mut result {
+            if let Ok((Some(stage), receipt, _)) = &mut result {
                 stage.publish(receipt).await?;
             }
             if result.is_err() {
                 slot.job.cancel.cancel();
             }
             drop(slot);
-            let (_, part) = result?;
+            let (_, part, reused) = result?;
             {
                 let mut p = self.progress.lock().unwrap();
                 p.job_id = None;
@@ -313,6 +323,11 @@ impl Run {
                 p.parts += 1;
                 p.bytes += part.bytes;
                 p.rows += part.rows;
+                if reused {
+                    p.reused_parts += 1;
+                    p.reused_rows += part.rows;
+                    p.reused_bytes += part.bytes;
+                }
                 p.missing_bars += part.missing_bars;
             }
             if part.to_ms == end {
@@ -332,7 +347,8 @@ impl Run {
         slot: &queue::Permit,
         plan: Plan,
         base: &std::path::Path,
-    ) -> Result<(Option<storage::Stage>, storage::Receipt), ApiError> {
+        source: Option<reuse::Saved>,
+    ) -> Result<(Option<storage::Stage>, storage::Receipt, bool), ApiError> {
         slot.wait(app, revoked).await?;
         let job = &slot.job;
         let range = plan.request.window();
@@ -353,9 +369,19 @@ impl Run {
         .await
         .map_err(anyhow::Error::from)??;
         let (stage, file) = match existing {
-            storage::Part::Complete(receipt) => return Ok((None, receipt)),
+            storage::Part::Complete(receipt) => return Ok((None, receipt, true)),
             storage::Part::Pending(stage, file) => (stage, file),
         };
+        if let Some(source) = source {
+            let app = app.clone();
+            let worker = job.clone();
+            let (stage, receipt) = tokio::task::spawn_blocking(move || {
+                source.reuse(&app, &worker, stage, file, &plan.request, version)
+            })
+            .await
+            .map_err(anyhow::Error::from)??;
+            return Ok((Some(stage), receipt, true));
+        }
         app.engine
             .series_scratch(app.host.borrow().history_free(), 65536)
             .ok_or_else(jobs::space)?;
@@ -372,6 +398,6 @@ impl Run {
         let digest = job.take_period_digest(bytes)?;
         let summary = job.summary();
         let receipt = storage::Receipt::new(range, bytes, summary, digest, version);
-        Ok((Some(stage), receipt))
+        Ok((Some(stage), receipt, false))
     }
 }
