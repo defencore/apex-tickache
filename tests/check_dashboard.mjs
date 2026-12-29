@@ -443,6 +443,24 @@ try {
       command.includes("--dump-header -") &&
       command.includes("/replay/stream?after_id=18446744073709551614&through_id=18446744073709551615");
   }), "Sealed replay must offer a file command without an inactive test button");
+  await run(() => controls.select("api-operation", "historyResources"));
+  await wait("#api-resource-scratch_bytes");
+  assert(await run(() => {
+    const {fill, el} = controls;
+    fill("api-resource-scratch_bytes", "17179869184");
+    const command = el("api-command").textContent;
+    return command.includes("/history/resources") && command.includes('"scratch_bytes": 17179869184') &&
+      command.includes('"raw_cache_limit": 268435456') && document.querySelector(".api-test").hidden;
+  }), "Resource limit commands must include all five values and require explicit execution");
+  await run(() => controls.select("api-operation", "historyLimits"));
+  await wait("#api-range-daily_files");
+  assert(await run(() => {
+    const {fill, el} = controls;
+    fill("api-range-daily_files", "367");
+    const command = el("api-command").textContent;
+    return command.includes("/history/limits") && command.includes('"daily_files": 367') &&
+      command.includes('"hourly_files": 24') && document.querySelector(".api-test").hidden;
+  }), "History limit changes should be copy-only with a complete JSON body");
   await run(() => controls.select("api-operation", "historyDownload"));
   await wait("#api-history-source");
   assert(await run(() => {
@@ -456,20 +474,180 @@ try {
     select("api-feed", "trades");
     return before && !command.textContent.includes("after_id=");
   }), "History download should display headers and preserve only applicable cursors");
+  await run(() => controls.select("api-operation", "historySeries"));
+  await wait("#api-history-source");
+  assert(await run(() => {
+    const {select, fill, el} = controls;
+    select("api-source", "binance-futures");
+    select("api-feed", "trades");
+    fill("api-symbol", "SOLUSDT");
+    const start = Date.UTC(2023, 0, 1), end = Date.UTC(2025, 0, 1);
+    fill("api-from", iso(start));
+    fill("api-to", iso(end));
+    const command = el("api-command").textContent;
+    const archive = command.includes("--request POST") && command.includes("/history/series") &&
+      command.includes('"from_ms": ' + start) && command.includes('"to_ms": ' + end) &&
+      command.includes('"source": "archive"') && command.includes('"conversion": "sequential"') &&
+      !command.includes("--output") && document.querySelector(".api-test").hidden &&
+      el("api-history-conversion").parentElement.hidden;
+    select("api-feed", "kline");
+    fill("api-from", iso(start));
+    fill("api-to", iso(end));
+    const candles = el("api-command").textContent;
+    fill("api-from", iso(end));
+    return archive && candles.includes('"source": "samples"') && candles.includes('"kline_interval"') &&
+      candles.includes('"from_ms": ' + start) && el("api-copy").disabled;
+  }), "Server export commands must accept multiple years without a browser transfer and still validate the UTC range");
+  await run(() => controls.select("api-operation", "historySeriesCancel"));
+  await until(() => run(() => controls.el("api-hint").textContent.includes("No server export")), "empty server export queue");
+  assert(await run(() => controls.el("api-copy").disabled && document.querySelector(".api-test").hidden),
+    "Cancel requires an actual running server export");
+  for (const [operation, download] of [["historyPart", false], ["historyPartDownload", true]]) {
+    await run(id => controls.select("api-operation", id), operation);
+    await wait("#api-series-key");
+    assert(await run(file => {
+      const {el, fill} = controls;
+      const ms = Date.UTC(2024, 0, 1);
+      const key = "binance-futures-SOLUSDT-kline-1d-samples-" + ms + "-" + Date.UTC(2026, 0, 1) + "-v2";
+      fill("api-series-key", key);
+      fill("api-series-from", String(ms));
+      const command = el("api-command").textContent;
+      const path = "/history/series/" + key + "/parts/" + ms;
+      const ok = command.includes(file ? path + "/download" : path) &&
+        command.includes("--output") === file && document.querySelector(".api-test").hidden === file;
+      fill("api-series-key", "../" + key);
+      return ok && el("api-copy").disabled;
+    }, download), "Saved parts should use a durable key, a UTC cursor and a safe download filename");
+  }
   await run(() => controls.show("history"));
   await wait("#history-feed option");
   await wait("#history-refresh:enabled");
+  await wait("#history-resources:enabled");
+  await wait("#history-updated:not(:empty)");
+  assert(await run(async () => {
+    const {el} = controls;
+    const updated = el("history-updated").textContent;
+    const separateClocks = el("refreshed").hidden && /^Queue updated \d\d:\d\d:\d\d UTC$/.test(updated);
+    // A recorder error must not suppress the independent History view.
+    showProblem("Recorder status unavailable.");
+    const visible = !el("history").hidden && !el("problem").hidden;
+    await refresh(true);
+    return separateClocks && visible && el("problem").hidden && !el("history").hidden;
+  }), "History should stay visible and recover independently from a recorder status failure");
+  await wait("#history-refresh:enabled");
+  assert(await run(() => {
+    const {el} = controls;
+    const beforeResults = el("history-queue").compareDocumentPosition(el("history-results")) & Node.DOCUMENT_POSITION_FOLLOWING;
+    const empty = el("history-counts").textContent.includes("0 waiting");
+    el("history-resources").click();
+    return !!beforeResults && empty && !el("history-settings").disabled;
+  }), "Keep queue controls above the archive list and separate from range limits");
+  await wait("#history-resource-dialog[open]");
+  assert(await run(() => {
+    const {el, fill} = controls;
+    const form = el("history-resource-form");
+    fill("history-scratch", "0.5");
+    const blocked = !form.checkValidity();
+    fill("history-scratch", "16");
+    fill("history-input", "2.5");
+    fill("history-output", "5");
+    fill("history-raw", "128");
+    fill("history-cpu", "30");
+    const valid = form.checkValidity();
+    form.requestSubmit();
+    return blocked && valid;
+  }), "Resources must reject oversized caches and support fractional rates");
+  await wait("#history-resource-dialog:not([open])");
+  assert(await run(async () => {
+    const {resource_limits: r} = await request("/history/jobs");
+    return r.scratch_bytes === 16 * 1024 ** 3 && r.raw_cache_limit === 128 * 1024 ** 2 &&
+      r.download_bytes_per_second === 2.5 * 1024 ** 2 && r.output_bps === 5 * 1024 ** 2 && r.cpu_percent === 30;
+  }), "The server must receive exact byte values");
+  await run(() => controls.el("history-resources").click());
+  await wait("#history-resource-dialog[open]");
+  assert(await run(() => {
+    const {el} = controls;
+    const saved = el("history-scratch").valueAsNumber === 16;
+    el("history-resource-defaults").click();
+    const defaults = el("history-scratch").valueAsNumber === 1 && el("history-input").valueAsNumber === 4;
+    el("history-resource-form").requestSubmit();
+    return saved && defaults;
+  }), "Reopening must show saved resources and allow restoring startup defaults");
+  await wait("#history-resource-dialog:not([open])");
+  await run(() => {
+    const {el, fill, select} = controls;
+    select("history-exchange", "binance");
+    select("history-market", "futures");
+    select("history-feed", "trades");
+    select("history-source", "archive");
+    fill("history-symbol", "SOLUSDT");
+    el("history-last-year").click();
+  });
+  await wait("#history-limit-dialog[open]");
+  assert(await run(() => {
+    const {el, fill} = controls;
+    const year = new Date(serverNow()).getUTCFullYear();
+    const previous = el("history-from").valueAsNumber === Date.UTC(year - 1, 0, 1) &&
+      el("history-to").valueAsNumber === Date.UTC(year, 0, 1);
+    const limits = () => ["daily", "monthly", "hourly", "kline"].map(key => el("history-limit-" + key).value).join("/");
+    const preset = limits() === "367/13/24/366";
+    fill("history-limit-daily", "368");
+    const invalid = !el("history-limit-form").checkValidity();
+    el("history-limit-defaults").click();
+    const defaults = limits() === "31/3/24/31";
+    el("history-limit-year").click();
+    el("history-limit-form").requestSubmit();
+    return previous && preset && invalid && defaults;
+  }), "Last year should respect UTC dates and present editable limits before any download");
+  await wait("#history-limit-dialog:not([open])");
+  assert(await run(async () => {
+    const {el} = controls;
+    const {range_limits, sources} = await historyGuide.getSources();
+    const offer = sources.find(s => s.exchange === "binance" && s.market === "futures")
+      .options.find(o => o.feed === "trades" && o.source === "archive");
+    const params = historyGuide.buildQuery("binance", "futures", offer, el("history-symbol").value,
+      el("history-from").valueAsNumber, el("history-to"));
+    return range_limits.daily_files === 367 && offer.max_files === 367 &&
+      params.get("symbol") === "SOLUSDT" && el("history-source").value === "archive" &&
+      Number(params.get("to_ms")) - Number(params.get("from_ms")) >= 365 * 86400000;
+  }), "Saving History limits must refresh the catalog without losing dates or the selected instrument");
+  assert(await run(async () => {
+    const {select, el} = controls;
+    const {sources, server_export} = await historyGuide.getSources();
+    const start = Date.UTC(2023, 0, 1), end = el("history-to");
+    end.valueAsNumber = Date.UTC(2025, 0, 1);
+    const archive = sources.find(s => s.exchange === "binance" && s.market === "futures")
+      .options.find(o => o.feed === "trades" && o.source === "archive");
+    const build = server => historyGuide.buildQuery("binance", "futures", archive, "SOLUSDT", start, end, "", server);
+    if (!server_export || el("history-server-option").hidden || el("history-server-save").disabled ||
+        !el("history-series").hidden || Number(build(true).get("from_ms")) !== start) return false;
+    try {
+      build(false);
+      return false;
+    } catch (error) {
+      if (!error.message.includes("Save on server")) return false;
+    }
+    select("history-exchange", "gate");
+    select("history-market", "futures");
+    select("history-feed", "order_book");
+    select("history-source", "archive");
+    if (el("history-last-year").hidden) return false;
+    el("history-last-year").click();
+    return !el("history-limit-dialog").open && !el("history-server-option").hidden &&
+      end.valueAsNumber - el("history-from").valueAsNumber >= 365 * 86400000;
+  }), "Keep individual request limits and offer year selection for server exports of hourly archives");
   assert(await run(() => {
     const {select, el, fill} = controls;
     select("history-exchange", "binance");
     select("history-market", "futures");
     select("history-feed", "agg_trades");
     select("history-source", "recent");
-    const trades = el("history-note").textContent.includes("native ID");
+    const trades = el("history-note").textContent.includes("native ID") && el("history-server-option").hidden;
     fill("history-after-id", "18446744073709551614");
     select("history-feed", "kline");
     select("history-source", "samples");
-    return trades && !el("history-after-id").value && el("history-note").textContent.includes("open_ms");
+    return trades && !el("history-after-id").value && el("history-note").textContent.includes("open_ms") &&
+      !el("history-server-option").hidden;
   }), "History should identify merge keys and discard aggregate cursors after changing feeds");
   await run(() => {
     performance.clearResourceTimings();

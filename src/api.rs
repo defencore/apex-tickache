@@ -240,6 +240,8 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
             header::HeaderName::from_static("x-history-id-gap"),
             header::HeaderName::from_static("x-manifest-version"),
             header::HeaderName::from_static("x-history-rows"),
+            header::HeaderName::from_static("x-history-schema-version"),
+            header::HeaderName::from_static("x-history-sha256"),
             header::HeaderName::from_static("x-history-missing"),
             header::HeaderName::from_static("x-history-first-ms"),
             header::HeaderName::from_static("x-history-last-ms"),
@@ -249,6 +251,16 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
         .allow_private_network(true)
         .max_age(Duration::from_secs(300));
     let history_jobs = Router::new()
+        .route("/history/series", post(history::series::submit))
+        .route("/history/series/{id}", delete(history::series::cancel))
+        .route(
+            "/history/series/{key}/parts/{from_ms}",
+            get(history::series::receipt),
+        )
+        .route(
+            "/history/series/{key}/parts/{from_ms}/download",
+            get(history::series::download),
+        )
         .route("/history/download", get(history::download))
         .route(
             "/history/jobs",
@@ -280,6 +292,8 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
         )
         .route("/pairs", get(pairs))
         .route("/history/sources", get(history::sources))
+        .route("/history/limits", post(history::update_limits))
+        .route("/history/resources", post(history::queue::update_resources))
         .route("/history/archives", get(history::archives))
         .merge(history_jobs)
         .route("/metrics", get(prometheus::scrape))

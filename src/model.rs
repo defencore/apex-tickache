@@ -464,7 +464,7 @@ pub(crate) enum MemberDigest {
 }
 
 impl MemberDigest {
-    fn parse(text: Option<&str>) -> Self {
+    pub(crate) fn parse(text: Option<&str>) -> Self {
         let Some(text) = text else {
             return Self::Legacy;
         };
@@ -477,8 +477,9 @@ impl MemberDigest {
             _ => None,
         };
         let mut bytes = [0; 32];
-        for (out, pair) in bytes.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
-            let (Some(high), Some(low)) = (nibble(pair[0]), nibble(pair[1])) else {
+        let (pairs, _) = text.as_bytes().as_chunks::<2>();
+        for (out, &[hi, lo]) in bytes.iter_mut().zip(pairs) {
+            let (Some(high), Some(low)) = (nibble(hi), nibble(lo)) else {
                 return Self::Invalid;
             };
             *out = high << 4 | low;

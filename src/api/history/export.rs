@@ -7,6 +7,7 @@ mod limits;
 mod worker;
 
 pub(crate) use input::Cache as RawCache;
+pub(super) use input::MAX_STAGED_FILES;
 #[cfg(unix)]
 pub(crate) use worker::worker_main;
 
@@ -27,7 +28,7 @@ pub(crate) fn validate_worker() -> anyhow::Result<()> {
 
 use super::{
     ApiError, App, Archive, Client, MAX_FILE, Plan, missing,
-    queue::{Conversion, CpuBudget, Job, Permit, Queue, Reservation},
+    queue::{Conversion, CpuBudget, Job, Permit, Queue, Reservation, Stage},
     too_large,
 };
 use crate::{
@@ -250,6 +251,8 @@ impl Output {
     }
 
     fn convert(&mut self, mut staged: Staged, plan: &Plan) -> Result<u64, ApiError> {
+        let job = self.control.job.clone();
+        let _conversion = job.stage(Stage::Converting, &staged.file);
         // Do not charge download time to the conversion budget.
         self.cpu = self
             .control

@@ -2,13 +2,13 @@
 
 Use this optional profile when the recorder shares a small VPS with archive conversions. The standard unit leaves the cgroup filesystem read-only and hard limits disabled. The profile keeps the recorder in the service's `recorder` subgroup and puts archive workers in its sibling `history`. The worker waits for a request until its admission checks pass.
 
-Start with a [low-priority sequential export](../README.md#queue-historical-exports) to limit temporary disk use and save progress after each complete period. Check [application limits](../README.md#protect-live-recording-during-exports) before adding kernel limits. All priorities share the same resource budget.
+Choose a [low-priority sequential job](../README.md#queue-historical-exports) to checkpoint a temporary result after each complete archive period. For a long date range choose [Save on server](../README.md#save-history-on-the-server) to keep completed parts indefinitely. Check [application limits](../README.md#protect-live-recording-during-exports) before adding kernel limits. All priorities share the same resource budget.
 
 ## What the limits cover
 
 The kernel applies a single budget to all History processes in the worker subgroup, including any overlapping archive scans. The recorder keeps its own live streams, downloader, checksums, result file writes and HTTP transfers. Those operations still use Tickache's application limits. A worker block I/O cap only affects requests charged to the worker on the selected device. It cannot cap those parent writes, page cache hits or network traffic.
 
-The recorder checks multi-file exports in groups of up to three archives. It yields the execution slot between groups to eligible waiting work. The 30-second preflight budget includes host permit waits and excludes time given to another job. If a job fails with status 504, reduce the range or retry later.
+The recorder checks multi-file exports in groups of up to three archives. It yields the execution slot between groups to eligible waiting work. The export preflight budget starts at 30 seconds and adds one second per file beyond 31. It includes host permit waits and excludes time paused for critical load or given to another job. Interactive listings use the same formula for their overall deadline and report incomplete checks as `unknown`. [History range settings](../README.md#history-range-settings) bound each ordinary request and can reduce the size of a server export part. They do not cap the full server export. Storage, CPU and network limits still apply. If a job fails with status 504, reduce the range or retry later.
 
 Public REST queries run in the recorder, outside the archive worker subgroup. Follow the [public History request limits](../README.md#download-historical-data) even when cgroup limits are enabled. Split MEXC Spot aggregate intervals at one hour. For Binance recent aggregates, follow `next_after_id` only after committing the returned rows. Check `id_gap` separately from the page limit. A full Bybit page can omit fills at its first millisecond, even with a matching lower bound.
 
@@ -26,6 +26,8 @@ The adaptive governor still backs off under pressure. With this profile it measu
 The kernel can briefly exceed the memory cap during reclaim. A worker that runs out of memory can be killed, failing that export. Its in-flight output is discarded on a background job. For a direct download, discard the incomplete transfer. Existing charges incurred during process startup can remain with the recorder until freed. These limits manage resources within a trusted service. All processes use the same service identity.
 
 ## Prepare the host
+
+For [multi-year server exports](../README.md#save-history-on-the-server), budget for all published parts plus the shared History scratch space, live recordings and free-space reserve. Server exports use scratch space for inputs only. Output stays under `TICKACHE_DATA_DIR/exports` on the same filesystem until you remove it. The live cache size limit does not apply to these files. The output and its temporary inputs preserve at least 2 GiB of free space or the live reserve plus 64 MiB, whichever is larger. Inspect free space on the recorder and its backing storage before starting. A container's filesystem can report more free space than the host volume or thin pool can supply.
 
 Use systemd 254 or newer with a unified cgroup v2 mount at `/sys/fs/cgroup`. The sample expects the [standard service](../deploy/apex-tickache.service) in `system.slice`, an unprivileged service identity and an ordinary host cgroup namespace. A container with a read-only cgroup mount or no delegation cannot use this profile.
 
@@ -84,6 +86,9 @@ Compare those counters with the queue using **API → History → Export queue**
 ```sh
 tickache_read "$API/history/jobs" | jq '{
   server_ms,
+  server_export: (.server_export | if . then
+    {key, schema_version, state, job_id, next_ms, to_ms, parts, rows,
+     bytes, missing_bars, error, retry_at_ms} else null end),
   limits: (.limits | {pressure, effective_cpu_percent, effective_download_bps,
                       output_bps, used_bytes, scratch_bytes}),
   jobs: [.jobs[] | {id, state, converted, reused_periods, checkpoint_files,
@@ -93,7 +98,9 @@ tickache_read "$API/history/jobs" | jq '{
 
 The queue reports application targets. The kernel caps remain in force when those targets change. At `critical` pressure the service holds new input and conversion automatically. A job may still say `running`. Wait for pressure to fall. Only a manually paused job needs **Resume**.
 
-For Kline exports, compare `checkpoint_next_ms` with `effective_to_ms` to track the remaining range. Identical requests can share a waiting job before it selects its closing boundary. Once selected, that boundary survives retries and restarts, even if a missing or damaged file forces the download to start over. Submit a new request after rollover to include a newly closed candle. Use the recorder's `server_ms` as the UTC time reference.
+For **Save on server**, compare `server_export.next_ms` with `to_ms` to track committed work. Match `job_id` to the transient job for the current part. `limits.used_bytes` covers scratch usage. Monitor free space separately as saved parts accumulate. Keep the returned `key` and effective bounds so a [consumer can read committed parts](../README.md#read-saved-history-parts) even after a restart. To continue interrupted work, submit the same export again. The recorder verifies previously published parts and restarts the first unfinished part.
+
+For temporary queued Kline exports, compare `checkpoint_next_ms` with `effective_to_ms` to track the remaining range. Identical requests can share a waiting job before it selects its closing boundary. Once selected, that boundary survives retries and restarts, even if a missing or damaged file forces the download to start over. Submit a new request after rollover to include a newly closed candle. Use the recorder's `server_ms` as the UTC time reference.
 
 If startup fails, inspect `journalctl -u apex-tickache.service -b`. To roll back, move the drop-in outside the unit's drop-in directory, clear the cgroup, memory and device settings from the environment file, reload systemd and restart the unit. The separate worker process can remain enabled without kernel caps.
 

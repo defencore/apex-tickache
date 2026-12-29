@@ -1,13 +1,13 @@
-//! One budget per recorder. Raw files and downloadable results share a byte
-//! limit. An open download keeps its reservation even after the job expires.
+//! Raw files and temporary results share one byte limit per recorder. An open
+//! download keeps its reservation even after the job expires. Persistent
+//! series results use physical disk claims without consuming this budget.
 #[cfg(test)]
 mod tests;
 
-use super::{ApiError, Job, StatusCode};
+use super::{ApiError, Job, Policy, StatusCode, settings::Budget};
 use crate::engine::Engine;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use std::{
-    env,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -16,6 +16,7 @@ use std::{
 };
 
 pub(super) struct Limits {
+    pub config: Budget,
     pub level: u8,
     pub age_ms: u64,
     pub input_rate: u64,
@@ -49,10 +50,8 @@ impl PreflightClock {
 }
 
 pub(super) struct Resources {
-    pub scratch: u64,
+    pub policy: Arc<Policy>,
     pub used: AtomicU64,
-    pub bps: u64,
-    pub percent: u64,
     started: Instant,
     pressure: AtomicU64,
     preflight: Mutex<PreflightClock>,
@@ -61,24 +60,11 @@ pub(super) struct Resources {
 }
 
 impl Resources {
-    pub(super) fn configured() -> Result<Self> {
-        fn positive(key: &str, default: u64) -> Result<u64> {
-            let n = match env::var(key) {
-                Ok(value) => value.parse().with_context(|| format!("Invalid {key}"))?,
-                Err(env::VarError::NotPresent) => default,
-                Err(err) => return Err(err.into()),
-            };
-            ensure!(n > 0, "{key} must be positive");
-            Ok(n)
-        }
-        let percent = positive("TICKACHE_HISTORY_CPU_PERCENT", 40)?;
-        ensure!(percent <= 100, "TICKACHE_HISTORY_CPU_PERCENT must be 1–100");
+    pub(super) fn new(policy: Arc<Policy>) -> Self {
         let started = Instant::now();
-        Ok(Self {
-            scratch: positive("TICKACHE_HISTORY_SCRATCH_BYTES", 1 << 30)?,
-            bps: positive("TICKACHE_HISTORY_DOWNLOAD_BPS", 4 << 20)?,
+        Self {
+            policy,
             used: AtomicU64::default(),
-            percent,
             started,
             preflight: Mutex::new(PreflightClock {
                 accrued: Duration::ZERO,
@@ -88,7 +74,11 @@ impl Resources {
             resumed: tokio::sync::Notify::new(),
             pressure: AtomicU64::default(),
             next_cpu: Mutex::new(Instant::now()),
-        })
+        }
+    }
+
+    pub(super) fn scratch(&self) -> u64 {
+        self.policy.get().scratch_bytes
     }
 
     // Keep the level and its monotonic timestamp in one atomic sample.
@@ -118,13 +108,17 @@ impl Resources {
         } else {
             (sample & 3) as u8
         };
+        let config = self.policy.get();
+        let bps = config.download_bytes_per_second;
+        let percent = config.cpu_percent;
         let (input_rate, cpu_percent) = match level {
-            0 => (self.bps, self.percent),
-            1 => ((self.bps / 2).max(1), self.percent.min(20)),
-            2 => ((self.bps / 4).clamp(1, 512 << 10), self.percent.min(10)),
+            0 => (bps, percent),
+            1 => ((bps / 2).max(1), percent.min(20)),
+            2 => ((bps / 4).clamp(1, 512 << 10), percent.min(10)),
             _ => (0, 0),
         };
         Limits {
+            config,
             level,
             age_ms,
             input_rate,
@@ -152,7 +146,7 @@ pub(crate) struct Reservation {
 fn full() -> ApiError {
     ApiError::new(
         StatusCode::INSUFFICIENT_STORAGE,
-        "History storage limit reached. Remove completed jobs or select a shorter period.",
+        "History storage limit reached. Increase temporary disk in Resource limits, remove completed jobs or select a shorter period.",
     )
 }
 
@@ -188,10 +182,8 @@ impl Reservation {
             return Ok(());
         }
         let delta = bytes - self.bytes;
-        self.budget
-            .used
-            .fetch_update(Relaxed, Relaxed, |used| used.checked_add(delta))
-            .map_err(|_| anyhow::anyhow!("History reservation overflow"))?;
+        self.reserve(delta, self.budget.used.load(Relaxed), u64::MAX)
+            .ok_or_else(|| anyhow::anyhow!("History reservation overflow"))?;
         self.bytes = bytes;
         Ok(())
     }
@@ -204,7 +196,7 @@ impl Reservation {
         }
         let budget = &self.budget;
         let mut used = budget.used.load(Relaxed);
-        let free = budget.scratch.saturating_sub(used);
+        let free = budget.scratch().saturating_sub(used);
         if bytes > free {
             if let Some(raw) = self.raw.upgrade() {
                 raw.evict(bytes - free);
@@ -214,25 +206,29 @@ impl Reservation {
         self.claim(bytes, used)
     }
 
-    fn claim(&mut self, bytes: u64, mut used: u64) -> Result<(), ApiError> {
+    fn claim(&mut self, bytes: u64, used: u64) -> Result<(), ApiError> {
+        // Serialize only the actual claim with a live policy change.
+        let policy = self.budget.policy.guard();
+        self.reserve(bytes, used, policy.scratch_bytes)
+            .ok_or_else(full)?;
+        self.bytes += bytes;
+        Ok(())
+    }
+
+    fn reserve(&self, bytes: u64, mut used: u64, limit: u64) -> Option<()> {
         // Reuse the first sample in the common case. Another downloader or
         // converter can change the shared budget between the check and claim.
         loop {
-            let next = used
-                .checked_add(bytes)
-                .filter(|&n| n <= self.budget.scratch)
-                .ok_or_else(full)?;
+            let next = used.checked_add(bytes).filter(|&n| n <= limit)?;
             match self
                 .budget
                 .used
                 .compare_exchange_weak(used, next, Relaxed, Relaxed)
             {
-                Ok(_) => break,
+                Ok(_) => return Some(()),
                 Err(current) => used = current,
             }
         }
-        self.bytes += bytes;
-        Ok(())
     }
 }
 
@@ -242,13 +238,53 @@ impl Drop for Reservation {
     }
 }
 
+#[tokio::test]
+async fn persistent_output_leaves_the_entire_scratch_budget_for_inputs() -> Result<()> {
+    use super::{Priority, Queue, tests::submit};
+    let queue = Queue::configured()?;
+    let slot = submit(&queue, Priority::Normal, true).unwrap();
+    let quota = queue.resources.scratch();
+    let mut input = slot.job.reserve();
+    input.grow(quota).unwrap();
+    assert!(slot.job.grow_output(1).await.is_err());
+    slot.job.series_id.set(slot.job.id.clone()).unwrap();
+    slot.job.grow_output(quota).await.unwrap();
+    assert_eq!(queue.resources.used.load(Relaxed), quota);
+    assert!(slot.job.check_capacity(1).is_err());
+    assert!(input.grow(1).is_err());
+    queue.resources.record_pressure(Instant::now(), 3);
+    assert_eq!(slot.job.input_rate(), 0);
+    drop(input);
+    assert_eq!(queue.resources.used.load(Relaxed), 0);
+    Ok(())
+}
+
 impl Job {
+    pub(in crate::api::history) fn persistent_export(&self) -> bool {
+        self.direct && self.series_id.get().is_some()
+    }
+
+    pub(in crate::api::history) fn claim_write(
+        &self,
+        app: &super::App,
+        bytes: u64,
+    ) -> Option<crate::metrics::HistoryWrite> {
+        let host = app.host.borrow();
+        if self.persistent_export() {
+            app.engine.series_write(&host, bytes)
+        } else {
+            app.engine.history_write(&host, bytes)
+        }
+    }
+
     pub(in crate::api::history) async fn grow_output(&self, bytes: u64) -> Result<(), ApiError> {
-        if bytes == 0 {
+        // Only the saved output is exempt. The downloader must still grow
+        // its own reservation for every input, even when this job is direct.
+        if bytes == 0 || self.persistent_export() {
             return Ok(());
         }
         let mut used = self.resources.used.load(Relaxed);
-        let free = self.resources.scratch.saturating_sub(used);
+        let free = self.resources.scratch().saturating_sub(used);
         if bytes > free {
             self.raw.evict_async(bytes - free).await;
             used = self.resources.used.load(Relaxed);
@@ -268,7 +304,7 @@ impl Job {
     pub(crate) fn check_capacity(&self, bytes: u64) -> Result<(), ApiError> {
         let free = || {
             self.resources
-                .scratch
+                .scratch()
                 .saturating_sub(self.resources.used.load(Relaxed))
         };
         let deficit = bytes.saturating_sub(free());

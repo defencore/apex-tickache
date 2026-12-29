@@ -473,11 +473,20 @@ impl Engine {
         }
     }
 
-    fn history_floor(&self) -> Option<u64> {
-        if self.pressure.suspended() {
-            return None;
+    fn history_floor(&self, persistent: bool) -> Option<u64> {
+        // A full live cache is a retention policy, not a full filesystem.
+        // Disk failures and the recorder's physical reserve still apply.
+        match *self.pressure.reason.lock().unwrap() {
+            None => {}
+            Some("cache_limit") if persistent => {}
+            Some(_) => return None,
         }
-        self.pressure.min_free_bytes.checked_add(64 << 20)
+        let floor = self.pressure.min_free_bytes.checked_add(64 << 20)?;
+        Some(if persistent {
+            floor.max(2 << 30)
+        } else {
+            floor
+        })
     }
 
     /// Preflight only. Every actual write must also claim space so parallel
@@ -487,7 +496,7 @@ impl Engine {
         free: Option<u64>,
         bytes: u64,
     ) -> Option<&std::path::Path> {
-        (free? > self.history_floor()?.checked_add(bytes)?).then_some(&self.root)
+        (free? > self.history_floor(false)?.checked_add(bytes)?).then_some(&self.root)
     }
 
     pub(crate) fn history_write(
@@ -495,7 +504,21 @@ impl Engine {
         host: &Host,
         bytes: u64,
     ) -> Option<crate::metrics::HistoryWrite> {
-        host.history_write(self.history_floor()?, bytes)
+        host.history_write(self.history_floor(false)?, bytes)
+    }
+
+    /// Series inputs and saved parts share the recorder's disk sample and
+    /// pending writes. Keep at least 2 GiB available on that filesystem.
+    pub(crate) fn series_scratch(&self, free: Option<u64>, bytes: u64) -> Option<&std::path::Path> {
+        (free? > self.history_floor(true)?.checked_add(bytes)?).then_some(&self.root)
+    }
+
+    pub(crate) fn series_write(
+        &self,
+        host: &Host,
+        bytes: u64,
+    ) -> Option<crate::metrics::HistoryWrite> {
+        host.history_write(self.history_floor(true)?, bytes)
     }
 
     pub fn storage_pressure(&self) -> Value {
@@ -589,6 +612,42 @@ mod tests {
         model::{Feed, Market, Subscription},
     };
     use std::fs;
+
+    #[tokio::test]
+    async fn series_shares_disk_claims_but_not_the_live_cache_cap() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut engine = Engine::load(root.path().to_owned(), Default::default()).await?;
+        let floor = 2 << 30;
+        let host = Host::test_disk(floor + 10);
+        assert!(engine.series_scratch(None, 1).is_none());
+        assert!(engine.series_write(&Host::default(), 1).is_none());
+        assert!(engine.series_scratch(host.history_free(), 10).is_none());
+        assert!(engine.series_scratch(host.history_free(), 9).is_some());
+        let _pending = engine.history_write(&host, 4).unwrap();
+        *engine.pressure.reason.lock().unwrap() = Some("cache_limit");
+        assert!(engine.history_scratch(host.history_free(), 1).is_none());
+        assert!(engine.history_write(&host, 1).is_none());
+        assert!(engine.series_scratch(host.history_free(), 5).is_some());
+        assert!(engine.series_write(&host, 6).is_none());
+        let _saved = engine.series_write(&host, 5).unwrap();
+        assert!(engine.series_write(&host, 1).is_none());
+
+        let ample = Host::test_disk(8 << 30);
+        for reason in ["disk_reserve", "disk_unavailable"] {
+            *engine.pressure.reason.lock().unwrap() = Some(reason);
+            assert!(engine.series_scratch(ample.history_free(), 1).is_none());
+            assert!(engine.series_write(&ample, 1).is_none());
+        }
+        *engine.pressure.reason.lock().unwrap() = None;
+        engine.pressure.min_free_bytes = 3 << 30;
+        let limited = Host::test_disk((3 << 30) + (64 << 20) + 2);
+        assert!(engine.series_write(&limited, 2).is_none());
+        assert!(engine.series_write(&limited, 1).is_some());
+        engine.pressure.min_free_bytes = u64::MAX;
+        assert!(engine.series_scratch(Some(u64::MAX), 0).is_none());
+        assert!(engine.series_write(&ample, 1).is_none());
+        engine.shutdown().await
+    }
 
     #[tokio::test]
     async fn startup_prioritizes_enabled_streams_and_checks_exchange_limits() -> Result<()> {

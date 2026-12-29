@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) async fn list(State(app): State<App>) -> Json<Value> {
     let mut report = app.history.list();
     report["server_ms"] = crate::model::now_ms().into();
+    report["range_limits"] = serde_json::json!(app.history.ranges.get());
     Json(report)
 }
 pub(crate) async fn detail(
@@ -116,9 +117,6 @@ pub(crate) async fn submit(
             "Invalid history request. Check the fields, priority and conversion mode.",
         )
     })?;
-    let plan = q
-        .plan(now_ms())
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     let submission = tokio::select! {
         biased;
         _ = app.stop.cancelled() => return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Service stopping")),
@@ -131,6 +129,7 @@ pub(crate) async fn submit(
         .clone()
         .spawn_blocking(move || {
             let _submission = submission;
+            let plan = super::admit(&app.history, q)?;
             let (response, slot) = app.history.submit_background(&plan)?;
             if let Some(slot) = slot {
                 launch(app, revoked, slot);
@@ -157,7 +156,7 @@ pub(super) fn launch(app: App, revoked: CancellationToken, slot: Permit) {
 pub(super) fn space() -> ApiError {
     ApiError::new(
         StatusCode::INSUFFICIENT_STORAGE,
-        "Insufficient space for this export. Remove completed jobs or select a shorter period.",
+        "Insufficient disk space for History. Check free space and the recorder disk reserve.",
     )
 }
 
@@ -331,6 +330,7 @@ async fn periods(
         };
         let hit = app.history.member(&single, &single.archives[0]);
         if let Some(member) = &hit {
+            let _reuse = slot.job.stage(queue::Stage::Reusing, &archive);
             let body = delivery::member_body(app.history.clone(), member, slot.job.clone());
             write(app, slot, file, length, body).await?;
         } else {
@@ -413,7 +413,7 @@ fn body_error(error: axum::Error) -> ApiError {
     )
 }
 
-async fn write(
+pub(super) async fn write(
     app: &App,
     slot: &Permit,
     file: &mut File,
@@ -428,10 +428,7 @@ async fn write(
         if n == 0 {
             continue;
         }
-        let claim = app
-            .engine
-            .history_write(&app.host.borrow(), n)
-            .ok_or_else(space)?;
+        let claim = slot.job.claim_write(app, n).ok_or_else(space)?;
         slot.job.grow_output(n).await?;
         file.write_all(&piece).await.map_err(|_| space())?;
         // Tokio can return with the last write still running. Its predecessor

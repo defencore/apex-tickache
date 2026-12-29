@@ -321,10 +321,7 @@ pub(super) async fn write(
             let bytes = output.gzip.get_mut();
             if !bytes.is_empty() {
                 let n = bytes.len() as u64;
-                let claim = app
-                    .engine
-                    .history_write(&app.host.borrow(), n)
-                    .ok_or_else(space)?;
+                let claim = job.claim_write(app, n).ok_or_else(space)?;
                 job.grow_output(n).await?;
                 file.write_all(bytes).await.map_err(|_| space())?;
                 drop(pending.replace(claim));

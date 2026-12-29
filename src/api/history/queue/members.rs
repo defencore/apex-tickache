@@ -62,7 +62,7 @@ impl OutputHash {
         finish: bool,
         cpu: &mut super::CpuBudget,
     ) -> anyhow::Result<()> {
-        if job.direct {
+        if job.direct && !job.persistent_export() {
             return Ok(());
         }
         for chunk in bytes.chunks(64 << 10) {
@@ -177,12 +177,16 @@ impl Queue {
             if source.conversion != Conversion::Sequential || !source.same_stream(plan) {
                 return None;
             }
-            let block = *source
-                .members
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|b| b.matches(file, source, plan, now) && b.valid(artifact.length))?;
+            // Sequential members are ordered by start across both fresh
+            // and restored exports. A year can contain hundreds of members.
+            let members = source.members.lock().unwrap();
+            let index = members
+                .binary_search_by_key(&file.start_ms, |b| b.start_ms)
+                .ok()?;
+            let block = members[index];
+            if !block.matches(file, source, plan, now) || !block.valid(artifact.length) {
+                return None;
+            }
             Some(Member {
                 artifact: artifact.clone(),
                 block,
@@ -284,23 +288,19 @@ impl Job {
             return;
         }
         let mut end = 0;
-        let mut last_ms = 0;
+        // A period with no rows has no member. Match the two ordered
+        // sequences once, skipping empty periods without rescanning them.
+        let mut periods = plan.archives.iter().take(cp.periods);
         for b in &blocks {
             if !b.valid(cp.bytes)
                 || b.offset < end
-                || b.start_ms <= last_ms
                 || b.schema != self.schema_version
                 || b.rows > cp.rows
-                || !plan
-                    .archives
-                    .iter()
-                    .take(cp.periods)
-                    .any(|f| f.start_ms == b.start_ms && f.end_ms == b.end_ms)
+                || !periods.any(|f| f.start_ms == b.start_ms && f.end_ms == b.end_ms)
             {
                 return;
             }
             end = b.offset + b.length;
-            last_ms = b.start_ms;
         }
         *self.members.lock().unwrap() = blocks;
     }

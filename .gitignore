@@ -32,6 +32,10 @@ __pycache__/
 **/reader-token
 **/streams/
 **/history/queue.json
+**/history-limits.json
+**/history-limits.tmp
+**/history-resources.json
+**/history-resources.tmp
 **/history-cooldowns.json
 **/rest-cooldowns.json
 **/history.quarantine-*/

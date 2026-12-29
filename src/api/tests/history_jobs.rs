@@ -7,6 +7,282 @@ use std::io::Read;
 const JOBS: &str = "/history/jobs";
 const MIDNIGHT: u64 = 1_746_403_200_000; // 2025-05-05 UTC
 
+#[tokio::test]
+#[ignore = "Requests two years of actual Binance USD-M daily candles"]
+async fn live_history_series_two_years_via_reader_after_restart() {
+    let q = json!({"exchange":"binance","market":"futures","symbol":"sol/usdt",
+        "feed":"kline","kline_interval":"1d","source":"samples",
+        "from_ms":1_704_067_200_000u64,"to_ms":1_767_225_600_000u64});
+    let count = verify_saved_series(q, Feed::Kline, 2, 24).await;
+    assert_eq!(count, 731);
+}
+
+#[tokio::test]
+#[ignore = "Downloads thirteen monthly Gate.io Spot trade archives"]
+async fn live_history_series_thirteen_months_of_trades() {
+    let q = json!({"exchange":"gate.io","market":"spot","symbol":"YFI-USDT",
+        "feed":"trades","source":"archive",
+        "from_ms":1_714_521_600_000u64,"to_ms":1_748_736_000_000u64});
+    verify_saved_series(q, Feed::Trades, 1, 13).await;
+}
+
+async fn verify_saved_series(q: Value, feed: Feed, version: u8, expected_parts: u64) -> u64 {
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader};
+
+    let dir = tempdir().unwrap();
+    let client = Client::open(dir.path()).await;
+    let start = q["from_ms"].as_u64().unwrap();
+    let end = q["to_ms"].as_u64().unwrap();
+    let run = json_body(
+        client
+            .call(Method::POST, "/history/series", Some(q), 202)
+            .await,
+    )
+    .await;
+    let key = run["key"].as_str().unwrap();
+    assert_eq!(run["schema_version"], version);
+    assert_eq!(run["from_ms"], start);
+    assert_eq!(run["to_ms"], end);
+    let done = timeout(Duration::from_secs(300), async {
+        loop {
+            let job = client.get(JOBS).await["server_export"].clone();
+            assert_eq!(job["key"], key);
+            if job["state"] != "running" {
+                assert_eq!(job["state"], "ready", "{job}");
+                break job;
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(done["missing_bars"], 0);
+    assert_eq!(done["next_ms"], end);
+    client.close().await;
+
+    let mut reader = Client::open(dir.path()).await;
+    reader.token = reader.issue("/reader-token").await;
+    let mut cursor = start;
+    let mut parts = 0;
+    let mut total = 0u64;
+    let mut count = 0u64;
+    while cursor < end {
+        let path = format!("/history/series/{key}/parts/{cursor}");
+        let receipt = reader.get(&path).await;
+        let next = receipt["to_ms"].as_u64().unwrap();
+        assert_eq!(receipt["from_ms"], cursor);
+        assert_eq!(receipt["schema_version"], version);
+        assert_eq!(receipt["missing_bars"], 0);
+        assert!(cursor < next && next <= end);
+        let response = reader
+            .call(Method::GET, &format!("{path}/download"), None, 200)
+            .await;
+        assert_eq!(
+            response.headers()["x-history-schema-version"],
+            version.to_string()
+        );
+        assert_eq!(
+            response.headers()["x-history-rows"],
+            receipt["rows"].to_string()
+        );
+        assert_eq!(
+            response.headers()["x-history-sha256"],
+            receipt["sha256"].as_str().unwrap()
+        );
+        let data = bytes(response).await;
+        assert_eq!(receipt["bytes"], data.len());
+        assert_eq!(receipt["sha256"], format!("{:x}", Sha256::digest(&data)));
+        let mut rows = 0u64;
+        for line in BufReader::new(MultiGzDecoder::new(data.as_ref())).lines() {
+            let row: Record = serde_json::from_str(&line.unwrap()).unwrap();
+            row.validate_history(feed).unwrap();
+            assert!((cursor..next).contains(&row.source_ms().unwrap()));
+            if feed == Feed::Kline {
+                let v = serde_json::to_value(row).unwrap();
+                assert_eq!(v["open_ms"], cursor + rows * 86_400_000);
+                assert_eq!(v["source_ms"], v["open_ms"]);
+                assert_eq!(v["interval"], "1d");
+                assert_eq!(v["closed"], true);
+            } else {
+                assert!(matches!(row.id(), crate::model::TradeId::Text(_)));
+            }
+            rows += 1;
+        }
+        assert!(rows > 0);
+        if feed == Feed::Kline {
+            assert_eq!(cursor + rows * 86_400_000, next);
+        }
+        count += rows;
+        cursor = next;
+        assert_eq!(receipt["rows"], rows);
+        parts += 1;
+        total += data.len() as u64;
+    }
+    assert_eq!(parts, expected_parts);
+    assert_eq!(done["rows"], count);
+    assert_eq!(done["parts"], parts);
+    assert_eq!(done["bytes"], total);
+    assert_eq!(reader.get(JOBS).await["jobs"], json!([]));
+    reader.close().await;
+    println!(
+        "Verified {count} {feed:?} records via {parts} authenticated downloads ({total} bytes)"
+    );
+    count
+}
+
+#[tokio::test]
+async fn multi_year_server_export_is_bounded_and_can_be_cancelled_before_download() {
+    let dir = tempdir().unwrap();
+    let client = Client::open(dir.path()).await;
+    // Hold the scheduler, so this test cannot contact the venue.
+    let request: crate::exchange::archives::Request =
+        serde_json::from_value(request("sequential")).unwrap();
+    let blocker = client
+        .history
+        .submit(&request.plan(now_ms()).unwrap(), true)
+        .unwrap();
+    let path = "/history/series";
+    let q = json!({"exchange":"binance","market":"futures","feed":"trades","source":"archive",
+        "symbol":"sol/usdt","from_ms":1_704_067_200_000u64,"to_ms":1_767_225_600_000u64});
+    assert_eq!(client.get("/history/sources").await["server_export"], true);
+    let first = json_body(client.call(Method::POST, path, Some(q.clone()), 202).await).await;
+    assert_eq!(first["symbol"], "SOLUSDT");
+    assert_eq!(first["schema_version"], 1);
+    let key = first["key"].as_str().unwrap();
+    assert_eq!(first["directory"], format!("exports/{key}"));
+    client
+        .call(
+            Method::GET,
+            &format!("{path}/{key}/parts/{}", q["from_ms"]),
+            None,
+            404,
+        )
+        .await;
+    assert_eq!(first["to_ms"], q["to_ms"]);
+    assert_eq!(first["part_to_ms"], 1_706_745_600_000u64);
+    client.call(Method::POST, path, Some(q.clone()), 409).await;
+    client
+        .call(Method::DELETE, "/history/series/wrong", None, 404)
+        .await;
+    let cancel = format!("{path}/{}", first["id"].as_str().unwrap());
+    client.call(Method::DELETE, &cancel, None, 204).await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let report = client.get(JOBS).await;
+            if report["server_export"]["state"] == "cancelled" {
+                assert_eq!(report["server_export"]["parts"], 0);
+                assert_eq!(report["jobs"].as_array().unwrap().len(), 1);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!dir.path().join("exports").exists());
+    assert!(
+        client.get("/status").await["subscriptions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    drop(blocker);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn saved_series_part_reads_legacy_receipts_and_checks_integrity_without_a_run() {
+    use flate2::{Compression, write::GzEncoder};
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let dir = tempdir().unwrap();
+    let row = &exchange::recorded_trades()[0];
+    let start = row.trade_ms;
+    let end = start + 1;
+    let key = format!("binance-futures-SOLUSDT-trades-archive-{start}-{end}-v1");
+    let folder = dir
+        .path()
+        .join("exports")
+        .join(&key)
+        .join(start.to_string());
+    fs::create_dir_all(&folder).unwrap();
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+    serde_json::to_writer(&mut gzip, row).unwrap();
+    gzip.write_all(b"\n").unwrap();
+    let mut data = gzip.finish().unwrap();
+    let sha = format!("{:x}", Sha256::digest(&data));
+    let mut receipt = json!({"from_ms":start,"to_ms":end,"rows":1,"bytes":data.len(),
+                             "missing_bars":0,"sha256":sha});
+    let manifest = folder.join("part.json");
+    let body = folder.join("data.ndjson.gz");
+    fs::write(&manifest, receipt.to_string()).unwrap();
+    fs::write(&body, &data).unwrap();
+    let mut client = Client::open(dir.path()).await;
+    let path = format!("/history/series/{key}/parts/{start}");
+    let download = format!("{path}/download");
+    for route in [&path, &download] {
+        let req = HttpRequest::builder()
+            .uri(format!("/api/v1{route}"))
+            .body(Body::empty())
+            .unwrap();
+        client.send(req, 401).await;
+    }
+    client.token = client.issue("/reader-token").await;
+    assert!(client.get(JOBS).await["server_export"].is_null());
+    receipt["schema_version"] = 1.into();
+    assert_eq!(client.get(&path).await, receipt);
+    let response = client.call(Method::GET, &download, None, 200).await;
+    assert_eq!(response.headers()["x-history-rows"], "1");
+    assert_eq!(response.headers()["x-history-schema-version"], "1");
+    assert_eq!(response.headers()["x-history-sha256"], sha);
+    assert_eq!(
+        response.headers()[header::CONTENT_LENGTH],
+        data.len().to_string()
+    );
+    let output = bytes(response).await;
+    assert_eq!(output.as_ref(), data);
+    let decoded: Record = serde_json::from_reader(MultiGzDecoder::new(output.as_ref())).unwrap();
+    decoded.validate_history(Feed::Trades).unwrap();
+    assert_eq!(decoded.source_ms(), Some(start));
+    for bad in [
+        "bad.name-v1",
+        "incomplete",
+        "invalid-v3",
+        "%2e%2e%2fsecret-v1",
+    ] {
+        client
+            .call(
+                Method::GET,
+                &format!("/history/series/{bad}/parts/{start}"),
+                None,
+                400,
+            )
+            .await;
+    }
+    #[cfg(unix)]
+    {
+        let root = dir.path().join("exports");
+        std::os::unix::fs::symlink(root.join(&key), root.join("link-v1")).unwrap();
+        client
+            .call(Method::GET, &path.replace(&key, "link-v1"), None, 409)
+            .await;
+    }
+    data[0] ^= 1;
+    fs::write(&body, &data).unwrap();
+    let response = client.call(Method::GET, &download, None, 200).await;
+    assert!(to_bytes(response.into_body(), data.len()).await.is_err());
+    receipt["schema_version"] = 2.into();
+    fs::write(&manifest, receipt.to_string()).unwrap();
+    client.call(Method::GET, &path, None, 409).await;
+    receipt["schema_version"] = 1.into();
+    receipt["sha256"] = "+0".repeat(32).into();
+    fs::write(&manifest, receipt.to_string()).unwrap();
+    client.call(Method::GET, &download, None, 409).await;
+    client.close().await;
+}
+
 fn request(mode: &str) -> Value {
     json!({
         "exchange": "binance", "market": "futures", "symbol": "SOLUSDT",

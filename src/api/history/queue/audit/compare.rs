@@ -478,7 +478,7 @@ pub(super) fn compare(
         disk: job.reserve(),
     };
     work.pace()?;
-    let scratch = app.history.resources.scratch;
+    let scratch = app.history.resources.scratch();
     let check = |local| capacity(local, file.summary.rows, file.length, scratch);
     check(super::known_rows(windows.iter(), &range))?;
     let mut local = Rows::default();

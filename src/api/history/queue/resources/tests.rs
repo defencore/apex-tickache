@@ -5,9 +5,11 @@ use tokio::time::{sleep, timeout};
 
 #[test]
 fn concurrent_conversion_shares_one_budget_and_yields_under_load() {
-    let mut resources = Resources::configured().unwrap();
-    resources.bps = 4096;
-    resources.percent = 40;
+    let resources = Resources::new(Arc::new(Policy::load(std::path::Path::new("")).unwrap()));
+    resources.policy.adjust(|budget| {
+        budget.download_bytes_per_second = 4096;
+        budget.cpu_percent = 40;
+    });
     let start = Instant::now() + Duration::from_secs(1);
     let burst = Duration::from_millis(2);
     assert_eq!(resources.limits().input_rate, 4096);

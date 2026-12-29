@@ -1,6 +1,7 @@
 //! Use the production adapter, monitor, and HTTP stack. Only tests marked
 //! "live_" call public exchange endpoints, and they require explicit opt-in.
 mod history_jobs;
+mod history_limits;
 mod history_matrix;
 use super::*;
 use crate::{exchange, metrics, model::now_ms, storage::snapshot_path};
@@ -463,6 +464,7 @@ async fn reader_is_optional_persistent_and_cannot_mutate_any_route() {
         (Method::POST, "/token"),
         (Method::POST, "/reader-token"),
         (Method::DELETE, "/reader-token"),
+        (Method::POST, "/history/limits"),
         (Method::POST, "/service/stop"),
         (Method::POST, "/service/restart"),
         (Method::POST, "/subscriptions"),

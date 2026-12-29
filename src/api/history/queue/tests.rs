@@ -172,7 +172,7 @@ fn concurrent_reservations_cannot_spend_the_same_free_space() {
     let q = Queue::configured().unwrap();
     let job = submit(&q, Priority::Normal, true).unwrap();
     let mut reserved = job.job.reserve();
-    reserved.grow(q.resources.scratch - 1).unwrap();
+    reserved.grow(q.resources.scratch() - 1).unwrap();
     let start = std::sync::Barrier::new(4);
     let claims = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..4)
@@ -190,7 +190,7 @@ fn concurrent_reservations_cannot_spend_the_same_free_space() {
             .collect::<Vec<_>>()
     });
     assert_eq!(claims.iter().filter(|c| c.is_ok()).count(), 1);
-    assert_eq!(q.resources.used.load(Relaxed), q.resources.scratch);
+    assert_eq!(q.resources.used.load(Relaxed), q.resources.scratch());
     assert!(reserved.grow(u64::MAX).is_err());
     drop(claims);
     reserved.grow(1).unwrap();
@@ -210,7 +210,7 @@ async fn bounded_results_and_disk_reservations_follow_the_last_reader() {
     let id = job.job.id.clone();
     let mut raw = job.job.reserve();
     let mut output = job.job.reserve();
-    raw.grow(q.resources.scratch - 1).unwrap();
+    raw.grow(q.resources.scratch() - 1).unwrap();
     assert!(matches!(
         output.grow(2),
         Err(ApiError(StatusCode::INSUFFICIENT_STORAGE, ..))
@@ -682,7 +682,7 @@ async fn removed_outputs_remain_charged_until_unlink_succeeds() {
         assert_eq!(q.list()["limits"]["pending_removals"], 1);
         assert_eq!(q.resources.used.load(Relaxed), length);
         let mut extra = Reservation::new(&q.resources, &q.raw);
-        assert!(extra.grow(q.resources.scratch).is_err());
+        assert!(extra.grow(q.resources.scratch()).is_err());
         fs::remove_dir(&path).unwrap();
         fs::rename(held, &path).unwrap();
         // A retry needs no queue rewrite, even if a new index cannot be staged.
@@ -704,7 +704,7 @@ async fn removed_outputs_remain_charged_until_unlink_succeeds() {
         assert!(!path.exists());
         assert_eq!(q.list()["limits"]["pending_removals"], 0);
         assert_eq!(q.resources.used.load(Relaxed), 0);
-        extra.grow(q.resources.scratch).unwrap();
+        extra.grow(q.resources.scratch()).unwrap();
     }
 }
 
@@ -850,10 +850,10 @@ async fn ready_recent_file_survives_the_rolling_cutoff_and_legacy_index() {
     {
         // Use the same startup code with a smaller quota, without changing
         // the process environment shared with parallel tests.
-        let mut q = Queue::build(dir.path().join("history")).unwrap();
-        Arc::get_mut(&mut Arc::get_mut(&mut q).unwrap().resources)
-            .unwrap()
-            .scratch = length - 1;
+        let q = Queue::build(dir.path().join("history")).unwrap();
+        q.resources
+            .policy
+            .adjust(|budget| budget.scratch_bytes = length - 1);
         q.load_index().unwrap();
         let result = q.artifact(&id).unwrap();
         assert_eq!(result.integrity.len(), 1);

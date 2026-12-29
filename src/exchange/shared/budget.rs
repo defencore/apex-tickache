@@ -69,17 +69,20 @@ impl Budget {
     }
 
     pub(super) fn claim(&'static self, bytes: usize) -> Option<Claim> {
-        if self
-            .used
-            .fetch_update(Relaxed, Relaxed, |used| {
-                used.checked_add(bytes).filter(|&n| n <= self.limit)
-            })
-            .is_err()
-        {
-            self.rejected.fetch_add(1, Relaxed);
-            return None;
+        let mut used = self.used.load(Relaxed);
+        loop {
+            let Some(next) = used.checked_add(bytes).filter(|&n| n <= self.limit) else {
+                self.rejected.fetch_add(1, Relaxed);
+                return None;
+            };
+            match self
+                .used
+                .compare_exchange_weak(used, next, Relaxed, Relaxed)
+            {
+                Ok(_) => return Some(Claim(self, bytes)),
+                Err(current) => used = current,
+            }
         }
-        Some(Claim(self, bytes))
     }
 
     pub(super) fn send<T>(&self, tx: &mpsc::Sender<Event<T>>, event: Event<T>) -> bool {

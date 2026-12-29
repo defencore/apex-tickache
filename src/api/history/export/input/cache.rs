@@ -2,11 +2,10 @@
 //! including different time slices or projections of the same book. Take the
 //! file out of the LRU while in use so its cursor and reservation stay unique.
 use super::{Archive, Reservation, Staged};
+use crate::api::history::queue::Policy;
 use crate::exchange::archives::Availability;
-use anyhow::{Context, Result};
 use std::{
     collections::VecDeque,
-    env,
     fs::File,
     io::Seek,
     sync::{
@@ -43,32 +42,35 @@ impl Verified {
 
 pub(crate) struct Cache {
     files: Mutex<VecDeque<Verified>>,
-    limit: u64,
+    policy: Arc<Policy>,
     hits: AtomicU64,
 }
 
 impl Cache {
-    pub(crate) fn new(scratch: u64) -> Result<Self> {
-        let limit: u64 = match env::var("TICKACHE_HISTORY_RAW_CACHE_BYTES") {
-            Ok(value) => value
-                .parse()
-                .context("Invalid TICKACHE_HISTORY_RAW_CACHE_BYTES")?,
-            Err(env::VarError::NotPresent) => 256 << 20,
-            Err(e) => return Err(e.into()),
-        };
-        Ok(Self {
+    pub(in crate::api::history) fn new(policy: Arc<Policy>) -> Self {
+        Self {
             files: Mutex::default(),
-            limit: limit.min(scratch / 4),
+            policy,
             hits: AtomicU64::default(),
-        })
+        }
+    }
+
+    // Configuration changes run on a blocking thread. A converter that
+    // returns an input later checks the live limit under the same lock.
+    pub(in crate::api::history) fn trim_to_limit(&self) {
+        let mut files = self.files.lock().unwrap();
+        let used = files.iter().map(|f| f.bytes).sum::<u64>();
+        let retired = Self::detach(&mut files, used.saturating_sub(self.limit()), None);
+        drop(files);
+        drop(retired);
     }
 
     pub(crate) fn bytes(&self) -> u64 {
         self.files.lock().unwrap().iter().map(|f| f.bytes).sum()
     }
 
-    pub(crate) fn limit(&self) -> u64 {
-        self.limit
+    fn limit(&self) -> u64 {
+        self.policy.get().raw_cache_limit
     }
 
     pub(crate) fn hits(&self) -> u64 {
@@ -172,13 +174,14 @@ impl Cache {
 impl Staged {
     /// Called only after a complete conversion, including ZIP or gzip CRC.
     pub(in crate::api::history::export) fn verified(self, rows: u64) {
-        if self.bytes > self.cache.limit || self.received_at.elapsed() >= TTL {
+        let mut files = self.cache.files.lock().unwrap();
+        let limit = self.cache.limit();
+        if limit == 0 || self.bytes > limit || self.received_at.elapsed() >= TTL {
             return;
         }
-        let mut files = self.cache.files.lock().unwrap();
         let mut retired = Cache::detach(&mut files, 0, Some(&self.file.url));
         let mut needed = self.bytes + files.iter().map(|f| f.bytes).sum::<u64>();
-        while files.len() >= MAX_FILES || needed > self.cache.limit {
+        while files.len() >= MAX_FILES || needed > limit {
             let Some(old) = files.pop_front() else { break };
             needed -= old.bytes;
             retired.push(old);
@@ -207,6 +210,7 @@ mod tests {
         exchange::archives::Request,
         model::now_ms,
     };
+    use anyhow::Result;
     use reqwest::header;
     use sha2::{Digest, Sha256};
     use std::io::Write;
@@ -257,6 +261,13 @@ mod tests {
         add(TTL)?;
         cache.evict_async(0).await;
         assert_eq!(used(), 0);
+        add(Duration::ZERO)?;
+        let limit = cache.limit();
+        cache.policy.adjust(|budget| budget.raw_cache_limit = 0);
+        cache.trim_to_limit();
+        assert_eq!(cache.bytes(), 0);
+        assert_eq!(used(), 0);
+        cache.policy.adjust(|budget| budget.raw_cache_limit = limit);
         add(Duration::ZERO)?;
         assert!(cache.resolve(&mut file.clone()));
         let quota = queue.list()["limits"]["scratch_bytes"].as_u64().unwrap();

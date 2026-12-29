@@ -175,6 +175,9 @@ paths:
         All ten offer kline on Spot and Futures through source=samples.
         Read the option's kline_intervals, max_days and note before selecting
         dates. A venue can retain fewer candles than fit in one request.
+        If server_export is true, an admin can use createHistorySeries
+        for longer periods with any archive option or Kline samples.
+        The request limits then apply to each part of the export.
         No subscription is required. The dashboard's Recorder option uses
         listSnapshots and downloadPeriod with time_basis=source_ms. These
         return whole retained windows and use the live record schemas.
@@ -184,14 +187,69 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                required: [sources, max_days, max_archive_bytes, server_ms]
-                properties:
-                  server_ms: {$ref: '#/components/schemas/UInt', description: Recorder time in UTC Unix milliseconds for selecting a historical range.}
-                  sources: {type: array, items: {$ref: '#/components/schemas/HistorySource'}}
-                  max_days: {type: integer, minimum: 1, example: 31, description: Maximum daily archive dates or Kline request duration in days.}
-                  max_archive_bytes: {type: integer, minimum: 1, example: 536870912}
+                $ref: '#/components/schemas/HistoryCatalog'
         '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/history/limits:
+    post:
+      operationId: updateHistoryLimits
+      summary: Replace request range limits on this recorder
+      description: |
+        Admin only. Send all four fields. Read range_limits, range_maxima and
+        range_defaults from listHistorySources. Changes persist across restarts
+        and affect new requests by all users. Accepted jobs keep their original
+        ranges. For createHistorySeries, later parts use the updated limits
+        without changing the total selection. Exchange retention, request
+        pacing and disk limits still apply.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/HistoryRangeLimits'}
+            example: {daily_files: 367, hourly_files: 24, monthly_files: 13, kline_days: 366}
+      responses:
+        '200':
+          description: Updated History catalog with effective limits.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/HistoryCatalog'}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/Failure'}
+        '503': {description: Service stopping.}
+  /api/v1/history/resources:
+    post:
+      operationId: updateHistoryResources
+      summary: Replace shared History storage, bandwidth and CPU limits
+      description: |
+        Admin only. Read resource_limits from listHistoryJobs, edit the
+        desired values and submit all five fields. Use resource_minima and
+        resource_maxima from the same recorder. The raw cache may occupy
+        at most one quarter of the requested scratch_bytes.
+
+        The settings persist across restarts and apply to ongoing and future
+        exports. Live recording reserves, automatic throttling and kernel
+        limits still apply. Disk reservations admitted before the new limits
+        take effect continue to count against the budget. This operation
+        leaves request ranges, queue capacity and result retention unchanged.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/HistoryResourceLimits'}
+      responses:
+        '200':
+          description: Updated queue and configured resource limits.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/HistoryQueue'}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409':
+          description: Cannot reduce the scratch budget below current usage. Check limits.used_bytes before retrying.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '500': {$ref: '#/components/responses/Failure'}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
   /api/v1/history/archives:
     get:
       operationId: listHistoryArchives
@@ -204,13 +262,16 @@ paths:
         the first or last hour can require adjacent UTC+8 files. Check
         required_neighbors separately. A missing neighbor is listed with
         status missing. Downloading that range will return HTTP 404.
-        The current limits are 24 hours, 31 days or 3 months for hourly,
+        The default limits are 24 hours, 31 days or 3 months for hourly,
         daily or monthly archives respectively. Count file periods in the
         exchange calendar, including both partially selected endpoints.
         An available result cannot guarantee complete coverage or valid
         contents. For multipart Bitget files the link and size describe
         the first part. Fetch originals directly from the exchange without
         sending your Tickache bearer token. Two lists can run concurrently.
+        Checks have 30 seconds plus one second per file beyond 31, including
+        host permit waits. If the deadline expires, probe_timed_out is true
+        and unfinished checks have status unknown.
         Probes, downloads, range retries and checksum requests share a cooldown
         per archive host. HTTP 429 or 418 starts a wait based on Retry-After
         or a 60-second default. Server errors with Retry-After also trigger
@@ -250,7 +311,7 @@ paths:
                   archives:
                     type: array
                     minItems: 1
-                    maxItems: 31
+                    maxItems: 744
                     items: {$ref: '#/components/schemas/HistoryArchive'}
                   probe_timed_out:
                     type: boolean
@@ -277,7 +338,8 @@ paths:
         Disconnecting ends a direct request. To retain progress across a
         restart, use createHistoryJob for Kline or sequential archive exports. Exports require no subscription and leave the
         rolling cache unchanged. Use listHistorySources to choose a feed
-        and a source.
+        and a source. To save multiple years of archives or closed candles
+        on the recorder in one request, use createHistorySeries.
 
         The archive source uses the calendar and max_files of the selected
         option. Tickache processes source files in order and retrieves the
@@ -287,17 +349,17 @@ paths:
         The worker can reuse a validated archive for a different interval.
         It can resume a partial transfer from the exchange if the source
         supports byte ranges with a matching strong ETag and known length.
-        Archive availability checks share 30 seconds of active probe time.
-        This includes waiting for host permits, redirects and alternate layouts.
-        Time spent yielding the worker to a higher-priority job is excluded.
+        Export checks share 30 seconds of active probe time plus one second
+        per file beyond 31. This includes host permits and alternate layouts.
+        Time spent yielding to other jobs or paused by pressure is excluded.
         Direct exports and ready results share the History output limit.
         Delivery can stop after 60 seconds of client backpressure.
         An error after headers interrupts the transfer. Discard the file on
         any transfer or gzip error.
 
         For feed=kline, use source=samples and choose kline_interval from
-        listHistorySources. Omit conversion and request up to 31 days
-        at a time. Split longer periods into adjacent half-open ranges.
+        listHistorySources. Omit conversion and respect the option's max_days.
+        Split longer periods into adjacent half-open ranges.
         HTTP 400 indicates an invalid request, including an unsupported
         duration, a known lookback violation or a range with no eligible
         closed candle openings. Rolling bounds are rechecked before
@@ -457,13 +519,192 @@ paths:
           content:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '504':
-          description: The exchange API timed out or the archive availability checks exceeded 30 seconds of active probe time. Retry with fewer periods.
+          description: The exchange API timed out or the archive availability checks exceeded their active probe budget. Retry with fewer periods.
           content:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '507':
           description: Temporary files would exceed the history budget or leave too little free disk space.
           content:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
+  /api/v1/history/series:
+    post:
+      operationId: createHistorySeries
+      summary: Save consecutive normalized parts on the recorder
+      description: |
+        Admin only. Check server_export in listHistorySources. Choose an
+        archive option or Kline samples and specify both UTC boundaries.
+        The full selection can span multiple years without a live subscription.
+        One run at a time schedules consecutive parts in the shared History
+        queue with sequential conversion. Each part spans at most 31 daily
+        periods, 24 hourly periods, one calendar month or 31 days of Kline.
+        Smaller range limits reduce individual parts. Periods follow the
+        option's file calendar. A period may require several source files.
+        Venue retention, availability, rate limits and individual file
+        limits still apply.
+
+        The client can disconnect after acceptance. Poll server_export in
+        listHistoryJobs and match its id. A missing archive, an empty part,
+        a full queue or a storage failure can stop the run after HTTP 202.
+        Check state, error and retry_at_ms. After interruption or restart,
+        submit the same selection using the returned from_ms and to_ms.
+        Tickache verifies each saved part's bounds, size and SHA-256 before
+        reusing it. Verification failure stops the run for inspection.
+
+        Save the returned key, from_ms and to_ms for later retrieval.
+        Use getHistorySeriesPart and downloadHistorySeriesPart to read
+        published parts, even after a restart. The key identifies the
+        saved selection. The id identifies this attempt for cancellation.
+        The series supplies the exchange, market, symbol and feed shared
+        by the normalized rows in all its parts. For overlapping live data,
+        use the matching source option's merge_strategy.
+
+        Only temporary inputs count against the scratch quota. Parts remain
+        on the recorder data filesystem outside live retention until removed
+        on the server. Writes reserve the larger of 2 GiB and the live disk
+        reserve plus 64 MiB.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/HistorySeriesRequest'}
+            examples:
+              candles:
+                summary: Daily SOLUSDT candles for 2024 and 2025 UTC
+                value:
+                  exchange: binance
+                  market: futures
+                  symbol: SOLUSDT
+                  source: samples
+                  feed: kline
+                  kline_interval: 1d
+                  from_ms: 1704067200000
+                  to_ms: 1767225600000
+                  priority: low
+              trades:
+                summary: Individual SOLUSDT trades for the same two years
+                value:
+                  exchange: binance
+                  market: futures
+                  symbol: SOLUSDT
+                  source: archive
+                  feed: trades
+                  from_ms: 1704067200000
+                  to_ms: 1767225600000
+                  priority: low
+      responses:
+        '202':
+          description: Server export accepted. Check progress and errors in listHistoryJobs.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/HistorySeries'}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409':
+          description: Another server export is still active.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
+  /api/v1/history/series/{id}:
+    delete:
+      operationId: cancelHistorySeries
+      summary: Stop a server export and retain its published parts
+      description: |
+        Admin only. Use the run ID from createHistorySeries or listHistoryJobs.
+        Cancellation is asynchronous. A part already synced can still be
+        published. A request for the latest finished run also returns 204
+        and leaves all published files in place.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The server_export.id value for the entire run.
+          schema: {type: string}
+      responses:
+        '204': {description: Cancellation requested. Saved parts remain on the recorder.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404':
+          description: No matching run in this recorder process.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
+  /api/v1/history/series/{key}/parts/{from_ms}:
+    get:
+      operationId: getHistorySeriesPart
+      summary: Read the receipt of one saved server export part
+      description: |
+        Reader and admin tokens can retrieve published parts independently
+        of the current queue. Keep the key and effective bounds returned by
+        createHistorySeries. Begin with its from_ms. After processing each
+        verified download, use the receipt's to_ms as the next from_ms.
+        Stop at the series to_ms. Each part starts at the previous part's
+        exclusive end, even when the file calendar or part size changes.
+
+        A missing part before the end can indicate work in progress or
+        an interrupted run. Inspect the matching server_export in
+        listHistoryJobs before retrying. The receipt describes the saved
+        bytes. The download verifies their checksum while streaming.
+      parameters:
+        - {$ref: '#/components/parameters/HistorySeriesKey'}
+        - {$ref: '#/components/parameters/HistoryPartFrom'}
+      responses:
+        '200':
+          description: Part bounds, output schema, row counts and digest of the compressed bytes.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/HistorySeriesPart'}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/HistoryPartMissing'}
+        '409': {$ref: '#/components/responses/HistoryPartInvalid'}
+        '500': {$ref: '#/components/responses/Failure'}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
+  /api/v1/history/series/{key}/parts/{from_ms}/download:
+    get:
+      operationId: downloadHistorySeriesPart
+      summary: Download one published server export part as NDJSON.gz
+      description: |
+        Reader and admin tokens can download a saved part using the same
+        key and start as getHistorySeriesPart. Decode all gzip members and
+        parse one normalized JSON object per line. Version 1 uses
+        HistoricalTrade for trades and agg_trades, filtered by trade_ms.
+        Version 2 uses HistoricalMarketRecord for other feeds, filtered by
+        source_ms. Both include the part start and exclude the part end.
+        Closed Kline rows use the candle opening as source_ms.
+
+        Verify the compressed length and SHA-256 against the receipt before
+        committing the part. A mismatch or read error can interrupt an HTTP
+        200 transfer. Discard incomplete or invalid downloads and keep the
+        cursor at the start of the affected part. These downloads share the
+        two prepared file slots and the History output rate. A stalled
+        reader can lose its transfer after 60 seconds.
+      parameters:
+        - {$ref: '#/components/parameters/HistorySeriesKey'}
+        - {$ref: '#/components/parameters/HistoryPartFrom'}
+      responses:
+        '200':
+          description: One complete compressed part using the same row schemas as downloadHistory.
+          headers:
+            Content-Length: {schema: {$ref: '#/components/schemas/UInt'}}
+            Content-Disposition: {schema: {type: string}}
+            X-History-Rows:
+              schema: {$ref: '#/components/schemas/UInt'}
+            X-History-Schema-Version:
+              schema: {$ref: '#/components/schemas/HistorySchemaVersion'}
+            X-History-Sha256:
+              description: SHA-256 of data.ndjson.gz before decompression.
+              schema: {$ref: '#/components/schemas/HistoryPartDigest'}
+          content:
+            application/gzip: {schema: {type: string, format: binary}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/HistoryPartMissing'}
+        '409': {$ref: '#/components/responses/HistoryPartInvalid'}
+        '429':
+          description: Both prepared download slots are busy. Retry later.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '500': {$ref: '#/components/responses/Failure'}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
   /api/v1/history/jobs:
     get:
       operationId: listHistoryJobs
@@ -485,19 +726,21 @@ paths:
         Ready files retain their original schema_version and expiry.
         An incompatible schema change or a legacy checkpoint without
         integrity data can cause an unfinished conversion to restart.
-        Check limits.pressure for automatic throttling during live recording.
+        For current archive work inspect each job's activity. A single job
+        can process many files. The position field ranks waiting jobs only.
+        Compare resource_limits with limits for configured and effective
+        rates. Check limits.pressure for automatic throttling during live
+        recording. Administrators can use updateHistoryResources to adjust
+        the shared budget.
+        server_export tracks the latest createHistorySeries run in this
+        process. Match its job_id to jobs[].id to inspect the current
+        part. This transient direct job has no retained queue download.
+        The 30-minute expiry only applies to temporary queue results.
       responses:
         '200':
           description: Current queue, retained results and temporary space usage.
           content:
-            application/json:
-              schema:
-                type: object
-                required: [jobs, limits, server_ms]
-                properties:
-                  server_ms: {$ref: '#/components/schemas/UInt', description: Recorder time in UTC Unix milliseconds for comparing expiry and retry deadlines.}
-                  jobs: {type: array, items: {$ref: '#/components/schemas/HistoryJob'}}
-                  limits: {$ref: '#/components/schemas/HistoryLimits'}
+            application/json: {schema: {$ref: '#/components/schemas/HistoryQueue'}}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '503': {$ref: '#/components/responses/HistoryUnavailable'}
     post:
@@ -538,9 +781,11 @@ paths:
         Poll getHistoryJob for state. Source, conversion and storage failures
         after acceptance appear in the job's error field. A timeout during
         archive availability checks sets error_status to 504. Each preflight
-        allows 30 seconds of active probing across all files, excluding time
-        spent yielding the worker to a higher-priority job.
+        allows 30 seconds of active probing plus one second per file beyond 31,
+        excluding time yielded to other jobs or paused by pressure.
         Download a ready result with downloadHistoryJob before it expires.
+        Use createHistorySeries for permanent server storage and automatic
+        splitting of long archive or Kline ranges.
       requestBody:
         required: true
         content:
@@ -579,6 +824,7 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {description: Download-first conversion would require more than 64 files.}
         '429': {$ref: '#/components/responses/HistoryBusy'}
         '500': {$ref: '#/components/responses/Failure'}
         '503': {$ref: '#/components/responses/HistoryUnavailable'}
@@ -677,6 +923,9 @@ paths:
       description: |
         Admin only. Inspect the error before retrying. An archive job that
         returned no matching rows rechecks the source from the first period.
+        On error_status 507 check free disk space and the shared scratch
+        budget. A sequential archive retry verifies its saved checkpoint
+        and resumes at the first unfinished period.
         If a Kline export was empty or its saved output became unavailable,
         a retry starts at the first requested opening and retains the original
         effective_to_ms. Submit a new request to include a newly closed candle.
@@ -1718,6 +1967,18 @@ components:
       required: true
       description: Opaque ID returned by createHistoryJob or listHistoryJobs.
       schema: {type: string}
+    HistorySeriesKey:
+      name: key
+      in: path
+      required: true
+      description: Persistent key returned by createHistorySeries. Use it unchanged across runs.
+      schema: {$ref: '#/components/schemas/HistorySeriesKey'}
+    HistoryPartFrom:
+      name: from_ms
+      in: path
+      required: true
+      description: Exact part start in UTC Unix milliseconds. Use the series from_ms or the previous receipt's to_ms.
+      schema: {type: integer, minimum: 1483228800000}
     HistoryExchange:
       in: query
       name: exchange
@@ -1840,6 +2101,14 @@ components:
         application/json: {schema: {$ref: '#/components/schemas/Error'}}
     HistoryJobMissing:
       description: Unknown, expired, evicted or removed job. Completed direct exports also disappear from the queue.
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    HistoryPartMissing:
+      description: No published part at this key and exact start time.
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    HistoryPartInvalid:
+      description: Saved part metadata is invalid or inconsistent. Inspect the receipt and data file on the recorder.
       content:
         application/json: {schema: {$ref: '#/components/schemas/Error'}}
     HistoryBusy:
@@ -2027,7 +2296,7 @@ components:
         the first compatible option, preferring archives when available.
         Use an inclusive start and exclusive end in UTC Unix milliseconds
         with from_ms < to_ms <= now. Only explicit recent trades can omit
-        to_ms. Kline accepts up to 31 days per request. MEXC Spot recent
+        to_ms. Kline uses the configured kline_days limit. MEXC Spot recent
         aggregate trades accept at most one hour per request. Other public
         API sources accept up to 24 hours per request.
         For open-ended recent trades this limit applies both when the job
@@ -2077,6 +2346,103 @@ components:
         after_id: {$ref: '#/components/schemas/HistoryAfterId'}
         priority: {$ref: '#/components/schemas/HistoryPriority', default: normal}
         conversion: {$ref: '#/components/schemas/HistoryConversion'}
+    HistorySeriesRequest:
+      description: |
+        Use a fixed half-open interval in UTC milliseconds starting on or
+        after 2017-01-01 with from_ms < to_ms <= now. For this operation
+        the recorder applies its range settings per part. Explicitly select
+        source=archive for an available archive feed or source=samples with
+        feed=kline. Omit conversion or use sequential. Omit after_id.
+      allOf:
+        - {$ref: '#/components/schemas/HistoryJobRequest'}
+        - type: object
+          required: [source, to_ms]
+          properties:
+            source: {enum: [archive, samples]}
+            conversion: {const: sequential}
+            after_id: false
+          if: {properties: {source: {const: samples}}}
+          then: {properties: {feed: {const: kline}}}
+          else: {properties: {feed: {not: {enum: [kline, liquidations]}}}}
+    HistorySeriesKey:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{1,180}-v[12]$'
+      description: Persistent server export key. This is the final path component of directory.
+    HistoryPartDigest:
+      type: string
+      pattern: '^[0-9a-f]{64}$'
+      description: Lowercase hexadecimal SHA-256 digest of the complete compressed file.
+    HistorySeriesPart:
+      type: object
+      description: |
+        Receipt for one published data.ndjson.gz. The HTTP response always
+        includes schema_version. Older on-disk part.json files can omit it.
+        Bounds describe the selected exchange time interval. They do not
+        imply that every timestamp has an observation.
+      required: [from_ms, to_ms, schema_version, rows, bytes, missing_bars, sha256]
+      properties:
+        from_ms: {$ref: '#/components/schemas/UInt', description: Inclusive part start in UTC milliseconds.}
+        to_ms: {$ref: '#/components/schemas/UInt', description: Exclusive part end and cursor for the next part.}
+        schema_version: {$ref: '#/components/schemas/HistorySchemaVersion'}
+        rows: {$ref: '#/components/schemas/UInt', minimum: 1, description: Number of normalized NDJSON lines.}
+        bytes: {$ref: '#/components/schemas/UInt', minimum: 1, description: Size of data.ndjson.gz in bytes.}
+        missing_bars: {$ref: '#/components/schemas/UInt', description: Eligible Kline openings without a returned candle. Zero for other feeds.}
+        sha256: {$ref: '#/components/schemas/HistoryPartDigest'}
+    HistorySeries:
+      type: object
+      description: |
+        Progress counters include every published or verified part reached
+        during this run. For Kline, the recorder rounds both UTC boundaries
+        up to the next candle boundary if unaligned, then caps the end at
+        the current candle opening when the request is accepted. This
+        excludes the forming candle even if it closes while processing.
+        Keep these effective bounds and key for future downloads.
+      required: [id, key, schema_version, state, exchange, market, symbol, feed, source, kline_interval, from_ms, to_ms, next_ms, part_to_ms, parts, rows, bytes, missing_bars, directory, job_id, error, retry_at_ms]
+      allOf:
+        - if: {properties: {feed: {enum: [trades, agg_trades]}}}
+          then: {properties: {schema_version: {const: 1}}}
+          else: {properties: {schema_version: {const: 2}}}
+        - if: {properties: {feed: {const: kline}}}
+          then:
+            properties:
+              source: {const: samples}
+              kline_interval: {$ref: '#/components/schemas/KlineInterval'}
+          else:
+            properties:
+              source: {const: archive}
+              kline_interval: {type: 'null'}
+              missing_bars: {const: 0}
+      properties:
+        id: {type: string, description: Opaque run ID for cancelHistorySeries.}
+        key: {$ref: '#/components/schemas/HistorySeriesKey'}
+        schema_version: {$ref: '#/components/schemas/HistorySchemaVersion'}
+        state: {type: string, enum: [running, cancelling, cancelled, failed, ready]}
+        exchange: {$ref: '#/components/schemas/Exchange'}
+        market: {$ref: '#/components/schemas/Market'}
+        symbol: {$ref: '#/components/schemas/Symbol'}
+        feed: {$ref: '#/components/schemas/Feed'}
+        source: {type: string, enum: [archive, samples]}
+        kline_interval:
+          oneOf:
+            - {$ref: '#/components/schemas/KlineInterval'}
+            - {type: 'null'}
+        from_ms: {$ref: '#/components/schemas/UInt', description: Inclusive UTC start in milliseconds.}
+        to_ms: {$ref: '#/components/schemas/UInt', description: Exclusive UTC end in milliseconds.}
+        next_ms: {$ref: '#/components/schemas/UInt', description: First time still to process in UTC milliseconds.}
+        part_to_ms: {$ref: '#/components/schemas/UInt', description: Exclusive end of the planned or most recent part in UTC milliseconds.}
+        parts: {$ref: '#/components/schemas/UInt', description: Completed parts including reused parts.}
+        rows: {$ref: '#/components/schemas/UInt', description: Normalized rows in completed parts.}
+        bytes: {$ref: '#/components/schemas/UInt', description: Compressed bytes in completed parts.}
+        missing_bars: {$ref: '#/components/schemas/UInt', description: Missing Kline intervals in completed parts.}
+        directory:
+          type: string
+          description: |
+            Recorder path exports/<key> relative to TICKACHE_DATA_DIR.
+            Each published part has a directory named by its from_ms
+            containing data.ndjson.gz and part.json.
+        job_id: {type: [string, 'null'], description: Transient queue ID of the current part.}
+        error: {type: [string, 'null'], description: Failure message when the export stops with an error.}
+        retry_at_ms: {$ref: '#/components/schemas/NullableUInt', description: Earliest retry time in UTC milliseconds if known.}
     HistoryStopReason:
       type: string
       enum: [range_end, row_limit, page_limit, source_exhausted]
@@ -2095,6 +2461,73 @@ components:
         Recent trades and non-Kline samples only. Partial means a gap or
         truncation was detected. Unverified means the source does not
         establish full coverage. Neither guarantees a continuous interval.
+    HistoryQueue:
+      type: object
+      required: [jobs, limits, range_limits, resource_limits, resource_defaults, resource_minima, resource_maxima, server_ms, server_export]
+      properties:
+        server_export:
+          description: Latest run since recorder startup, or null if none.
+          oneOf:
+            - {$ref: '#/components/schemas/HistorySeries'}
+            - {type: 'null'}
+        server_ms: {$ref: '#/components/schemas/UInt', description: Recorder time in UTC Unix milliseconds for comparing expiry and retry deadlines.}
+        jobs: {type: array, items: {$ref: '#/components/schemas/HistoryJob'}}
+        limits: {$ref: '#/components/schemas/HistoryLimits'}
+        range_limits: {$ref: '#/components/schemas/HistoryRangeLimits'}
+        resource_limits: {$ref: '#/components/schemas/HistoryResourceLimits', description: Configured budgets before any automatic throttling.}
+        resource_defaults: {$ref: '#/components/schemas/HistoryResourceLimits', description: Startup defaults from the recorder environment.}
+        resource_minima: {$ref: '#/components/schemas/HistoryResourceLimits', description: Inclusive lower bounds for this recorder.}
+        resource_maxima: {$ref: '#/components/schemas/HistoryResourceLimits', description: Inclusive upper bounds before checking the requested cache to scratch ratio.}
+    HistoryResourceLimits:
+      type: object
+      additionalProperties: false
+      required: [scratch_bytes, raw_cache_limit, download_bytes_per_second, output_bps, cpu_percent]
+      description: |
+        All fields are integers. Read recorder-specific bounds from
+        listHistoryJobs. With standard startup settings, scratch_bytes can
+        range from 1 MiB to 1 TiB and both rates from 16 KiB/s to 1 GiB/s.
+        A delegated Linux worker group can impose a lower CPU ceiling.
+      properties:
+        scratch_bytes: {type: integer, minimum: 1, description: Shared temporary disk budget including staged input and queued output. Excludes server export output.}
+        raw_cache_limit: {$ref: '#/components/schemas/UInt', description: Source cache budget in bytes within scratch_bytes. Zero disables caching. Maximum one quarter of scratch_bytes.}
+        download_bytes_per_second: {type: integer, minimum: 1, description: Archive input rate in bytes per second.}
+        output_bps: {type: integer, minimum: 16384, description: Shared delivery rate in bytes per second before throttling.}
+        cpu_percent: {type: integer, minimum: 1, maximum: 100, description: Conversion target as a percentage of one logical CPU core.}
+    HistoryActivityFile:
+      type: object
+      required: [date, start_ms, end_ms]
+      description: |
+        An exchange file period. Its UTC boundaries can extend beyond the
+        selected range, including when a neighboring file is required.
+      properties:
+        date: {type: string, description: Calendar label from the exchange's archive naming convention.}
+        start_ms: {$ref: '#/components/schemas/UInt', description: Inclusive start in UTC Unix milliseconds.}
+        end_ms: {$ref: '#/components/schemas/UInt', description: Exclusive end in UTC Unix milliseconds.}
+    HistoryActivity:
+      type: object
+      minProperties: 1
+      dependentRequired:
+        checks_total: [checks_done, checking]
+        checks_done: [checks_total, checking]
+        checking: [checks_done, checks_total]
+      description: |
+        Snapshot of current archive operations. Omitted between operations,
+        for REST-only work and when the job has no active archive work.
+        In parallel mode a transfer or multipart scan may overlap conversion
+        of a different file. These observations are independent of durable
+        progress in checkpoint_files.
+      properties:
+        checks_total: {$ref: '#/components/schemas/UInt', description: Files in this preflight including required neighbors and excluding previously committed periods on resume.}
+        checks_done: {$ref: '#/components/schemas/UInt', description: Completed checks in this preflight including cache hits.}
+        checking:
+          type: array
+          maxItems: 3
+          items: {$ref: '#/components/schemas/HistoryActivityFile'}
+          description: Archive checks in progress including those waiting for a host permit.
+        downloading: {$ref: '#/components/schemas/HistoryActivityFile', description: Current source transfer including waits and checksum verification.}
+        converting: {$ref: '#/components/schemas/HistoryActivityFile', description: File being decoded and normalized.}
+        scanning: {$ref: '#/components/schemas/HistoryActivityFile', description: Bitget file being examined for additional parts.}
+        reusing: {$ref: '#/components/schemas/HistoryActivityFile', description: Period being copied from a prepared export.}
     HistoryJob:
       type: object
       if: {properties: {feed: {const: kline}}}
@@ -2193,6 +2626,7 @@ components:
           const: true
           description: Present while a direct streaming converter has yielded its slot due to client backpressure.
         position: {type: [integer, 'null'], minimum: 1, description: Current waiting rank with 1 next to run. Null outside the queue.}
+        activity: {$ref: '#/components/schemas/HistoryActivity'}
         files_total: {$ref: '#/components/schemas/UInt', description: Source file count. This can increase as the worker discovers additional parts.}
         downloaded: {$ref: '#/components/schemas/UInt', description: "Source files accounted for through downloads, raw cache hits or normalized reuse. Includes reused_files."}
         converted: {$ref: '#/components/schemas/UInt', description: Source files processed. Includes reused_files.}
@@ -2214,7 +2648,7 @@ components:
         error_status: {type: [integer, 'null'], minimum: 100, maximum: 599, description: HTTP status of the job failure when available.}
         retry_at_ms: {type: [integer, 'null'], minimum: 0, description: Earliest retry in UTC milliseconds while the failure is retained.}
         filename: {type: string}
-        direct: {type: boolean, description: True for a downloadHistory request without a retained result.}
+        direct: {type: boolean, description: True for a direct request or the current part of a server export. Neither leaves a retained queue result.}
         reused: {type: boolean, description: True for a matching background archive job or a matching queued or running Kline job.}
     HistoryLimits:
       type: object
@@ -2243,7 +2677,7 @@ components:
         - raw_cache_hits
       properties:
         max_waiting: {type: integer, const: 12}
-        scratch_bytes: {type: integer, minimum: 1, default: 1073741824, description: "Shared budget for staged files, cached inputs, checkpoints and results."}
+        scratch_bytes: {type: integer, minimum: 1, default: 1073741824, description: "Shared budget for staged files, cached inputs, checkpoints and temporary results. Server export output is independent of this budget."}
         used_bytes:
           $ref: '#/components/schemas/UInt'
           description: |
@@ -2259,7 +2693,7 @@ components:
           description: Monotonic age of the last recorder pressure probe. Critical limits apply from 3000 ms until fresh samples confirm recovery.
         download_bytes_per_second: {type: integer, minimum: 1, default: 4194304, description: Configured archive input rate.}
         cpu_percent: {type: integer, minimum: 1, maximum: 100, default: 40, description: Configured conversion duty cycle target.}
-        ttl_ms: {type: integer, const: 1800000, description: Maximum time to retain a job after completion.}
+        ttl_ms: {type: integer, const: 1800000, description: Maximum retention of finished background jobs. Saved series parts do not expire.}
         throttled: {type: boolean, description: True when live recording or host load restricts History.}
         pressure:
           type: string
@@ -2293,6 +2727,31 @@ components:
       type: integer
       enum: [1, 2]
       description: Version 1 uses HistoricalTrade. Version 2 uses HistoricalMarketRecord.
+    HistoryRangeLimits:
+      type: object
+      description: |
+        Limits for one direct request, queued job or archive listing.
+        Server exports apply them to individual parts and can span longer
+        periods. Count nominal file periods using the venue's calendar.
+      additionalProperties: false
+      required: [daily_files, hourly_files, monthly_files, kline_days]
+      properties:
+        daily_files: {type: integer, minimum: 1, maximum: 367, default: 31}
+        hourly_files: {type: integer, minimum: 1, maximum: 744, default: 24}
+        monthly_files: {type: integer, minimum: 1, maximum: 13, default: 3}
+        kline_days: {type: integer, minimum: 1, maximum: 366, default: 31}
+    HistoryCatalog:
+      type: object
+      required: [sources, max_days, max_archive_bytes, server_ms, range_limits, range_defaults, range_maxima, server_export]
+      properties:
+        server_export: {type: boolean, description: Whether this recorder supports createHistorySeries.}
+        server_ms: {$ref: '#/components/schemas/UInt', description: Recorder time in UTC Unix milliseconds for selecting a historical range.}
+        sources: {type: array, items: {$ref: '#/components/schemas/HistorySource'}}
+        max_days: {type: integer, minimum: 1, maximum: 367, example: 31, description: Daily archive limit. Use the option's max_days for Kline.}
+        max_archive_bytes: {type: integer, minimum: 1, example: 536870912}
+        range_limits: {$ref: '#/components/schemas/HistoryRangeLimits'}
+        range_defaults: {$ref: '#/components/schemas/HistoryRangeLimits'}
+        range_maxima: {$ref: '#/components/schemas/HistoryRangeLimits'}
     HistorySource:
       type: object
       required: [exchange, market, feeds, options]
@@ -2360,7 +2819,8 @@ components:
         kline_intervals: {$ref: '#/components/schemas/KlineIntervals'}
         max_days:
           type: integer
-          const: 31
+          minimum: 1
+          maximum: 366
           description: Kline request span in days. The exchange may retain a shorter history.
         period:
           type: string
@@ -2369,6 +2829,7 @@ components:
         max_files:
           type: integer
           minimum: 0
+          maximum: 744
           description: Maximum file periods touched per request. Zero for range queries.
         utc_offset_minutes:
           type: integer
@@ -4321,7 +4782,7 @@ components:
         received_ms: {$ref: '#/components/schemas/UInt', description: Local time when the recorder or History worker received the page.}
         interval: {$ref: '#/components/schemas/KlineInterval'}
         open_ms: {$ref: '#/components/schemas/UInt', description: First millisecond of the UTC-aligned candle.}
-        close_ms: {$ref: '#/components/schemas/UInt', description: Last millisecond in the interval, including for a forming candle.}
+        close_ms: {$ref: '#/components/schemas/UInt', description: "Last millisecond in the interval, including for a forming candle."}
         open: {$ref: '#/components/schemas/Decimal'}
         high: {$ref: '#/components/schemas/Decimal'}
         low: {$ref: '#/components/schemas/Decimal'}

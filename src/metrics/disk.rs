@@ -98,13 +98,22 @@ impl Host {
             .checked_sub(bytes)?;
         // Monotonic byte counters can wrap over a recorder's lifetime.
         // Only their difference since this sample counts toward its limit.
-        sample
-            .totals
-            .claimed
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |claimed| {
-                (claimed.wrapping_sub(sample.baseline) < limit).then(|| claimed.wrapping_add(bytes))
-            })
-            .ok()?;
+        let counter = &sample.totals.claimed;
+        let mut claimed = counter.load(Ordering::Relaxed);
+        loop {
+            if claimed.wrapping_sub(sample.baseline) >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                claimed,
+                claimed.wrapping_add(bytes),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => claimed = current,
+            }
+        }
         Some(HistoryWrite {
             totals: sample.totals.clone(),
             bytes,

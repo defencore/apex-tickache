@@ -137,8 +137,11 @@ impl Store {
             input_bytes: totals.input,
             journal_bytes: totals.journal,
             archive_bytes: totals.archive,
-            compression_ratio: (totals.sealed_gzip > 0)
-                .then(|| totals.sealed_raw as f64 / totals.sealed_gzip as f64),
+            compression_ratio: if totals.sealed_gzip == 0 {
+                None
+            } else {
+                Some(totals.sealed_raw as f64 / totals.sealed_gzip as f64)
+            },
             last_seal_ms: totals.last_seal_ms,
             peak_seal_ms: totals.peak_seal_ms,
             last_seal_sync_ms: totals.last_seal_sync_ms,

@@ -49,6 +49,7 @@
         <p class="error" role="alert" hidden></p>
         <button class="primary" id="connect-btn">Connect</button>
       </form>
+      <p class="hint">Reloading clears your token. Queued exports keep running on the server. Reconnect and open History to see their progress.</p>
       <details>
         <summary>Connection help</summary>
         <p>Connect with an admin token from <code>data/token</code> or a read-only token from <code>data/reader-token</code>. The dashboard keeps it in this tab until you disconnect or reload.</p>
@@ -92,11 +93,12 @@
       </section>
       <section id="history" aria-label="History" hidden>
         <div class="between toolbar">
-          <p>Export exchange history or saved recordings as NDJSON.gz.</p>
+          <button id="history-jump" class="link" type="button" aria-controls="history-queue">Export queue</button>
           <div class="row">
             <a class="schema-link" data-diagram href="./history-flow.drawio.png">Export flow</a>
             <button class="link" id="history-schema">Data schemas</button>
             <button class="link" id="history-cache">View cached snapshots</button>
+            <button id="history-settings" type="button" aria-haspopup="dialog" aria-controls="history-limit-dialog" disabled>Range limits</button>
           </div>
         </div>
         <form class="panel" id="history-search" autocomplete="off" hidden>
@@ -113,7 +115,13 @@
             </div>
             <div><label for="history-source">Source</label><select id="history-source" required></select></div>
             <div class="history-dates">
-              <div><label for="history-from">From (UTC)</label><input type="datetime-local" id="history-from" required step="0.001" min="2017-01-01T00:00"></div>
+              <div>
+                <div class="between">
+                  <label for="history-from">From (UTC)</label>
+                  <button type="button" id="history-last-year" class="link" title="Select the previous calendar year in UTC" hidden>Last year</button>
+                </div>
+                <input type="datetime-local" id="history-from" required step="0.001" min="2017-01-01T00:00">
+              </div>
               <div><label for="history-to">To (UTC, exclusive)</label><input type="datetime-local" id="history-to" required step="0.001" min="2017-01-01T00:00"></div>
             </div>
             <button id="history-submit" class="primary">Check availability</button>
@@ -123,6 +131,11 @@
             <div><label for="history-conversion">Archive conversion</label><select id="history-conversion"></select></div>
             <p class="sub" id="history-mode"></p>
             <button type="button" id="history-enqueue" hidden>Add to queue</button>
+          </div>
+          <div id="history-server-option" hidden>
+            <p class="sub" id="history-server-hint"><strong>Multi-year export</strong> · Save NDJSON.gz parts on the server, one at a time. No browser download.
+              <span id="history-server-budget"></span> Saved parts use persistent storage and leave at least 2 GiB free. Repeat the same range to resume.</p>
+            <button type="button" id="history-server-save" aria-describedby="history-server-hint" disabled>Save on server</button>
           </div>
           <div class="two" id="history-resume" hidden>
             <div>
@@ -141,6 +154,44 @@
           <p id="history-status" role="status"></p>
           <button class="link" id="history-cancel" hidden>Cancel</button>
         </div>
+        <section id="history-queue" class="panel" aria-labelledby="history-queue-title">
+          <div class="history-queue-heading">
+            <div class="between">
+              <div class="row">
+                <h2 id="history-queue-title" tabindex="-1">Export queue</h2>
+                <span id="history-counts" role="status"></span>
+              </div>
+              <div class="row">
+                <span id="history-updated" class="sub"></span>
+                <button class="link" id="history-refresh">Refresh</button>
+                <button id="history-resources" type="button" aria-haspopup="dialog" aria-controls="history-resource-dialog" disabled>Resource limits</button>
+              </div>
+            </div>
+            <p class="hint" id="history-limits"></p>
+            <p class="hint" id="history-access" hidden></p>
+            <p class="caution" id="history-capacity" hidden></p>
+            <p class="caution" id="history-pressure" role="status" hidden></p>
+            <details>
+              <summary>Archive cache and retention</summary>
+              <p id="history-archive-cache" hidden></p>
+              <p id="history-retention"></p>
+            </details>
+            <p class="hint" id="history-queue-privacy" hidden></p>
+            <p class="failed" id="history-queue-error" role="alert"></p>
+          </div>
+          <section id="history-series" aria-label="Server export" hidden>
+            <div class="between">
+              <strong id="history-series-title"></strong>
+              <button id="history-series-cancel" type="button" class="link danger" hidden>Cancel server export</button>
+            </div>
+            <p id="history-series-range" class="sub"></p>
+            <progress id="history-series-progress" aria-label="Time range saved on server"></progress>
+            <p id="history-series-detail" class="sub"></p>
+            <p id="history-series-directory" class="sub"></p>
+            <p id="history-series-error" class="failed" role="alert"></p>
+          </section>
+          <div id="history-jobs"></div>
+        </section>
         <section id="history-results" class="panel" aria-label="Available history" hidden>
           <div class="between">
             <div>
@@ -155,24 +206,6 @@
           <p id="history-info" class="hint"></p>
           <p class="hint" id="history-privacy"></p>
           <div id="history-files"></div>
-        </section>
-        <section id="history-queue" class="panel" aria-labelledby="history-queue-title">
-          <div class="history-queue-heading">
-            <div class="between">
-              <h2 id="history-queue-title">Export queue</h2>
-              <button class="link" id="history-refresh">Refresh</button>
-            </div>
-            <p class="hint" id="history-limits"></p>
-            <p class="caution" id="history-pressure" role="status" hidden></p>
-            <details>
-              <summary>Archive cache and retention</summary>
-              <p id="history-archive-cache" hidden></p>
-              <p id="history-retention"></p>
-            </details>
-            <p class="hint" id="history-queue-privacy" hidden></p>
-            <p class="failed" id="history-queue-error" role="alert"></p>
-          </div>
-          <div id="history-jobs"></div>
         </section>
       </section>
       <section id="service" aria-label="Service" hidden>
@@ -353,6 +386,84 @@
       <button id="diagram-zoom" type="button" aria-controls="diagram-canvas">Zoom in</button>
       <a class="schema-link" id="diagram-download" download>Download .drawio.png</a>
     </div>
+  </dialog>
+
+  <dialog id="history-resource-dialog" aria-labelledby="history-resource-title">
+    <form id="history-resource-form" autocomplete="off">
+      <div class="between">
+        <h2 id="history-resource-title">Resource limits</h2>
+        <button class="icon" type="button" data-close aria-label="Close">×</button>
+      </div>
+      <p class="hint">These limits apply to History exports on this server. The recorder can reduce speed further under load.</p>
+      <div class="two">
+        <div>
+          <label for="history-scratch">Temporary disk (GiB)</label>
+          <input id="history-scratch" type="number" step="any" required>
+        </div>
+        <div>
+          <label for="history-raw">Archive cache (MiB)</label>
+          <input id="history-raw" type="number" step="any" required>
+        </div>
+      </div>
+      <p class="hint" id="history-disk-usage"></p>
+      <p class="hint">Temporary disk includes results, checkpoints and source files. The cache can use up to a quarter of that space. Set it to 0 to disable it.</p>
+      <div class="two">
+        <div>
+          <label for="history-input">From exchanges (MiB/s)</label>
+          <input id="history-input" type="number" step="any" required>
+        </div>
+        <div>
+          <label for="history-output">To clients (MiB/s)</label>
+          <input id="history-output" type="number" step="any" required>
+        </div>
+      </div>
+      <label for="history-cpu">Conversion CPU (% of one core)</label>
+      <input id="history-cpu" type="number" step="1" required>
+      <p class="hint" id="history-resource-bounds"></p>
+      <div class="end">
+        <button type="button" id="history-resource-defaults" class="link">Restore defaults</button>
+        <button type="button" data-close>Cancel</button>
+        <button type="submit" class="primary" id="history-resource-save">Save limits</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="history-limit-dialog" aria-labelledby="history-limit-title">
+    <form id="history-limit-form" autocomplete="off">
+      <div class="between">
+        <h2 id="history-limit-title">Range limits</h2>
+        <button class="icon" type="button" data-close aria-label="Close">×</button>
+      </div>
+      <p>Set the range per request for all users of this server. Existing jobs keep their ranges.</p>
+      <div class="between">
+        <button type="button" id="history-limit-year">One year</button>
+        <button type="button" id="history-limit-defaults" class="link">Restore defaults</button>
+      </div>
+      <p class="hint">One year allows for leap days and exchange time zones. It leaves the hourly limit unchanged.</p>
+      <div class="two">
+        <div>
+          <label for="history-limit-daily">Daily files</label>
+          <input id="history-limit-daily" type="number" min="1" step="1" required>
+        </div>
+        <div>
+          <label for="history-limit-monthly">Monthly files</label>
+          <input id="history-limit-monthly" type="number" min="1" step="1" required>
+        </div>
+        <div>
+          <label for="history-limit-hourly">Hourly files</label>
+          <input id="history-limit-hourly" type="number" min="1" step="1" required>
+        </div>
+        <div>
+          <label for="history-limit-kline">Kline days</label>
+          <input id="history-limit-kline" type="number" min="1" step="1" required>
+        </div>
+      </div>
+      <p class="hint">Exchange retention and rate limits still apply. For large archives, download directly with <strong>One file at a time</strong>. Queued results must fit the server’s temporary disk budget.</p>
+      <div class="end">
+        <button type="button" data-close>Cancel</button>
+        <button type="submit" class="primary" id="history-limit-save">Save limits</button>
+      </div>
+    </form>
   </dialog>
 
   <dialog id="subscribe" aria-labelledby="subscription-title">

@@ -1,6 +1,6 @@
 //! The same table drives discovery, validation and file planning. Live-only
 //! streams are listed separately by the recorder's market catalog.
-use super::{Feed, MAX_DAYS, Market};
+use super::{Feed, Market, RangeLimits};
 use crate::exchange::{history_metrics, history_trades, kline, more_files};
 use serde::{Deserialize, Serialize};
 
@@ -91,7 +91,7 @@ const USDT: &[&str] = &["USDT"];
 const LINEAR: &[&str] = &["USDT", "USDC"];
 const GATE_SPOT: &[&str] = &["USDT", "USDC", "BTC", "ETH", "USD", "TRY"];
 
-pub(super) fn options(exchange: &str, market: Market) -> Vec<Offer> {
+pub(super) fn options(exchange: &str, market: Market, limits: RangeLimits) -> Vec<Offer> {
     use Feed::*;
     use Period::*;
     if history_trades::note(exchange, market, Feed::Trades).is_empty() {
@@ -111,9 +111,9 @@ pub(super) fn options(exchange: &str, market: Market) -> Vec<Offer> {
             feed,
             period,
             max_files: match period {
-                Hour => 24,
-                Day => MAX_DAYS,
-                Month => 3,
+                Hour => limits.hourly_files,
+                Day => limits.daily_files,
+                Month => limits.monthly_files,
                 Range => 0,
             },
             utc_offset_minutes: offset,
@@ -124,7 +124,7 @@ pub(super) fn options(exchange: &str, market: Market) -> Vec<Offer> {
             } else {
                 &[]
             },
-            max_days: (feed == Kline).then_some(MAX_DAYS),
+            max_days: (feed == Kline).then_some(limits.kline_days),
             recent_limits: (source == Kind::Recent)
                 .then(|| history_trades::recent_limits(exchange, market, feed)),
             note,
@@ -320,11 +320,16 @@ fn book_note(feed: Feed) -> &'static str {
     }
 }
 
-pub(crate) fn sources(exchanges: Vec<&str>) -> Vec<Source<'_>> {
+#[cfg(test)]
+fn sources(exchanges: Vec<&str>) -> Vec<Source<'_>> {
+    sources_with_limits(exchanges, RangeLimits::default())
+}
+
+pub(crate) fn sources_with_limits(exchanges: Vec<&str>, limits: RangeLimits) -> Vec<Source<'_>> {
     let mut result = Vec::new();
     for exchange in exchanges {
         for market in [Market::Spot, Market::Futures] {
-            let options = options(exchange, market);
+            let options = options(exchange, market, limits);
             let mut feeds = Vec::new();
             for o in &options {
                 if !feeds.contains(&o.feed) {
@@ -343,9 +348,31 @@ pub(crate) fn sources(exchanges: Vec<&str>) -> Vec<Source<'_>> {
 }
 
 #[test]
+fn source_options_report_the_active_limit_for_each_calendar() {
+    let limits = RangeLimits {
+        daily_files: 365,
+        monthly_files: 12,
+        hourly_files: 48,
+        kline_days: 90,
+    };
+    for source in sources_with_limits(vec!["binance", "gate"], limits) {
+        for o in source.options {
+            let expected = match o.period {
+                Period::Hour => 48,
+                Period::Day => 365,
+                Period::Month => 12,
+                Period::Range => 0,
+            };
+            assert_eq!(o.max_files, expected);
+            assert_eq!(o.max_days, (o.feed == Feed::Kline).then_some(90));
+        }
+    }
+}
+
+#[test]
 fn bingx_recent_trades_defer_spot_quotes_to_the_instrument_catalog() {
     for market in [Market::Spot, Market::Futures] {
-        let trades = options("bingx", market)
+        let trades = options("bingx", market, RangeLimits::default())
             .into_iter()
             .find(|o| o.feed == Feed::Trades && o.source == Kind::Recent)
             .unwrap();

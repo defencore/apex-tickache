@@ -27,13 +27,40 @@ const historyGuide = (() => {
   const provider = $("#history-source");
   const from = $("#history-from");
   const to = $("#history-to");
+  const lastYear = $("#history-last-year");
+  const settings = $("#history-settings");
+  const resources = $("#history-resources");
+  const resourceDialog = $("#history-resource-dialog");
+  const resourceForm = $("#history-resource-form");
+  const queueJump = $("#history-jump");
+  const mib = 1024 ** 2;
+  const resourceInputs = {
+    scratch_bytes: [$("#history-scratch"), 1024 ** 3],
+    raw_cache_limit: [$("#history-raw"), mib],
+    download_bytes_per_second: [$("#history-input"), mib],
+    output_bps: [$("#history-output"), mib],
+    cpu_percent: [$("#history-cpu"), 1],
+  };
+  let resourceSpec, lastLimits, checkedBytes = 0, loadingResources = false;
+  const limitDialog = $("#history-limit-dialog");
+  const limitForm = $("#history-limit-form");
+  const limitInputs = {
+    daily_files: $("#history-limit-daily"), monthly_files: $("#history-limit-monthly"),
+    hourly_files: $("#history-limit-hourly"), kline_days: $("#history-limit-kline"),
+  };
   const afterId = $("#history-after-id");
   const submit = $("#history-submit");
   const priority = $("#history-priority");
   const conversion = $("#history-conversion");
   const enqueue = $("#history-enqueue");
+  const serverOption = $("#history-server-option");
+  const serverSave = $("#history-server-save");
+  const seriesPanel = $("#history-series");
+  const seriesCancel = $("#history-series-cancel");
+  let series;
   const jobs = $("#history-jobs");
   const refresh = $("#history-refresh");
+  const queueUpdated = $("#history-updated");
   const queueError = $("#history-queue-error");
   const results = $("#history-results");
   const status = $("#history-status");
@@ -49,7 +76,7 @@ const historyGuide = (() => {
   let pollFailures = 0;
   const modes = {
     sequential: ["One file at a time", "Use less disk. Queued exports can reuse matching periods from ready files."],
-    after_download: ["After all downloads", "Store all source files first. Allow extra disk space."],
+    after_download: ["After all downloads", "Store inputs first. Up to 64 files including parts and required neighbors."],
     parallel: ["While downloading", "Fetch the next file while converting the current file."],
   };
 
@@ -95,32 +122,215 @@ const historyGuide = (() => {
     }
     return body;
   }
+  function capacityWarning() {
+    const warning = $("#history-capacity");
+    const free = lastLimits && Math.max(0, lastLimits.scratch_bytes - lastLimits.used_bytes);
+    const large = lastLimits && checkedBytes > free;
+    const full = lastLimits && free < lastLimits.scratch_bytes * 0.1;
+    const text = large
+      ? "Selected source files total " + bytes(checkedBytes) + ". The queue has " + bytes(free) +
+        " left. Output size can differ. Use a direct download or raise the temporary disk limit."
+      : full ? "Only " + bytes(free) + " left for queued results and source files. Check Resource limits." : "";
+    if (warning.textContent !== text) warning.textContent = text;
+    warning.hidden = !text;
+  }
+  function queueFocus() {
+    $("#history-queue-title").focus({preventScroll: true});
+    $("#history-queue").scrollIntoView({block: "start"});
+  }
+  queueJump.onclick = queueFocus;
   function configureOptions() {
     $("#history-options").hidden = current.source === "recorded";
     conversion.parentElement.hidden = current.source !== "archive";
     enqueue.hidden = !canManage();
+    serverOption.hidden = !supportsSeries(current);
+    updateEnqueue();
     $("#history-mode").textContent = current.source === "archive" ? modes[conversion.value][1]
       : "Priority applies to waiting exports. Running jobs continue.";
   }
   conversion.onchange = configureOptions;
+  function supportsSeries(option) {
+    return catalog?.server_export === true && canManage() &&
+      (option?.source === "archive" || (option?.source === "samples" && option.feed === "kline"));
+  }
+  function seriesActive() {
+    return series?.state === "running" || series?.state === "cancelling";
+  }
 
   // History and the API guide share the server's exact capability matrix.
-  async function getSources() {
-    if (catalog) return catalog;
+  function sameLimits(a, b) {
+    return Object.keys(limitInputs).every(key => a?.[key] === b?.[key]);
+  }
+  function supportsLimits(data) {
+    return [data?.range_limits, data?.range_maxima, data?.range_defaults].every(values =>
+      values && Object.keys(limitInputs).every(key => Number.isSafeInteger(values[key]) && values[key] > 0));
+  }
+  function applySources(data) {
+    if (!Array.isArray(data?.sources) || !data.sources.every(s => Array.isArray(s.options))) {
+      throw new Error("Update the server to load history sources.");
+    }
+    const changed = !sameLimits(catalog?.range_limits, data.range_limits) || catalog?.server_export !== data.server_export;
+    catalog = data;
+    settings.disabled = !canManage() || !supportsLimits(data);
+    if (changed && !search.hidden) {
+      // Keep the selected pair, source, UTC inputs and scheduling options.
+      configureChoices(provider.value);
+      clearResults();
+    }
+    return catalog;
+  }
+  async function getSources(reload = false) {
+    if (catalog && !reload) return catalog;
     if (loading) return loading;
     const owner = session;
     loading = request("/history/sources").then(data => {
       if (session !== owner) throw new Error("Disconnected.");
-      if (!Array.isArray(data.sources) || !data.sources.every(s => Array.isArray(s.options))) {
-        throw new Error("Update the server to load history sources.");
-      }
-      catalog = data;
-      return catalog;
+      return applySources(data);
     }).finally(() => {
       if (owner === session) loading = null;
     });
     return loading;
   }
+
+  // The server counts touched archive periods. A UTC year may span an
+  // additional daily or monthly file when the venue has a non-UTC cutoff.
+  function fillLimits(values) {
+    for (const [key, input] of Object.entries(limitInputs)) {
+      input.valueAsNumber = values[key];
+    }
+  }
+  function yearLimits() {
+    const max = catalog.range_maxima;
+    limitInputs.daily_files.valueAsNumber = Math.min(367, max.daily_files);
+    limitInputs.monthly_files.valueAsNumber = Math.min(13, max.monthly_files);
+    limitInputs.kline_days.valueAsNumber = Math.min(366, max.kline_days);
+  }
+  async function editLimits(year = false) {
+    if (settings.disabled || !canManage()) return;
+    const owner = session;
+    settings.disabled = true;
+    try {
+      const data = await getSources(true);
+      if (session !== owner || view !== "history" || !canManage() || !supportsLimits(data)) return;
+      for (const [key, input] of Object.entries(limitInputs)) {
+        input.max = data.range_maxima[key];
+        const label = input.labels[0];
+        const range = label.querySelector(".sub") || label.appendChild(element("span", "sub"));
+        range.textContent = " (1–" + input.max + ")";
+      }
+      fillLimits(data.range_limits);
+      if (year) yearLimits();
+      limitDialog.showModal();
+    } catch (e) {
+      if (owner === session) showNotice(e.message);
+    } finally {
+      if (owner === session) settings.disabled = !canManage() || !supportsLimits(catalog);
+    }
+  }
+  function setResourcesBusy(busy) {
+    for (const input of resourceForm.elements) input.disabled = busy;
+    $("#history-resource-save").textContent = busy ? "Saving…" : "Save limits";
+  }
+  function fillResources(values) {
+    for (const [key, [input, scale]] of Object.entries(resourceInputs)) {
+      input.min = resourceSpec.resource_minima[key] / scale;
+      input.max = resourceSpec.resource_maxima[key] / scale;
+      input.valueAsNumber = values[key] / scale;
+    }
+    updateResourceBounds();
+  }
+  function updateResourceBounds() {
+    const [cache, unit] = resourceInputs.raw_cache_limit;
+    const disk = $("#history-scratch").valueAsNumber * 1024 ** 3;
+    const max = Math.min(resourceSpec.resource_maxima.raw_cache_limit, Math.floor(disk / 4));
+    if (Number.isFinite(max) && max >= 0) cache.max = max / unit;
+    $("#history-resource-bounds").textContent = "CPU " + $("#history-cpu").min + "–" + $("#history-cpu").max +
+      "% · Cache up to " + number(Number(cache.max)) + " MiB for this disk budget.";
+  }
+  $("#history-scratch").oninput = updateResourceBounds;
+  $("#history-resource-defaults").onclick = () => fillResources(resourceSpec.resource_defaults);
+  function updateDiskUsage(limits) {
+    const text = bytes(limits.used_bytes) + " of " + bytes(limits.scratch_bytes) + " currently in use.";
+    if ($("#history-disk-usage").textContent !== text) $("#history-disk-usage").textContent = text;
+  }
+  resources.onclick = async () => {
+    if (!canManage() || resources.disabled || loadingResources) return;
+    const owner = session;
+    loadingResources = resources.disabled = true;
+    try {
+      const data = await request("/history/jobs");
+      if (session !== owner || view !== "history" || !canManage() || resourceDialog.open) return;
+      if (!data.resource_limits) throw new Error("Update the server to edit resource limits.");
+      resourceSpec = data;
+      fillResources(data.resource_limits);
+      updateDiskUsage(data.limits);
+      resourceDialog.showModal();
+    } catch (e) {
+      if (owner === session) showNotice(e.message);
+    } finally {
+      if (owner === session) {
+        loadingResources = false;
+        resources.disabled = !canManage();
+      }
+    }
+  };
+  resourceDialog.oncancel = event => {
+    if ($("#history-resource-save").disabled) event.preventDefault();
+  };
+  resourceForm.onsubmit = async event => {
+    event.preventDefault();
+    if (!canManage() || $("#history-resource-save").disabled || !resourceForm.reportValidity()) return;
+    const owner = session;
+    const body = {};
+    for (const [key, [input, scale]] of Object.entries(resourceInputs)) {
+      body[key] = Math.round(input.valueAsNumber * scale);
+    }
+    setResourcesBusy(true);
+    try {
+      const data = await request("/history/resources", "POST", body);
+      if (owner !== session) return;
+      if (!Object.keys(body).every(key => data.resource_limits?.[key] === body[key])) {
+        throw new Error("Could not verify the limits. Reopen Resource limits to check the saved settings.");
+      }
+      dismiss(resourceDialog);
+      showNotice("Resource limits saved.");
+      refreshJobs(true);
+    } catch (e) {
+      if (owner === session) error(resourceForm, e.message);
+    } finally {
+      if (owner === session) setResourcesBusy(false);
+    }
+  };
+
+  settings.onclick = () => editLimits();
+  $("#history-limit-year").onclick = yearLimits;
+  $("#history-limit-defaults").onclick = () => fillLimits(catalog.range_defaults);
+  function savingLimits(busy) {
+    for (const control of limitForm.elements) control.disabled = busy;
+    $("#history-limit-save").textContent = busy ? "Saving…" : "Save limits";
+  }
+  limitDialog.oncancel = event => {
+    if ($("#history-limit-save").disabled) event.preventDefault();
+  };
+  limitForm.onsubmit = async event => {
+    event.preventDefault();
+    if (!canManage() || $("#history-limit-save").disabled || !limitForm.reportValidity()) return;
+    const owner = session;
+    const limits = Object.fromEntries(Object.entries(limitInputs).map(([key, input]) => [key, input.valueAsNumber]));
+    savingLimits(true);
+    try {
+      const data = await request("/history/limits", "POST", limits);
+      if (owner !== session) return;
+      if (!supportsLimits(data) || !sameLimits(data.range_limits, limits)) throw new Error("The server did not confirm the new limits.");
+      applySources(data);
+      dismiss(limitDialog);
+      showNotice("History limits saved.");
+    } catch (e) {
+      if (owner === session) error(limitForm, e.message);
+    } finally {
+      if (owner === session) savingLimits(false);
+    }
+  };
   const find = (venue, type) => catalog.sources.find(s => s.exchange === venue && s.market === type);
   function sourceName(option) {
     if (option.source === "archive") return "Exchange archive";
@@ -214,7 +424,38 @@ const historyGuide = (() => {
   function accepts(option, pair) {
     return !option.quotes?.length || option.quotes.some(q => pair.length > q.length && pair.endsWith(q));
   }
-  function buildQuery(exchange, market, option, pair, from_ms, end, interval) {
+  function periods(option, start, end) {
+    const bucket = ms => {
+      const t = ms + option.utc_offset_minutes * 60000;
+      if (option.period !== "month") return Math.floor(t / (option.period === "hour" ? hour : day));
+      const date = new Date(t);
+      return date.getUTCFullYear() * 12 + date.getUTCMonth();
+    };
+    return bucket(end - 1) - bucket(start) + 1;
+  }
+  function previousYear(option) {
+    const year = new Date(serverNow()).getUTCFullYear();
+    const start = Date.UTC(year - 1, 0, 1), end = Date.UTC(year, 0, 1);
+    const fits = option.source === "archive"
+      ? periods(option, start, end) <= option.max_files
+      : end - start <= option.max_days * day;
+    return {start, end, fits};
+  }
+  lastYear.onclick = () => {
+    const {start, end, fits} = previousYear(current);
+    from.valueAsNumber = start;
+    to.valueAsNumber = end;
+    clearResults();
+    if (!fits && current.period !== "hour") editLimits(true);
+  };
+  function limitHint(key, needed) {
+    if (catalog?.server_export && canManage()) return " Use Save on server in History to split longer ranges automatically.";
+    return !settings.disabled && needed <= catalog.range_maxima[key]
+      ? " You can raise it in Range limits."
+      : " Split longer ranges across requests.";
+  }
+  function buildQuery(exchange, market, option, pair, from_ms, end, interval, serverExport = false) {
+    if (serverExport && !supportsSeries(option)) throw new Error("Server export is unavailable for this source.");
     const latest = allowsLatest(option) && !end.value && !end.validity.badInput;
     const now = serverNow();
     const to_ms = latest ? now : end.valueAsNumber;
@@ -229,18 +470,16 @@ const historyGuide = (() => {
     if (from_ms < Date.UTC(2017, 0, 1) || to_ms > now) throw new Error("Choose a past range starting on or after January 1, 2017 UTC.");
     if (option.source === "recorded") return new URLSearchParams({from_ms, to_ms, time_basis: "source_ms"});
     if (option.source === "archive") {
-      const bucket = ms => {
-        const t = ms + option.utc_offset_minutes * 60000;
-        if (option.period !== "month") return Math.floor(t / (option.period === "hour" ? hour : day));
-        const date = new Date(t);
-        return date.getUTCFullYear() * 12 + date.getUTCMonth();
-      };
-      if (bucket(to_ms - 1) - bucket(from_ms) >= option.max_files) {
-        throw new Error("Select at most " + counted(option.max_files, "archive file") + ". Check the exchange cutoff.");
+      const count = periods(option, from_ms, to_ms);
+      if (!serverExport && count > option.max_files) {
+        const key = {day: "daily_files", hour: "hourly_files", month: "monthly_files"}[option.period];
+        throw new Error("This range covers " + counted(count, "archive period") + " on the exchange calendar. " +
+          "The limit is " + option.max_files + "." + limitHint(key, count));
       }
     } else if (option.feed === "kline") {
       if (!option.kline_intervals.includes(interval)) throw new Error("Select a supported candle interval.");
-      if (to_ms - from_ms > option.max_days * day) throw new Error("Select at most " + counted(option.max_days, "day") + " per Kline request.");
+      if (!serverExport && to_ms - from_ms > option.max_days * day) throw new Error("Select at most " + counted(option.max_days, "day") +
+        " per Kline request." + limitHint("kline_days", (to_ms - from_ms) / day));
     } else {
       const limit = option.recent_limits?.max_request_ms ?? day;
       if (to_ms - from_ms > limit) throw new Error("Select a period of " + counted(limit / hour, "hour") + " or less.");
@@ -258,10 +497,14 @@ const historyGuide = (() => {
   function updateEnqueue() {
     const unavailable = current?.source === "archive" && !results.hidden && !selection;
     enqueue.disabled = $("#history-fields").disabled || !!submitting || unavailable;
+    serverSave.disabled = enqueue.disabled || !lastLimits || seriesActive() || !supportsSeries(current);
+    serverSave.title = seriesActive() ? "A server export is already active. See the export queue." : "";
   }
   function clearResults() {
     selectionRevision++;
     selection = null;
+    checkedBytes = 0;
+    capacityWarning();
     results.hidden = true;
     updateEnqueue();
     $("#history-files").replaceChildren();
@@ -269,6 +512,7 @@ const historyGuide = (() => {
   }
   function setBusy(controller, checking = false) {
     active = controller;
+    lastYear.disabled = !!active;
     $("#history-fields").disabled = checking;
     afterId.disabled = checking;
     submit.disabled = !!active || (current?.source === "recorded" && !current.recording);
@@ -354,6 +598,8 @@ const historyGuide = (() => {
     } else if (resetDates || !current || dateMode(current) !== dateMode(option)) setDates(option, from, to, candle.value);
     else if (option.feed === "kline" && preferred !== candle.value) adjustCandleDates(option, from, to, candle.value);
     current = option;
+    const annual = option.source === "archive" ? option.period !== "hour" || supportsSeries(option) : option.feed === "kline" && !recorded;
+    lastYear.hidden = !annual || ((!canManage() || !supportsLimits(catalog)) && !previousYear(option).fits);
     const direct = ["samples", "recent"].includes(option.source);
     submit.textContent = direct ? "Download NDJSON.gz" : recorded ? "Find recordings" : "Check availability";
     submit.disabled = !!active || (recorded && !option.recording);
@@ -403,7 +649,13 @@ const historyGuide = (() => {
     if (role !== session.role) {
       priorityOptions(priority, role ? priority.value : "normal");
       role = session.role;
-      if (current) configureOptions();
+      settings.disabled = !canManage() || !supportsLimits(catalog);
+      resources.disabled = true;
+      if (!canManage()) {
+        dismiss(limitDialog);
+        dismiss(resourceDialog);
+      }
+      if (current) configureSource();
       jobs.replaceChildren();
     }
     refreshJobs();
@@ -468,8 +720,8 @@ const historyGuide = (() => {
       href: url.href, target: "_blank", rel: "noopener noreferrer", referrerPolicy: "no-referrer",
     });
   }
-  function query() {
-    const params = buildQuery(exchange.value, market.value, current, symbol.value, from.valueAsNumber, to, candle.value);
+  function query(serverExport = false) {
+    const params = buildQuery(exchange.value, market.value, current, symbol.value, from.valueAsNumber, to, candle.value, serverExport);
     return supportsCursor(exchange.value, current) ? addCursor(params, afterId.value) : params;
   }
   function downloadName(params, recording) {
@@ -552,6 +804,8 @@ const historyGuide = (() => {
         bytes(file.bytes), links];
     });
     const available = files.filter(f => f.status === "available");
+    checkedBytes = allFiles.reduce((total, file) => total + (file.bytes ?? 0), 0);
+    capacityWarning();
     const size = available.length && available.every(f => f.bytes != null)
       ? " · " + bytes(available.reduce((sum, f) => sum + f.bytes, 0)) +
         (multipart ? " in first parts only" : " in available files") : "";
@@ -605,7 +859,7 @@ const historyGuide = (() => {
     const controller = new AbortController();
     setBusy(controller, true);
     try {
-      message(s ? "Checking closed recordings…" : "Checking exchange archives…");
+      message(s ? "Checking closed recordings…" : "Checking exchange archives… Large ranges can take several minutes.");
       const path = s ? streamPath(s) + "/snapshots" : "/history/archives";
       const totals = s && session.cacheVersion ? "&limit=1&summary=true" : "";
       const data = await request(path + "?" + params + totals, "GET", undefined, false, controller.signal);
@@ -652,12 +906,12 @@ const historyGuide = (() => {
     const [rows, first, last] = values.map(Number);
     return " · " + counted(rows, "row") + " · " + preciseStamp(first) + " – " + preciseStamp(last) + " UTC";
   }
-  function transferRate(rate, remaining) {
+  function transferRate(rate, remaining, label = "ETA") {
     if (!(rate > 0)) return "";
     let text = " · " + bytes(rate) + "/s";
     if (remaining > 0) {
       const seconds = Math.ceil(remaining / rate);
-      text += " · ETA " + (seconds < 60 ? seconds + "s" : seconds < 3600
+      text += " · " + label + " " + (seconds < 60 ? seconds + "s" : seconds < 3600
         ? Math.ceil(seconds / 60) + "m" : uptime(seconds));
     }
     return text;
@@ -737,21 +991,31 @@ const historyGuide = (() => {
     if (typeof job.id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(job.id)) throw new Error("Unexpected history job ID.");
     return "/history/jobs/" + job.id;
   }
+  function seriesPath(item) {
+    if (typeof item.id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(item.id)) throw new Error("Unexpected server export ID.");
+    return "/history/series/" + item.id;
+  }
   function prepared(job) {
     const filename = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*\.ndjson\.gz$/.test(job.filename)
       ? job.filename : "history-" + job.id + ".ndjson.gz";
     return {method: "GET", path: jobPath(job) + "/download", filename};
   }
-  enqueue.onclick = async () => {
+  async function submitExport(onServer) {
     if (submitting || !canManage() || current.source === "recorded" || !search.reportValidity()) return;
+    if (onServer && serverSave.disabled) return;
     const owner = session;
-    submitting = enqueue.disabled = true;
+    submitting = true;
+    updateEnqueue();
     try {
-      const body = jobBody(withOptions(query(), priority.value, conversion.value));
-      const job = await request("/history/jobs", "POST", body);
-      if (session === owner) showNotice(job.reused
-        ? body.symbol + " export already exists · " + capitalize(job.state)
-        : body.symbol + " added to the export queue.");
+      const body = jobBody(withOptions(query(onServer), priority.value, onServer ? "sequential" : conversion.value));
+      const job = await request(onServer ? "/history/series" : "/history/jobs", "POST", body);
+      if (session === owner) {
+        if (onServer) renderSeries(job);
+        queueFocus();
+        showNotice(onServer ? body.symbol + " server export · " + capitalize(job.state) : job.reused
+          ? body.symbol + " export already exists · " + capitalize(job.state)
+          : body.symbol + " added to the export queue.");
+      }
     } catch (e) {
       if (session === owner) showNotice(e.message);
     } finally {
@@ -761,6 +1025,14 @@ const historyGuide = (() => {
         refreshJobs(true);
       }
     }
+  }
+  enqueue.onclick = () => submitExport(false);
+  serverSave.onclick = () => submitExport(true);
+  seriesCancel.onclick = () => {
+    if (series?.state !== "running" || !canManage()) return;
+    change("Cancel " + series.symbol + " server export?",
+      "Completed parts stay on the server. Save the same range again to resume.", "Cancel export",
+      seriesPath(series), "DELETE", undefined, null, () => refreshJobs(true));
   };
   const inProgress = job => job.state === "queued" || job.state === "running";
   const canPrioritize = job => !job.pausing && !job.finalizing && (job.state === "queued" || job.state === "paused");
@@ -850,29 +1122,64 @@ const historyGuide = (() => {
     if (elapsed < 0.5 || elapsed > 6) return {};
     return {input: (sample.bytes - previous.bytes) / elapsed, rows: (sample.rows - previous.rows) / elapsed};
   }
-  function progress(job, critical) {
+  function jobStage(job, critical, serverPart) {
+    if (job.pausing) return "Pausing";
+    if (job.finalizing) return "Finalizing";
+    if (job.waiting_for_reader) return serverPart ? "Saving on server" : "Waiting for client";
+    if (job.state === "queued") return job.position === 1 ? "Up next · #1"
+      : job.position ? "Waiting · #" + job.position : "Waiting";
+    if (job.state !== "running") return capitalize(job.state);
+    if (critical) return "Waiting for recorder";
+    const activity = job.activity;
+    if (activity?.checks_total) return "Checking availability";
+    const stages = [];
+    for (const name of ["downloading", "converting", "scanning", "reusing"]) {
+      if (activity?.[name]) stages.push(capitalize(name) + " " + activity[name].date);
+    }
+    if (stages.length) return stages.join(" · ");
+    if (job.source !== "archive") return "Fetching " + feedName(job.feed).toLowerCase();
+    return job.downloaded || job.converted || job.downloaded_bytes ? "Processing archives" : "Preparing export";
+  }
+  function fileProgress(job) {
+    if (job.source !== "archive" || !job.files_total) return;
+    const a = job.activity;
+    if (a?.checks_total) return [a.checks_done, a.checks_total, "checked"];
+    if (job.state === "running" && job.conversion === "after_download" &&
+        !job.converted && job.downloaded < job.files_total) {
+      return [job.downloaded, job.files_total, "loaded"];
+    }
+    return [job.converted, job.files_total, "processed"];
+  }
+  function progress(job, critical, serverPart) {
     const info = [];
     const receiving = job.state === "running" && !critical;
+    const activity = job.activity;
+    const files = fileProgress(job);
+    if (files && job.state !== "ready") {
+      const [done, total, phase] = files;
+      info.push(number(done) + " of " + counted(total, "file") + " " + phase +
+        " · " + number(Math.max(0, total - done)) + " left");
+    }
+    if (activity?.checking?.length) info.push(activity.checking.map(file => file.date).join(", "));
     if (job.state === "running") {
       const speed = receiving ? rates(job) : {};
-      if (job.source === "archive") {
-        if (job.reused_files) {
-          info.push(job.converted + "/" + job.files_total + " files processed");
-        } else {
-          const received = job.cached_bytes ? " loaded" : " downloaded";
-          info.push(job.downloaded + "/" + job.files_total + received + " · " + job.converted + "/" + job.files_total + " converted");
-        }
+      if (job.source === "archive" && !activity?.checks_total) {
         const input = job.downloaded_bytes + (job.cached_bytes || 0);
-        // Reused output bytes cannot be subtracted from a raw input size.
         const total = job.reused_files ? null : job.input_bytes_total;
         const amount = bytes(input) + (total >= input && total > 0 ? " of " + bytes(total) : "");
-        if (input || !job.reused_files) info.push("Input " + amount + transferRate(speed.input, total - input));
+        if (input || total) {
+          const loaded = job.cached_bytes ? " loaded" : " downloaded";
+          info.push(counted(job.downloaded, "file") + loaded + " · " + amount + transferRate(speed.input, total - input, "Input ETA"));
+        }
       } else if (job.downloaded_bytes) {
         info.push("Input " + bytes(job.downloaded_bytes) + transferRate(speed.input));
       }
-      info.push(counted(job.rows, "row") + (speed.rows > 0 ? " · " + counted(Math.round(speed.rows), "row") + "/s" : ""));
+      if (job.rows || job.bytes) info.push(counted(job.rows, "row") + " · " + bytes(job.bytes) + " output" +
+        (speed.rows > 0 ? " · " + counted(Math.round(speed.rows), "row") + "/s" : ""));
+    } else if (job.bytes && job.state !== "ready") {
+      info.push(bytes(job.bytes) + " output");
     }
-    if (job.waiting_for_reader) info.push("Waiting for the client to read more data. Other jobs can run.");
+    if (job.waiting_for_reader && !serverPart) info.push("Waiting for the client to read more data. Other jobs can run.");
     if (job.state === "ready") info.push(counted(job.rows, "row") + " · " + bytes(job.bytes));
     const pagination = paginationHint(job.stop_reason, job.next_after_id, job.id_gap);
     if (pagination) info.push(pagination);
@@ -887,12 +1194,13 @@ const historyGuide = (() => {
     if (job.checkpoint_next_ms != null) {
       info.push("Saved up to " + stamp(job.checkpoint_next_ms) + " UTC (exclusive)");
     } else if (job.state === "paused" && !job.pausing && !job.checkpoint_files) info.push("Starts over on resume");
+    if (job.error_status === 507) info.push("Check temporary disk space and Resource limits before retrying.");
     if (job.error_status != null) info.push("HTTP " + job.error_status);
     if (waitingToRetry(job)) info.push("Retry after " + preciseStamp(job.retry_at_ms) + " UTC");
     if (job.expires_ms) info.push("Expires " + clock(job.expires_ms));
     return info;
   }
-  function jobCells(job) {
+  function jobCells(job, serverPart) {
     const range = element("span", "sub", stamp(job.from_ms) + " – " + (job.to_ms == null ? "latest" : stamp(job.to_ms)) + " UTC");
     range.title = preciseStamp(job.from_ms) + " – " + (job.to_ms == null ? "latest" : preciseStamp(job.to_ms)) + " UTC";
     const name = element("div", "", element("strong", "", [job.symbol, feedName(job.feed), job.kline_interval].filter(Boolean).join(" · ")),
@@ -904,11 +1212,56 @@ const historyGuide = (() => {
       name.append(element("span", "sub", id == null ? "Resumed export" : "After aggregate ID " + id));
     }
     const mode = job.source === "archive" ? modes[job.conversion]?.[0] : sourceName(job);
-    const schedule = element("div", "", jobPriority(job), element("span", "sub", mode + " · Schema v" + job.schema_version));
-    return [name, schedule, element("div"), jobActions(job)];
+    const schedule = element("div", "", serverPart ? capitalize(job.priority) : jobPriority(job),
+      element("span", "sub", mode + " · Schema v" + job.schema_version),
+      element("span", "sub", serverPart ? "Server export part" : job.direct ? "Direct download" : "Temporary export"));
+    return [name, schedule, element("div"), serverPart ? "—" : jobActions(job)];
   }
   const columns = ["Export", "Priority & conversion", "Progress", "Actions"];
-  function renderQueue({jobs: list, limits}) {
+  function setText(id, text) {
+    const node = $(id);
+    if (node.textContent !== text) node.textContent = text;
+  }
+  function renderSeries(item) {
+    series = item;
+    updateEnqueue();
+    seriesPanel.hidden = !series;
+    seriesCancel.hidden = !canManage() || series?.state !== "running";
+    if (!series) return;
+    const title = $("#history-series-title");
+    title.className = series.state === "failed" ? "failed" : series.state === "ready" ? "live" : "";
+    setText("#history-series-title", ["Server export", capitalize(series.state), exchangeName(series.exchange),
+      marketName(series.exchange, series.market), series.symbol, feedName(series.feed), series.kline_interval].filter(Boolean).join(" · "));
+    const bar = $("#history-series-progress");
+    bar.max = series.to_ms - series.from_ms;
+    bar.value = series.next_ms - series.from_ms;
+    setText("#history-series-range", stamp(series.from_ms) + " – " + stamp(series.to_ms) + " UTC");
+    const detail = [counted(series.parts, "part") + " saved", counted(series.rows, "row"), bytes(series.bytes)];
+    if (series.schema_version) detail.push("Schema v" + series.schema_version);
+    if (series.missing_bars) detail.push(counted(series.missing_bars, "missing candle"));
+    if (waitingToRetry(series)) detail.push("Retry after " + preciseStamp(series.retry_at_ms) + " UTC");
+    if (seriesActive() && series.part_to_ms > series.next_ms) {
+      detail.push("Current part " + stamp(series.next_ms) + " – " + stamp(series.part_to_ms) + " UTC");
+    } else if (series.state === "failed" || series.state === "cancelled") {
+      detail.push("Save the same range to resume at " + stamp(series.next_ms) + " UTC.");
+    }
+    setText("#history-series-detail", detail.join(" · "));
+    setText("#history-series-directory", series.directory ? "In the server data directory · " + series.directory +
+      (series.key ? " · API → Saved part metadata · Start at " + series.from_ms : "") : "");
+    setText("#history-series-error", series.error || "");
+  }
+  function renderQueue({jobs: list, limits, resource_limits, server_export}) {
+    lastLimits = limits;
+    renderSeries(server_export);
+    setText("#history-server-budget", "Only temporary inputs count toward the shared " + bytes(limits.scratch_bytes) + " limit.");
+    resources.disabled = loadingResources || !canManage() || !resource_limits;
+    const access = $("#history-access");
+    const notice = !canManage() ? "Read-only access. Connect with an admin token to change limits."
+      : !resource_limits ? "Update the server to edit resource limits." : "";
+    access.hidden = !notice;
+    if (access.textContent !== notice) access.textContent = notice;
+    if (resourceDialog.open) updateDiskUsage(limits);
+    capacityWarning();
     const running = list.filter(job => job.state === "running").length;
     const waiting = list.filter(job => job.state === "queued").length;
     const paused = list.filter(job => job.state === "paused").length;
@@ -917,20 +1270,19 @@ const historyGuide = (() => {
     const rate = limits.effective_download_bps ?? (limits.throttled ? Math.max(1, Math.floor(limits.download_bytes_per_second / 4)) : limits.download_bytes_per_second);
     const cpu = limits.effective_cpu_percent ?? (limits.throttled ? Math.min(10, limits.cpu_percent) : limits.cpu_percent);
     if (!running || critical) sample = null;
+    const failed = list.filter(job => job.state === "failed").length;
+    const ready = list.filter(job => job.state === "ready").length;
+    const counts = [running + " running", waiting + " waiting", seriesActive() && "server export " + series.state,
+      paused && paused + " paused", ready && ready + " ready", failed && failed + " failed"].filter(Boolean).join(" · ");
     const summary = [
-      running + " running",
-      waiting + "/" + limits.max_waiting + " waiting",
-      paused ? paused + " paused" : "",
-      bytes(limits.used_bytes) + " of " + bytes(limits.scratch_bytes) + " disk",
+      bytes(limits.used_bytes) + " of " + bytes(limits.scratch_bytes) + " temporary disk",
       limits.pending_removals ? counted(limits.pending_removals, "output") + " awaiting cleanup" : "",
       bytes(rate) + "/s input limit",
       limits.output_bps == null ? "" : bytes(limits.output_bps) + "/s output limit",
       cpu + "% CPU target (one core)",
     ].filter(Boolean).join(" · ");
-    const setText = (id, text) => {
-      const node = $(id);
-      if (node.textContent !== text) node.textContent = text;
-    };
+    setText("#history-jump", "Export queue · " + counts);
+    setText("#history-counts", counts);
     setText("#history-limits", summary);
     $("#history-pressure").hidden = load === "normal";
     setText("#history-pressure", critical && limits.pressure_age_ms >= 3000
@@ -942,7 +1294,7 @@ const historyGuide = (() => {
       setText("#history-archive-cache", "Archive cache · " + bytes(limits.raw_cache_bytes) + " of " +
         bytes(limits.raw_cache_limit) + " · " + counted(limits.raw_cache_hits, "hit"));
     }
-    setText("#history-retention", "Sources and results share the disk limit. Results last up to " +
+    setText("#history-retention", "Up to " + limits.max_waiting + " waiting or paused jobs. Sources and temporary results share the disk limit. Temporary results last up to " +
       number(limits.ttl_ms / 60000) + " min. Direct downloads leave the queue when finished.");
     $("#history-queue-privacy").hidden = !list.some(job => job.state === "ready");
     if (!list.length) return jobs.replaceChildren();
@@ -950,25 +1302,34 @@ const historyGuide = (() => {
     const body = jobs.querySelector("tbody");
     list.forEach((job, index) => {
       // Preserve focus on action buttons while the counters change.
-      const key = [job.id, job.state, job.priority, job.pausing, job.finalizing, job.retry_at_ms, waitingToRetry(job)].join("/");
+      const serverPart = job.id === series?.job_id;
+      const key = [job.id, job.state, job.priority, job.pausing, job.finalizing, job.retry_at_ms, waitingToRetry(job), serverPart].join("/");
       let row = body.rows[index];
       if (row?.jobKey !== key) {
-        const next = tableRow(columns, jobCells(job));
+        const next = tableRow(columns, jobCells(job, serverPart));
         next.jobKey = key;
         if (row) row.replaceWith(next);
         else body.append(next);
         row = next;
       }
-      const state = job.pausing ? "Pausing" : job.finalizing ? "Finalizing"
-        : critical && job.state === "running" ? "Waiting for recorder" : capitalize(job.state);
-      const title = state + (job.position ? " #" + job.position : "") + (job.direct ? " · Direct" : "");
-      const lines = progress(job, critical);
+      const title = jobStage(job, critical, serverPart);
+      const lines = progress(job, critical, serverPart);
       const signature = JSON.stringify([title, lines, job.missing_bars, job.coverage, job.error]);
       if (row.progressKey === signature) return;
       row.progressKey = signature;
-      const label = element("strong", job.state === "ready" ? "live" : "", title);
+      row.dataset.state = job.state;
+      const label = element("strong", job.state === "ready" ? "live" : job.state === "failed" ? "failed" : "", title);
       const status = row.cells[2].firstElementChild;
-      status.replaceChildren(label, ...lines.map(line => element("span", "sub", line)));
+      status.replaceChildren(label);
+      const files = fileProgress(job);
+      if (files && (job.state === "running" || (files[0] && job.state !== "ready"))) {
+        const bar = element("progress");
+        bar.max = files[1];
+        bar.value = files[0];
+        bar.setAttribute("aria-label", job.symbol + " files " + files[2]);
+        status.append(bar);
+      }
+      status.append(...lines.map(line => element("span", "sub", line)));
       if (job.missing_bars != null) status.append(element("span", job.missing_bars ? "sub caution" : "sub", counted(job.missing_bars, "missing candle")));
       const coverage = coverageHint(job.coverage);
       if (coverage) status.append(element("span", "sub caution", coverage));
@@ -999,12 +1360,26 @@ const historyGuide = (() => {
       const data = await request("/history/jobs", "GET", undefined, false, controller.signal);
       if (polling !== controller) return;
       renderQueue(data);
+      queueUpdated.textContent = "Queue updated " + clock(data.server_ms ?? serverNow());
+      queueUpdated.classList.remove("caution");
       queueError.textContent = "";
       pollFailures = 0;
-      queueTimer = setTimeout(refreshJobs, historyPollDelay(data.jobs, directPending, serverNow()));
+      // A different administrator may have saved new limits. Reuse the
+      // queue poll and only fetch the full source catalog on a change.
+      if (catalog && !loading && data.range_limits && !sameLimits(data.range_limits, catalog.range_limits) &&
+          !active && !limitDialog.open) {
+        const owner = session;
+        getSources(true).catch(e => {
+          if (session === owner && view === "history" && !queueError.textContent) {
+            queueError.textContent = "Range limits could not be refreshed. " + e.message;
+          }
+        });
+      }
+      queueTimer = setTimeout(refreshJobs, historyPollDelay(data.jobs, directPending || seriesActive(), serverNow()));
     } catch (e) {
       if (polling !== controller) return;
       sample = null;
+      queueUpdated.classList.add("caution");
       const seconds = Math.min(60, 2 ** Math.min(6, ++pollFailures));
       queueError.textContent = "Queue refresh failed. " + e.message + " Retrying in " + seconds + " s.";
       queueTimer = setTimeout(refreshJobs, seconds * 1000);
@@ -1017,10 +1392,27 @@ const historyGuide = (() => {
   }
   refresh.onclick = () => refreshJobs(true);
   document.addEventListener("visibilitychange", () => document.hidden ? leave() : refreshJobs());
+  window.addEventListener("online", () => refreshJobs(true));
+  window.addEventListener("pageshow", event => { if (event.persisted) refreshJobs(true); });
 
   function reset() {
     leave();
     role = null;
+    lastYear.hidden = true;
+    settings.disabled = resources.disabled = true;
+    loadingResources = false;
+    resourceSpec = lastLimits = null;
+    series = null;
+    serverOption.hidden = seriesPanel.hidden = seriesCancel.hidden = true;
+    dismiss(resourceDialog);
+    setResourcesBusy(false);
+    $("#history-counts").textContent = "";
+    queueUpdated.textContent = "";
+    queueUpdated.classList.remove("caution");
+    queueJump.textContent = "Export queue";
+    $("#history-access").hidden = true;
+    dismiss(limitDialog);
+    savingLimits(false);
     submitting = directPending = false;
     queueError.textContent = $("#history-limits").textContent = $("#history-retention").textContent = "";
     $("#history-queue-privacy").hidden = $("#history-pressure").hidden = $("#history-archive-cache").hidden = true;
@@ -1036,5 +1428,6 @@ const historyGuide = (() => {
     search.hidden = true;
   }
   return {open, reset, sync, leave, getSources, accepts, schemaSelection, buildQuery, downloadName, sourceName, description, setDates, adjustCandleDates, dateMode, configureEnd,
+    supportsSeries, seriesPath,
     priorityOptions, conversionOptions, withOptions, supportsCursor, addCursor, jobBody, jobPath, prepared, nextAction, canPrioritize, waitingToRetry};
 })();

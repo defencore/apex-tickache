@@ -280,7 +280,8 @@ async function apiResponse(path, method = "GET", data, download = false, cancel,
     headers["If-Match"] = '"' + ifMatch + '"';
   }
   const discovery = path.startsWith("/pairs?") || (path === "/subscriptions" && method === "POST");
-  const timeoutMs = path.startsWith("/history/archives?") ? 120000 : discovery ? 65000 : 20000;
+  // Allow the longest archive listing (744 hourly files) to return partial results.
+  const timeoutMs = path.startsWith("/history/archives?") ? 14 * 60_000 : discovery ? 65000 : 20000;
   // A download may wait for a queue slot before the response starts. Once
   // headers arrive, only time spent waiting for new bytes counts.
   const deadline = download ? new AbortController() : null;
@@ -455,12 +456,15 @@ function switchView(next, schemaSelection) {
   view = next;
   for (const item of all("nav button")) {
     const active = next === item.dataset.view;
-    $("#" + item.dataset.view).hidden = !active || (view !== "api" && view !== "schemas" && !$("#problem").hidden);
+    $("#" + item.dataset.view).hidden = !active || (monitorsRecorder(view) && !$("#problem").hidden);
     if (active) item.setAttribute("aria-current", "page");
     else item.removeAttribute("aria-current");
   }
   $("#add").hidden = next !== "streams" || !canManage();
   $("#status-controls").hidden = view === "schemas";
+  // History has an independent clock and refresh button for the export queue.
+  $("#refreshed").hidden = view === "history";
+  $("#refresh").textContent = view === "history" ? "Refresh streams" : "Refresh";
   $("#schema-back").hidden = view !== "schemas" || !!session;
   $("#page-title").textContent = $("nav button[aria-current]").textContent;
   $("#page-title").focus({preventScroll: true});
@@ -476,12 +480,13 @@ function showProblem(message) {
   $("#problem").hidden = !message;
   if (message) $("#storage-alert").hidden = $("#integrity-alert").hidden = true;
   for (const item of all("nav button")) {
-    $("#" + item.dataset.view).hidden = (!!message && view !== "api" && view !== "schemas") || view !== item.dataset.view;
+    $("#" + item.dataset.view).hidden = (!!message && monitorsRecorder(view)) || view !== item.dataset.view;
   }
 }
 async function refresh(automatic = false) {
   const current = session;
-  if (!current || (automatic && !monitorsRecorder(view))) return;
+  const recovering = view === "history" && !$("#problem").hidden;
+  if (!current || (automatic && !monitorsRecorder(view) && !recovering)) return;
   if (current.refreshing) {
     // Run a deferred refresh after a manual action, but skip overlapping timer ticks.
     if (!automatic) current.refreshAgain = true;
@@ -500,7 +505,7 @@ async function refresh(automatic = false) {
     $("#server").className = "dot retrying";
     clearSnapshots();
     $("#refreshed").textContent = "Offline";
-    showProblem(e.message + " Refresh to reconnect.");
+    showProblem("Recorder status unavailable. " + e.message + " Refresh to reconnect.");
   } finally {
     current.refreshing = false;
     if (current === session && current.refreshAgain) {

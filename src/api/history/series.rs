@@ -1,0 +1,377 @@
+//! A long export uses one transient queue slot at a time. Completed parts
+//! live outside the scratch queue. Their receipts are the resume cursor.
+mod storage;
+
+use super::{ApiError, App, Plan, Request, delivery, execute, filename, jobs, klines, queue};
+use crate::model::{Feed, now_ms};
+use anyhow::Context;
+use axum::{
+    Extension, Json,
+    extract::{Path, State, rejection::JsonRejection},
+    http::StatusCode,
+    response::Response,
+};
+use serde::Serialize;
+use serde_json::Value;
+use std::sync::{Arc, Mutex};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default)]
+pub(super) struct Series(Mutex<Option<Arc<Run>>>);
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Running,
+    Cancelling,
+    Cancelled,
+    Ready,
+    Failed,
+}
+
+#[derive(Serialize)]
+struct Status {
+    state: Phase,
+    next_ms: u64,
+    part_to_ms: u64,
+    parts: u64,
+    rows: u64,
+    bytes: u64,
+    missing_bars: u64,
+    job_id: Option<String>,
+    error: Option<String>,
+    retry_at_ms: Option<u64>,
+}
+
+struct Run {
+    id: String,
+    request: Request,
+    key: String,
+    schema_version: u8,
+    progress: Mutex<Status>,
+    cancel: CancellationToken,
+}
+
+impl Series {
+    pub(super) fn status(&self) -> Value {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(Value::Null, |s| s.view())
+    }
+
+    fn begin(&self, run: Arc<Run>) -> Result<(), ApiError> {
+        let mut current = self.0.lock().unwrap();
+        if current.as_ref().is_some_and(|s| s.active()) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "Another server export is active. Wait for it to finish or cancel it.",
+            ));
+        }
+        *current = Some(run);
+        Ok(())
+    }
+}
+
+impl Run {
+    fn new(first: &Plan, end: u64) -> Self {
+        let mut request = first.request.clone();
+        request.to_ms = Some(end);
+        let key = format!(
+            "{}-v{}",
+            filename(&request).trim_end_matches(".ndjson.gz"),
+            first.schema_version
+        );
+        Self {
+            id: format!("{:032x}", rand::random::<u128>()),
+            progress: Mutex::new(Status {
+                state: Phase::Running,
+                next_ms: request.from_ms,
+                part_to_ms: first.request.window().end,
+                parts: 0,
+                rows: 0,
+                bytes: 0,
+                missing_bars: 0,
+                job_id: None,
+                error: None,
+                retry_at_ms: None,
+            }),
+            request,
+            key,
+            schema_version: first.schema_version,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    fn view(&self) -> Value {
+        let mut view = serde_json::to_value(&self.request).expect("History request");
+        let progress = self.progress.lock().unwrap();
+        let fields = serde_json::to_value(&*progress).expect("History progress");
+        view.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        view["id"] = self.id.clone().into();
+        view["directory"] = format!("exports/{}", self.key).into();
+        view["key"] = self.key.clone().into();
+        view["schema_version"] = self.schema_version.into();
+        view["kline_interval"] = self.request.kline_interval.clone().into();
+        view
+    }
+
+    fn active(&self) -> bool {
+        matches!(
+            self.progress.lock().unwrap().state,
+            Phase::Running | Phase::Cancelling
+        )
+    }
+
+    fn finish(&self, result: Result<(), ApiError>) {
+        let mut status = self.progress.lock().unwrap();
+        status.job_id = None;
+        status.state = match result {
+            Ok(()) => Phase::Ready,
+            Err(_) if self.cancel.is_cancelled() => Phase::Cancelled,
+            Err(ApiError(_, message, retry)) => {
+                status.error = Some(message);
+                status.retry_at_ms = retry.map(|s| now_ms().saturating_add(s.saturating_mul(1000)));
+                Phase::Failed
+            }
+        };
+    }
+}
+
+fn invalid(e: anyhow::Error) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, e.to_string())
+}
+
+// A key names a committed export, independent of the ephemeral run ID.
+// Never accept a filesystem path or require a new exchange request to read it.
+async fn open_part(
+    app: &App,
+    key: String,
+    start: u64,
+) -> Result<(storage::Receipt, std::fs::File), ApiError> {
+    let version =
+        match key.rsplit_once("-v") {
+            Some((name, v @ ("1" | "2")))
+                if (1..=180).contains(&name.len())
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) =>
+            {
+                if v == "1" { 1 } else { 2 }
+            }
+            _ => {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid server export key.",
+                ));
+            }
+        };
+    let root = app
+        .history
+        .root
+        .parent()
+        .context("Missing data directory")?
+        .join("exports");
+    tokio::task::spawn_blocking(move || storage::open_saved(&root, &key, start, version))
+        .await
+        .map_err(anyhow::Error::from)?
+}
+
+pub(in crate::api) async fn receipt(
+    State(app): State<App>,
+    Path((key, start)): Path<(String, u64)>,
+) -> Result<Json<storage::Receipt>, ApiError> {
+    let (receipt, _) = open_part(&app, key, start).await?;
+    Ok(Json(receipt))
+}
+
+pub(in crate::api) async fn download(
+    State(app): State<App>,
+    Extension(revoked): Extension<CancellationToken>,
+    Path((key, start)): Path<(String, u64)>,
+) -> Result<Response, ApiError> {
+    let name = format!("{key}-{start}.ndjson.gz");
+    let (part, file) = open_part(&app, key, start).await?;
+    let response = super::attachment(&name)
+        .header(axum::http::header::CONTENT_LENGTH, part.bytes)
+        .header("x-history-rows", part.rows)
+        .header("x-history-schema-version", u16::from(part.schema_version))
+        .header("x-history-sha256", &part.sha256);
+    let block = queue::DigestBlock {
+        end: part.bytes,
+        sha256: part.digest()?,
+    };
+    delivery::saved(app, revoked, response, file, block)
+}
+
+pub(in crate::api) async fn submit(
+    State(app): State<App>,
+    Extension(revoked): Extension<CancellationToken>,
+    body: Result<Json<Request>, JsonRejection>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let Json(q) =
+        body.map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid server export request."))?;
+    app.history.ensure_ready()?;
+    let now = now_ms();
+    let end = q.series_window(now).map_err(invalid)?.end;
+    let first = q
+        .series_part(now, app.history.ranges.get())
+        .map_err(invalid)?;
+    let run = Arc::new(Run::new(&first, end));
+    app.history.series.begin(run.clone())?;
+    let response = run.view();
+    app.jobs.clone().spawn(async move {
+        let result = run.execute(&app, &revoked, first).await;
+        run.finish(result);
+    });
+    Ok((StatusCode::ACCEPTED, Json(response)))
+}
+
+pub(in crate::api) async fn cancel(
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let current = app.history.series.0.lock().unwrap();
+    let run = current
+        .as_ref()
+        .filter(|r| r.id == id)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Server export not found."))?;
+    let mut p = run.progress.lock().unwrap();
+    if matches!(p.state, Phase::Running) {
+        p.state = Phase::Cancelling;
+        run.cancel.cancel();
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+impl Run {
+    async fn execute(
+        &self,
+        app: &App,
+        revoked: &CancellationToken,
+        mut plan: Plan,
+    ) -> Result<(), ApiError> {
+        let base = app
+            .history
+            .root
+            .parent()
+            .context("Missing data directory")?
+            .to_owned();
+        let end = self.request.window().end;
+        let mut remaining = self.request.clone();
+        loop {
+            if self.cancel.is_cancelled() || revoked.is_cancelled() || app.stop.is_cancelled() {
+                return Err(queue::cancelled());
+            }
+            let part_end = plan.request.window().end;
+            let slot = app.history.submit(&plan, true)?;
+            slot.job
+                .series_id
+                .set(self.id.clone())
+                .expect("New export slot");
+            {
+                let mut p = self.progress.lock().unwrap();
+                p.job_id = Some(slot.job.id.clone());
+                p.part_to_ms = part_end;
+            }
+            let mut result = 'work: {
+                let part = self.part(app, revoked, &slot, plan, &base);
+                tokio::pin!(part);
+                let stopped = tokio::select! {
+                    biased;
+                    _=app.stop.cancelled()=>queue::cancelled(),
+                    _=revoked.cancelled()=>ApiError::new(StatusCode::UNAUTHORIZED,"Token revoked"),
+                    _=self.cancel.cancelled()=>queue::cancelled(),
+                    _=slot.job.cancel.cancelled()=>queue::cancelled(),
+                    result=&mut part=>break 'work result,
+                };
+
+                // Join any filesystem worker before a new run can clean
+                // unfinished parts in the same directory.
+                slot.job.cancel.cancel();
+                let _ = part.await;
+                Err(stopped)
+            };
+            // Once a whole part is synced, finish the atomic publication
+            // even if a stop arrives. Never detach a publisher on cancellation.
+            if let Ok((Some(stage), receipt)) = &mut result {
+                stage.publish(receipt).await?;
+            }
+            if result.is_err() {
+                slot.job.cancel.cancel();
+            }
+            drop(slot);
+            let (_, part) = result?;
+            {
+                let mut p = self.progress.lock().unwrap();
+                p.job_id = None;
+                p.next_ms = part.to_ms;
+                p.part_to_ms = part.to_ms;
+                p.parts += 1;
+                p.bytes += part.bytes;
+                p.rows += part.rows;
+                p.missing_bars += part.missing_bars;
+            }
+            if part.to_ms == end {
+                return Ok(());
+            }
+            remaining.from_ms = part.to_ms;
+            plan = remaining
+                .series_part(now_ms(), app.history.ranges.get())
+                .map_err(invalid)?;
+        }
+    }
+
+    async fn part(
+        &self,
+        app: &App,
+        revoked: &CancellationToken,
+        slot: &queue::Permit,
+        plan: Plan,
+        base: &std::path::Path,
+    ) -> Result<(Option<storage::Stage>, storage::Receipt), ApiError> {
+        slot.wait(app, revoked).await?;
+        let job = &slot.job;
+        let range = plan.request.window();
+        let dir = base.join("exports").join(&self.key);
+        let end = self.request.window().end;
+        let start = range.start;
+        let first = start == self.request.from_ms;
+        let worker = job.clone();
+        let stop = self.cancel.clone();
+        let version = self.schema_version;
+        let existing = tokio::task::spawn_blocking(move || {
+            let mut budget = worker.cpu_budget_with_cancel(stop.clone());
+            storage::prepare(&dir, first, start, end, version, || {
+                budget.pace();
+                !stop.is_cancelled() && !worker.cancel.is_cancelled()
+            })
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+        let (stage, file) = match existing {
+            storage::Part::Complete(receipt) => return Ok((None, receipt)),
+            storage::Part::Pending(stage, file) => (stage, file),
+        };
+        app.engine
+            .series_scratch(app.host.borrow().history_free(), 65536)
+            .ok_or_else(jobs::space)?;
+        let mut file = tokio::fs::File::from_std(file);
+        let mut bytes = 0;
+        if plan.request.feed == Feed::Kline {
+            bytes = klines::write(app, revoked, slot, &mut file).await?.bytes;
+        } else {
+            let response = execute(app.clone(), revoked.clone(), plan, slot.clone()).await?;
+            jobs::write(app, slot, &mut file, &mut bytes, response.into_body()).await?;
+        }
+        file.sync_all().await.map_err(|_| jobs::space())?;
+        drop(file);
+        let digest = job.take_period_digest(bytes)?;
+        let summary = job.summary();
+        let receipt = storage::Receipt::new(range, bytes, summary, digest, version);
+        Ok((Some(stage), receipt))
+    }
+}

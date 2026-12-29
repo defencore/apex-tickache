@@ -57,13 +57,17 @@ const schemaGuide = (() => {
     return historical.concat(live);
   }
 
-  const timestamp = {type: "integer", minimum: 0};
-  const nullableInteger = {...timestamp, type: ["integer", "null"]};
-  const decimal = {type: "string", pattern: "^[0-9]+(\\.[0-9]+)?$"};
-  const levels = {
+  const unsigned = {type: "integer", minimum: 0};
+  const nullableInteger = {...unsigned, type: ["integer", "null"]};
+  // Keep the export timestamp bounds separate from native IDs and counts.
+  const historyTime = {type: "integer", minimum: 1230768000000, maximum: 4102444799999};
+  const decimal = {type: "string", maxLength: 64, pattern: "^[0-9]+(\\.[0-9]+)?$"};
+  // Match the positive amount rule in the API contract without parsing a float.
+  const positive = {...decimal, pattern: "^(?:[0-9]*[1-9][0-9]*(?:\\.[0-9]+)?|0+\\.[0-9]*[1-9][0-9]*)$"};
+  const levels = amount => ({
     type: "array",
-    items: {type: "array", minItems: 2, maxItems: 2, items: decimal},
-  };
+    items: {type: "array", minItems: 2, maxItems: 2, items: amount},
+  });
   const tradeId = {type: ["integer", "string"], minimum: 0, minLength: 1};
   const optional = new Set(["trade_count", "quote_quantity", "quote_volume", "is_rpi_trade", "recovered",
     "average_price", "filled_quantity", "index_price", "funding_rate", "next_funding_ms", "reason", "gap", "book_mode"]);
@@ -73,18 +77,20 @@ const schemaGuide = (() => {
   function fields(type, historical) {
     const trade = isTradeFeed(type);
     const aggregate = type === "agg_trades";
+    const timestamp = historical ? historyTime : unsigned;
+    const fillId = aggregate ? nullableInteger : {type: "null"};
     const times = {
-      event_ms: [nullableInteger, "Publication time when separately reported."],
+      event_ms: [{...timestamp, type: ["integer", "null"]}, "Publication time when separately reported."],
       received_ms: [timestamp, historical
         ? "UTC time when Tickache obtained the source data. Cached exports keep the original retrieval time."
         : "Local receipt time. For restored trades this is the history fetch or replay time."],
     };
     if (trade) return {
       id: historical
-        ? [{...tradeId, type: ["integer", "string", "null"]}, "Native trade or aggregate ID. Some historical sources provide no ID. Preserve strings and large integers exactly."]
+        ? [{...tradeId, type: ["integer", "string", "null"], maxLength: 128}, "Native trade or aggregate ID. Some historical sources provide no ID. Preserve strings and large integers exactly."]
         : [tradeId, aggregate ? "Aggregate ID or last fill ID. Preserve the original type." : "Exchange trade ID. Identify a fill by stream, trade_ms and id."],
-      price: [decimal, "Execution price."],
-      quantity: [decimal, "Executed size in the base asset unless a unit is specified."],
+      price: [positive, "Positive execution price."],
+      quantity: [positive, "Positive executed size in the base asset unless a unit is specified."],
       quantity_unit: [choices("contracts"), "Contract count when present. Use the contract specification valid at the trade time before computing turnover."],
       ...(aggregate ? {
         trade_count: [{type: "integer", minimum: 1}, "Number of fills reported in the aggregate."],
@@ -96,12 +102,12 @@ const schemaGuide = (() => {
       buyer_maker: [{type: "boolean"}, "True when the buyer supplied liquidity."],
       trade_ms: [timestamp, "Execution time at the exchange."],
       ...times,
-      first_id: [nullableInteger, "First underlying fill ID, or null."],
-      last_id: [nullableInteger, "Last underlying fill ID, or null."],
+      first_id: [fillId, aggregate ? "First fill ID in the inclusive range. Both IDs are null when unavailable." : "Null for an individual trade."],
+      last_id: [fillId, aggregate ? "Last fill ID in the inclusive range. It must be at least first_id." : "Null for an individual trade."],
       ...(!historical ? {recovered: [{type: "boolean", const: true}, "Present only on restored trades."]} : {}),
     };
     const observation = {
-      id: [{...tradeId, type: ["integer", "string", "null"]}, "Native update ID or sequence when available."],
+      id: [{...tradeId, type: ["integer", "string", "null"], maxLength: 128}, "Native update ID or sequence when available."],
       source_ms: historical
         ? [timestamp, "Exchange time used to select this observation in the export interval."]
         : [nullableInteger, "Source time for this observation, or null when unavailable."],
@@ -109,10 +115,10 @@ const schemaGuide = (() => {
       feed: [{type: "string", const: type}, "Observation type stored in each row."],
     };
     const quote = {
-      best_bid: [decimal, "Highest bid price after this update."],
-      best_bid_qty: [decimal, "Available size at the highest bid."],
-      best_ask: [decimal, "Lowest ask price after this update."],
-      best_ask_qty: [decimal, "Available size at the lowest ask."],
+      best_bid: [positive, "Highest bid price after this update."],
+      best_bid_qty: [positive, "Available size at the highest bid."],
+      best_ask: [positive, "Lowest ask price after this update."],
+      best_ask_qty: [positive, "Available size at the lowest ask."],
       quantity_unit: [choices("base", "contracts"), "Size unit for both sides of the book."],
     };
     const data = {
@@ -123,10 +129,10 @@ const schemaGuide = (() => {
         interval: [choices("1m", "5m", "15m", "30m", "1h", "4h", "1d"), "Candle duration selected with kline_interval. Available intervals vary by market."],
         open_ms: [timestamp, "First UTC millisecond of this candle."],
         close_ms: [timestamp, "Final UTC millisecond of this candle, inclusive."],
-        open: [decimal, "Opening price."],
-        high: [decimal, "Highest price in this candle so far."],
-        low: [decimal, "Lowest price in this candle so far."],
-        close: [decimal, "Latest price while the candle is open, then its closing price."],
+        open: [positive, "Opening price."],
+        high: [positive, "Highest price in this candle so far."],
+        low: [positive, "Lowest price in this candle so far."],
+        close: [positive, "Latest price while the candle is open, then its closing price."],
         volume: [decimal, "Cumulative volume for this candle. Use volume_unit when comparing markets."],
         volume_unit: [choices("base", "contracts", "quote"), "Base asset, contracts or quote asset."],
         quote_volume: [decimal, "Cumulative value in quote currency when reported."],
@@ -136,8 +142,8 @@ const schemaGuide = (() => {
           : [{type: "boolean"}, "True for a completed candle. Replace interim updates for the same candle instead of summing volumes."],
       },
       order_book: {
-        bids: [{...levels, maxItems: 200}, "Buy levels, highest price first. Each pair is [price, quantity]."],
-        asks: [{...levels, maxItems: 200}, "Sell levels, lowest price first. Each pair is [price, quantity]."],
+        bids: [{...levels(positive), maxItems: 200}, "Buy levels, highest price first. Each pair is [price, quantity]."],
+        asks: [{...levels(positive), maxItems: 200}, "Sell levels, lowest price first. Each pair is [price, quantity]."],
         quantity_unit: quote.quantity_unit,
       },
       book_ticker: quote,
@@ -147,8 +153,8 @@ const schemaGuide = (() => {
         reason: [choices("sync", "resync", "window", "checkpoint", "reset"), "Why a full snapshot was recorded."],
         gap: [{type: "boolean", const: true}, "Present on a fresh snapshot after a reconnect or exchange reset. Intermediate changes remain unknown."],
         depth: [{type: "integer", minimum: 1, maximum: 500}, "Maximum visible price levels per side after applying all changes."],
-        bids: [{...levels, maxItems: 1000}, "Bid [price, quantity] pairs. Set the absolute quantity at each price. Zero removes that level."],
-        asks: [{...levels, maxItems: 1000}, "Ask [price, quantity] pairs. A delta may change only one side."],
+        bids: [{...levels(decimal), maxItems: 1000}, "Bid [price, quantity] pairs. Set the absolute quantity at each price. Zero removes that level."],
+        asks: [{...levels(decimal), maxItems: 1000}, "Ask [price, quantity] pairs. A delta may change only one side."],
         ...quote,
       },
       liquidations: {
@@ -168,7 +174,7 @@ const schemaGuide = (() => {
         mark_price: [decimal, "Mark price for the contract."],
         index_price: [decimal, "Underlying index or oracle price."],
         funding_rate: [{type: "string", pattern: "^-?[0-9]+(\\.[0-9]+)?$"}, "Signed funding rate as a decimal fraction."],
-        next_funding_ms: [timestamp, "Scheduled time of the next funding payment."],
+        next_funding_ms: [unsigned, "Scheduled time of the next funding payment."],
       },
     };
     return {...observation, ...data[type]};
@@ -220,6 +226,12 @@ const schemaGuide = (() => {
       properties: {},
       required: [],
     };
+    if (feed.value === "agg_trades") {
+      schema.oneOf = [
+        {properties: {first_id: {type: "null"}, last_id: {type: "null"}}},
+        {properties: {first_id: unsigned, last_id: unsigned}},
+      ];
+    }
     if (feed.value === "order_book_l2") {
       const side = {minItems: 1, maxItems: 500};
       const snapshot = {kind: {const: "snapshot"}, bids: side, asks: side};
@@ -311,12 +323,16 @@ const schemaGuide = (() => {
       item.append("Fields are relative to ", code(source.item), ". ", code("$"), " is the message root and ",
         code("[]"), " marks an array element.");
     }
-    const recording = mode === "history" && !historical
-      ? "Recorder exports contain whole closed windows. The original message and recorded row follow the live stream schema." : "";
+    let exportNote = "";
+    if (mode === "history" && !historical) {
+      exportNote = "Recorder exports contain whole closed windows. The original message and recorded row follow the live stream schema.";
+    } else if (archived || (historical && feed.value === "kline")) {
+      exportNote = "Save on server uses this same schema for every part. Keep the exchange, market, symbol and feed with the exported rows.";
+    }
     const alternate = unifiedOnly
       ? "This is a separate live capture. Only the normalized record was retained. Choose the other example to compare a wire message with its own record."
       : source.note;
-    $("#schema-note").textContent = [recording, alternate, example?.note].filter(Boolean).join(" ");
+    $("#schema-note").textContent = [exportNote, alternate, example?.note].filter(Boolean).join(" ");
     const time = historical ? "Exchange time " + preciseStamp(captured.trade_ms ?? captured.source_ms)
       : "Captured " + preciseStamp(example?.received_ms);
     $("#schema-capture").textContent = example

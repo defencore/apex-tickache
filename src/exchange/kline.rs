@@ -8,7 +8,7 @@ mod transport;
 use crate::model::candles::LOOKBACK;
 use crate::{
     engine::Sink,
-    exchange::{PageControl, PublicPages},
+    exchange::{PageControl, PublicPages, archives::RangeLimits},
     model::{
         Exchange, Feed, Market, MarketData, Observation, Subscription, TradeId, candle_ms, now_ms,
     },
@@ -103,7 +103,7 @@ pub(crate) fn note(exchange: &str, market: Market) -> &'static str {
     }
 }
 
-fn aligned(range: Range<u64>, now: u64, step: u64) -> Range<u64> {
+pub(super) fn aligned(range: Range<u64>, now: u64, step: u64) -> Range<u64> {
     let start = range.start.div_ceil(step) * step;
     let end = (range.end.div_ceil(step) * step).min(now / step * step);
     start..end
@@ -124,8 +124,9 @@ pub(crate) fn validate_range(
         range.start >= 1_483_228_800_000
             && range.start < range.end
             && range.end <= now
-            && range.end - range.start <= 31 * DAY,
-        "Select a past Kline range of up to 31 days"
+            && range.end - range.start <= RangeLimits::MAX.kline_days * DAY,
+        "Select a past Kline range of up to {} days",
+        RangeLimits::MAX.kline_days
     );
     let step = candle_ms(interval)?;
     let aligned = aligned(range, now, step);

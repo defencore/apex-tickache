@@ -24,7 +24,7 @@ Each PNG contains the editable draw.io diagram. Open the downloaded file in draw
 | Process live updates | [Live API](#follow-live-records) | Save the cursor after processing a record. Live rows can arrive before disk sync. |
 | Start a trade consumer | [Cold and warm start](#cold-and-warm-start) | Buffer live first, read the open window, then match retained and historical data by stream and trade identity. |
 | Build history | [Snapshot list and downloads](#snapshot-contract-for-consumers) | Copy each closed window before expiry. Store the stream ID, window start, digest and coverage metadata. |
-| Retrieve historical data | [History](#download-historical-data) | Export normalized exchange data or previously recorded windows. |
+| Retrieve historical data | [History](#download-historical-data) | Download normalized records or [save several years on the server](#save-history-on-the-server). |
 | Reconcile a gap | [Trade recovery](#automatic-trade-recovery) and [L2 replay](#replay-l2-in-a-consumer) | Recheck revised windows even when the digest is unchanged. After an L2 interruption, wait for a fresh book snapshot. |
 
 For a **15-minute SOLUSDT stream**, a record received at 12:14:59.999 UTC belongs to the 12:00–12:15 window. At 12:15:00 the next window starts. The writer finishes and syncs the previous archive before publishing it. With 48-hour retention, clients can retrieve up to 192 closed windows.
@@ -269,8 +269,14 @@ tickache_api --output SOLUSDT.ndjson.gz "$API/subscriptions/$ID/download" &&
 | `GET /exchanges` | List registered adapters, feeds, book sources, depths and cadences |
 | `GET /pairs?exchange=binance&market=spot` | List tradable pairs for Spot or Futures |
 | `GET /history/sources` | Discover supported historical markets, feeds, file calendars and limits |
+| `POST /history/limits` | Replace all four [request range limits](#history-range-settings) for this recorder (admin) |
+| `POST /history/resources` | Set shared [storage, bandwidth and CPU budgets](#history-resource-limits) for History (admin) |
 | `GET /history/archives` | Check archive availability and get public links to the original files |
 | `GET /history/download` | Export [historical data](#download-historical-data) by exchange time as NDJSON.gz |
+| `POST /history/series` | [Save a multi-year export on the server](#save-history-on-the-server) in consecutive parts (admin) |
+| `DELETE /history/series/{id}` | Cancel remaining work and keep saved parts (admin) |
+| `GET /history/series/{key}/parts/{from_ms}` | [Read one saved part's time bounds, schema version, counts and SHA-256](#read-saved-history-parts) |
+| `GET /history/series/{key}/parts/{from_ms}/download` | Download that part as normalized NDJSON.gz |
 | `GET /history/jobs` | Inspect the [export queue](#queue-historical-exports), progress and resource limits |
 | `POST /history/jobs` | Submit a background export or reuse a matching archive or in-flight Kline job |
 | `GET /history/jobs/{id}` | Check a job's state and result expiry |
@@ -327,7 +333,7 @@ tickache_read "$API/status"
 tickache_read --no-buffer "$API/subscriptions/$ID/live?limit=5"
 ```
 
-Use `tickache_read` for the data retrieval examples below. A reader can read all streams, service metrics and live data, inspect the export queue and download prepared files. For direct exports, readers can select low or normal priority. High priority and all changes to the queue require an administrator token. Insufficient permissions return HTTP 403. Missing, invalid or revoked credentials return HTTP 401. Check `role` and `reader_token_enabled` in `GET /status`.
+Use `tickache_read` for the data retrieval examples below. A reader can read all streams, service metrics and live data, inspect the export queue and download prepared files or [saved parts](#read-saved-history-parts). For direct exports, readers can select low or normal priority. High priority and all changes to the queue require an administrator token. Insufficient permissions return HTTP 403. Missing, invalid or revoked credentials return HTTP 401. Check `role` and `reader_token_enabled` in `GET /status`.
 
 The reader credential is optional and disabled on first start. A second POST replaces it for **every** reader. To revoke it, use `tickache_api --request DELETE "$API/reader-token"`. Rotating either credential closes live connections authenticated with that credential. The other role keeps its current token. Keep both files private and send the reader credential to consumers through a secret manager.
 
@@ -379,7 +385,7 @@ tickache_read --get --dump-header - --remove-on-error --output "$FILE.part" \
   "$API/history/download" && gzip -t "$FILE.part" && mv "$FILE.part" "$FILE"
 ```
 
-**Read the result.** Exchange exports are ordered by `open_ms` and include only completed candles whose opening time falls in `[from_ms, to_ms)`. The service fixes the closing boundary at the start of processing. A bar can close after the selected end if it was already complete when processing began. For whole candles within a requested range, use aligned bounds. UTC daily intervals start at midnight.
+**Read the result.** Exchange exports are ordered by `open_ms` and include only completed candles whose opening time falls in `[from_ms, to_ms)`. For direct and queued jobs the service fixes the closing boundary at the start of processing. [Server exports](#save-history-on-the-server) fix it at submission. A bar can close after the selected end if it was already complete when processing began. For whole candles within a requested range, use aligned bounds. UTC daily intervals start at midnight.
 
 | Field | Meaning |
 | --- | --- |
@@ -412,16 +418,16 @@ The [strict monitoring checks](docs/soak.md) count overdue closes as coverage fa
 
 The recorder saves the first expected UTC opening in `.kline-start` before the first exchange request. A restart can therefore detect an opening missing before the earliest stored row. Clearing or forgetting a subscription resets this marker. For older caches the recorder uses retained observations when it creates the marker. If clock synchronization moves UTC behind an empty cache, the recorder corrects the future marker and receipt boundary. When retained data prevents a safe correction, the poller reports clock skew and retries. Check the host clock before changing the cache.
 
-**Plan a large download.** Check `/history/sources` for `kline_intervals`, `max_days` and the exchange note. Use [Add to queue](#queue-historical-exports) with low priority for long periods. Conversion choices apply only to exchange archives. Kline automatically processes one page at a time and writes gzip under the History storage budget. The queue checks local resource pressure and scheduling priority before each page request, including retries and settlement rechecks. Bytes read from discarded or malformed responses count toward the download budget. The 120-second budget for each logical page counts active HTTP time across its attempts and excludes local throttling, waiting for a turn and exchange pacing. For interruption recovery, use a background job and check its [checkpoint](#queue-historical-exports). A direct download must start over.
+**Plan a large download.** Check `/history/sources` for `kline_intervals`, `max_days` and the exchange note. Use [Save on server](#save-history-on-the-server) with low priority to span years or [Add to queue](#queue-historical-exports) for a temporary result within the configured range and scratch limits. Conversion choices apply only to exchange archives. Kline processes one page at a time. The queue checks local resource pressure and scheduling priority before each page request, including retries and settlement rechecks. Bytes read from discarded or malformed responses count toward the download budget. The 120-second budget for each logical page counts active HTTP time across its attempts and excludes local throttling, waiting for a turn and exchange pacing. After an interruption a queued job uses its [checkpoint](#queue-historical-exports), a resubmitted server export reuses complete parts and a direct download starts over.
 
 - Choose `1m`, `5m`, `15m`, `30m`, `1h`, `4h` or `1d` where available. HTX uses a different day boundary, so UTC daily bars are unavailable there.
-- Request at most 31 days per export. Shorter venue retention still applies. HTX Spot exposes the latest 2,000 candles, Hyperliquid 5,000 and Gate 10,000, including the current interval. The server checks rolling limits after waiting for each page request, including retries. If the first requested candle is missing, it checks again on receipt. If the opening has expired, the direct request returns HTTP 400 or the queued export fails without advancing its checkpoint. A sequence of smaller requests cannot recover expired data. BingX has interval-specific lookbacks and an older intraday Spot archive with different precision.
+- Direct and queued requests use the configured Kline limit, initially 31 days and adjustable up to 366 days. Server exports apply a separate [per-part limit](#save-history-on-the-server). Shorter venue retention still applies. HTX Spot exposes the latest 2,000 candles, Hyperliquid 5,000 and Gate 10,000, including the current interval. The server checks rolling limits after waiting for each page request, including retries. If the first requested candle is missing, it checks again on receipt. If the opening has expired, the direct request returns HTTP 400 or the queued export fails without advancing its checkpoint. A sequence of smaller requests cannot recover expired data. BingX has interval-specific lookbacks and an older intraday Spot archive with different precision.
 - Live polls have priority over historical pages within a shared per-exchange budget. A waiting export gets a turn after at most one round of live streams. Up to two live pages and one historical page can be in flight per exchange. Both use the same reset headers and HTTP `Retry-After` deadlines. Binance shares throttle deadlines across discovery, polling, depth snapshots, trade recovery and Kline requests for the same market. Both seconds and HTTP dates in `Retry-After` are supported. KuCoin spaces REST starts by at least 200 ms and shares cooldowns across both markets, including discovery, session requests, live polls, recovery and History. Hyperliquid shares request weight and cooldowns across candle, catalog, order book and recent trade calls to `/info`. Each request gets up to three attempts on transient errors. Long cooldowns can return HTTP 429 or fail a job.
 - Compare `X-History-Rows`, `X-History-First-Ms`, `X-History-Last-Ms` and `X-History-Missing` on direct responses or `rows` and `missing_bars` on a ready job. Once a job selects its range, `effective_to_ms` is the exclusive UTC boundary after the last eligible opening. It can exceed `to_ms` when the request ends inside a candle that has already closed. The missing count compares returned rows with the requested completed UTC slots. No-trade intervals, listing dates and venue limits can all produce gaps. Empty results return 404. Tickache never invents candles.
 
 ### Download historical data
 
-Open **History** and choose an exchange, market, pair, data type, source and UTC interval. Type a delisted pair directly if it is missing from the suggestions. The choices come from the connected server. Each source explains its limits. Both reader and administrator tokens work. Public exports run independently of the rolling cache. They do not start subscriptions or feed historical rows into live latency statistics. For large downloads, [queue an export](#queue-historical-exports) and collect the result later.
+Open **History** and choose an exchange, market, pair, data type, source and UTC interval. Type a delisted pair directly if it is missing from the suggestions. The choices come from the connected server. Each source explains its limits. Both reader and administrator tokens work for direct downloads. Public exports run independently of the rolling cache. They do not start subscriptions or feed historical rows into live latency statistics. Administrators can [save years of history on the server](#save-history-on-the-server) or [queue one temporary download](#queue-historical-exports) and collect it later.
 
 ![Exchange exports filter records by exchange time and use the export queue. Recorder downloads include overlapping closed windows without converting them again. Both produce NDJSON.gz.](docs/history-flow.drawio.png)
 
@@ -429,9 +435,9 @@ Open **History** and choose an exchange, market, pair, data type, source and UTC
 
 | Source | How to download | Coverage |
 | --- | --- | --- |
-| Exchange archive | **Check availability** and then **Download NDJSON.gz**. Select an individual period if some files are missing. **Original** opens the exchange file in its native format. | Published hours, days or months, depending on the feed |
+| Exchange archive | Use **Save on server** for long intervals. For one download choose **Check availability** and then **Download NDJSON.gz**. **Original** opens the native exchange file. | Published hours, days or months, depending on the feed |
 | Recent trades | **Download NDJSON.gz** | A bounded set of public trades filtered to the requested interval. Some venues only return the latest page. |
-| [Exchange candles](#record-and-download-kline-candles) | **Download NDJSON.gz** or **Add to queue** | Closed Spot and Futures Kline bars, subject to exchange retention |
+| [Exchange candles](#record-and-download-kline-candles) | **Save on server**, **Download NDJSON.gz** or **Add to queue** | Closed Spot and Futures Kline bars, subject to exchange retention |
 | Exchange samples | **Download NDJSON.gz** | Futures observations at the exchange's available frequency, including individual liquidation reports where supported |
 | Recorder | **Find recordings** and then **Download NDJSON.gz** | [Whole closed windows](#snapshot-contract-for-consumers) that overlap the requested exchange times. Select the recording by depth and cadence when several exist. Includes L2 checkpoints. |
 
@@ -464,23 +470,151 @@ tickache_read --remove-on-error --output "$FILE.part" "$API/history/download?$QU
   mv "$FILE.part" "$FILE"
 ```
 
-- **Discover sources.** Read `sources[].options[]` for each market, including the supported feed, source, schema, quote restrictions, period and calendar offset. Supply `exchange`, `market`, `symbol`, `feed`, `from_ms` and `to_ms` for an exact interval. Set `source` explicitly to `archive`, `recent` or `samples`. Omitting it selects the first matching option, preferring files. A missing file never triggers a fallback to shorter public history. Recorder downloads use the existing snapshot routes with `time_basis=source_ms`.
-- **Time range.** Supply UTC milliseconds from 1 January 2017 onward with `from_ms < to_ms <= now`. The upper bound is exclusive. Only `source=recent` with `feed=trades` allows you to leave **To** blank or omit `to_ms` for trades through retrieval time. For that open-ended request, `from_ms` must be at most 24 hours old both when retrieval starts and when the exchange returns the data. If the interval expires during a queue wait or transfer, direct downloads return HTTP 400 and queued exports report `error_status=400`. Choose a newer start or specify a fixed end. One archive request can touch up to 24 hourly, 31 daily or 3 monthly periods. Split longer requests at file boundaries. Bitget, HTX and OKX trade files use UTC+8. HTX books and mark files also use UTC+8. OKX books and the other integrated file series use UTC. OKX trade downloads automatically check neighboring files for requests touching the first or last hour of a UTC+8 day.
-- **OKX trade boundaries.** The `archives` array and the 31-period limit refer to nominal days. The availability response also lists any extra files in `required_neighbors` (up to two). Check both arrays before exporting. Each neighbor has its own date, availability and public URL. The downloader deduplicates the overlaps by exact native trade ID. A missing required neighbor returns HTTP 404. Retry when published or exclude that hour. A sequential resume rechecks the previous boundary and rejects a changed ID set. Restart the job from scratch on that conflict. Old prepared results stay downloadable by ID with unverified coverage and cannot seed new exports. Order by trade time when merging days.
-- **Archive availability.** Only `archive` supports `/history/archives`. Each entry lists a nominal interval, public URL, checksum URL and byte count when known. `available` means the file answered a metadata request, `missing` can mean unpublished or still open, and `unknown` means the check was inconclusive. Bitget links and sizes describe the first part. The normalized download follows subsequent parts. The listing has one 30-second budget for host permits and probes, including alternative layouts. If `probe_timed_out` is true, the response retains completed checks and reports unfinished probes as `unknown`. Exports that probe several files or alternative layouts have a separate 30-second budget for active checks, including host permits. After each group of up to three files, a waiting job of equal or higher effective priority can run. Time spent yielding the queue slot does not count against the budget. A timeout produces HTTP 504 on a direct export or `error_status=504` on a queued job. Retry with fewer periods. A known missing or oversized file stops the export before the body starts.
-- **Public API limits.** For [Kline](#record-and-download-kline-candles), the maximum is 31 days. MEXC Spot aggregate trade requests accept at most one hour. Split longer intervals at exact UTC millisecond boundaries. Other `recent` and non-Kline `samples` queries accept at most 24 hours. A request returns at most 4,000 trades or 10,000 observations, often much less. `X-History-Rows` reports the number of exported rows. Direct nonempty REST downloads also return `X-History-First-Ms` and `X-History-Last-Ms`. Even a successful response can contain gaps. Check the source notes and timestamps before merging.
+- **Discover sources.** Read `sources[].options[]` for each market, including the supported feed, source, schema, quote restrictions, period and calendar offset. Supply `exchange`, `market`, `symbol`, `feed`, `from_ms` and `to_ms` for an exact interval. Set `source` explicitly to `archive`, `recent` or `samples`. Server exports require an explicit source. Other requests default to the first matching option, preferring files. A missing file never triggers a fallback to shorter public history. Recorder downloads use the existing snapshot routes with `time_basis=source_ms`.
+- **Time range.** Supply UTC milliseconds from 1 January 2017 onward with `from_ms < to_ms <= now`. The upper bound is exclusive. Only `source=recent` with `feed=trades` allows you to leave **To** blank or omit `to_ms` for trades through retrieval time. For that open-ended request, `from_ms` must be at most 24 hours old both when retrieval starts and when the exchange returns the data. If the interval expires during a queue wait or transfer, direct downloads return HTTP 400 and queued exports report `error_status=400`. Choose a newer start or specify a fixed end. Availability checks, direct downloads and temporary jobs default to 24 hourly, 31 daily or 3 monthly periods. Read the current `max_files` for the selected option. [Save on server](#save-history-on-the-server) splits longer ranges automatically. Bitget, HTX and OKX trade files use UTC+8. HTX books and mark files also use UTC+8. OKX books and the other integrated file series use UTC. OKX trade downloads automatically check neighboring files for requests touching the first or last hour of a UTC+8 day.
+- **OKX trade boundaries.** The `archives` array and the configured daily limit refer to nominal days. The availability response also lists any extra files in `required_neighbors` (up to two). Check both arrays before exporting. Each neighbor has its own date, availability and public URL. The downloader deduplicates the overlaps by exact native trade ID. A missing required neighbor returns HTTP 404. Retry when published or exclude that hour. A sequential resume rechecks the previous boundary and rejects a changed ID set. Restart the job from scratch on that conflict. Old prepared results stay downloadable by ID with unverified coverage and cannot seed new exports. Order by trade time when merging days.
+- **Archive availability.** Only `archive` supports `/history/archives`. Each entry lists a nominal interval, public URL, checksum URL and byte count when known. `available` means the file answered a metadata request, `missing` can mean unpublished or still open, and `unknown` means the check was inconclusive. Bitget links and sizes describe the first part. The normalized download follows subsequent parts. Listings and export preflights each have 30 seconds plus one second per file beyond 31 for host permits and probes, including alternative layouts. If `probe_timed_out` is true, the response retains completed checks and reports unfinished probes as `unknown`. During export preflight, after each group of up to three files, a waiting job of equal or higher effective priority can run. Time spent yielding the queue slot does not count against the budget. A timeout produces HTTP 504 on a direct export or `error_status=504` on a queued job. Retry with fewer periods. A known missing or oversized file stops the export before the body starts.
+- **Public API limits.** For a direct or queued [Kline](#record-and-download-kline-candles) request, read the option's `max_days`. MEXC Spot aggregate trade requests accept at most one hour. Split longer intervals at exact UTC millisecond boundaries. Other `recent` and non-Kline `samples` queries accept at most 24 hours. A request returns at most 4,000 trades or 10,000 observations, often much less. `X-History-Rows` reports the number of exported rows. Direct nonempty REST downloads also return `X-History-First-Ms` and `X-History-Last-Ms`. Even a successful response can contain gaps. Check the source notes and timestamps before merging.
 - **Planning limits.** Read `recent_limits` on recent sources in `/history/sources` or in `/bootstrap`. `planning_horizon_ms` bounds the search to 48 hours for Binance USD-M aggregate trades and 24 hours otherwise. `max_request_ms` enforces one hour per MEXC Spot aggregate request and 24 hours for other recent sources. Overlong queries return HTTP 400 before contacting the exchange. A venue may provide fewer rows or only its latest page. Check `supports_after_id` and `max_rows` when paging.
 - **Public coverage.** For recent trades and non-Kline samples, check `X-History-Coverage` on direct and prepared downloads or `coverage` on the ready job. `partial` flags detected gaps or truncation. `unverified` means the service cannot establish completeness. Neither value guarantees a continuous interval. A full Bybit page starting exactly at `from_ms` is flagged as partial because more trades can share that millisecond. The limits are 60 Spot fills or 1,000 Futures fills. For Kline, check `missing_bars` or the `X-History-Missing` download header.
 - **Binance aggregates.** For `source=recent&feed=agg_trades`, Tickache starts at `from_ms` and continues by aggregate ID to avoid skipping trades in the same millisecond. For a capped result, commit the returned rows, keep `from_ms` and `to_ms` unchanged and enter the last committed aggregate `id` in **History → After aggregate ID**. Use `after_id` in the download query or job body. This exclusive cursor applies only to Binance Spot and USD-M recent aggregates. Preserve the integer exactly. Each continuation has its own job identity. Check adjacent IDs across pages and stop if the cursor fails to advance. Individual Binance trades still use the latest page of up to 1,000 rows.
 - **Aggregate continuation.** On Binance recent aggregate downloads, read `X-History-Stop-Reason` or the ready job's `stop_reason`. A `row_limit` (4,000 rows) or `page_limit` (40 venue pages) allows a continuation using `X-History-Next-After-Id` or the exact decimal string `next_after_id`. More rows may or may not exist. Tickache avoids a speculative extra exchange request. A `range_end` or `source_exhausted` result stops pagination. A valid continuation with no rows returns an empty gzip member, HTTP 200 and `X-History-Rows: 0`. An initial empty request still returns 404. `X-History-Id-Gap: true` or `id_gap: true` flags a skipped native ID independently of the stopping reason. Keep affected ranges unresolved until reconciled.
-- **Normalized records.** NDJSON.gz uses the same [trade fields](#trade-format-and-deduplication) (v1, filtered by `trade_ms`) and observations (v2, filtered by `source_ms`) as the recorder. Preserve decimal strings and quantity units. For public downloads `received_ms` records the original retrieval time. Reusing a cached source file preserves that timestamp. File exports preserve native row order except for sorting unordered Binance open interest and HTX mark samples. Sort independent events downstream if required. Keep L2 records in replay order.
+- **Normalized records.** Direct downloads, ready jobs and server parts all use [the same row contracts](#browse-data-schemas) for exchange data. Decode each line of NDJSON.gz as a [trade or aggregate](#trade-format-and-deduplication) (v1, filtered by `trade_ms`) or a [market observation](#market-record-format) (v2, filtered by `source_ms`). Preserve decimal strings and quantity units. For public downloads `received_ms` records the original retrieval time. Reusing a cached source file preserves that timestamp. File exports preserve native row order except for sorting unordered Binance open interest and HTX mark samples. Sort independent events downstream if required. Keep L2 records in replay order.
 - **Merging with live data.** A missing native ID remains null, including Bybit Spot archive IDs and some MEXC Spot REST trades. HTX archive IDs may repeat. BingX Spot history resolves pairs through the active instrument catalog. BingX REST trades can differ from live trades in Spot quantity or Futures timestamps. Follow the [merge strategy](#trade-format-and-deduplication) for the selected source. Check [quantity units](#market-record-format) before combining Bitget liquidation reports.
 - **Books and samples.** For Bybit, OKX and HTX the decoder applies earlier changes before emitting the first selected L2 update as a complete checkpoint. A new source file starts a fresh replay. Snapshots contain up to 200 levels per side. Best quotes come from the reconstructed book. Gate.io uses independently sampled books. Mark candles contribute only their completed close at the last millisecond of the minute. Open interest samples are five minutes apart where available. No fills, deltas or reports are interpolated.
 - **Archive limits.** Two archive lists can run concurrently. Even a short interval can require reading a whole file. Each file can be up to 512 MiB compressed and 4 GiB expanded. Tickache checks ZIP or gzip integrity and verifies the published SHA-256 for Binance and HTX.
 - **Exchange throttling.** Archive probes, checksums, downloads and range retries share a cooldown per host. HTTP 429 or 418 uses the venue's `Retry-After` or a 60-second default. Server errors with `Retry-After` also pause requests. Check the response header `Retry-After` on HTTP 429 for a known cooldown in seconds. Public REST exports apply input pacing as response chunks arrive and check priority at page boundaries. Gate Futures candles and mark prices share a cooldown. BingX trade history, candles and mark prices also share deadlines. HTX mark closes must be confirmed by the exchange response time. Recent trades and non-Kline samples allow 120 seconds of HTTP transfers across requests and retries per export. Waiting for local rate limits, locks, queue pressure relief and decoding does not consume this budget. Bybit Spot and Futures share host pacing and cooldowns across Kline, catalog, public History, live REST and recovery requests. Bybit archive files use a separate host.
 - **Failed transfers.** For direct exports, HTTP 404 indicates an unavailable file or no matching rows, 413 an oversized file, 429 a full queue, busy slots or exchange throttling, 502 a source or conversion failure, 504 a public API timeout and 507 insufficient temporary space. A later failure can interrupt an HTTP 200 response. Discard the partial download on any transfer or gzip error and retry smaller periods separately.
 
+### Save History on the server
+
+In **History**, choose **Exchange archive** or **Exchange candles**, enter the entire UTC range and choose **Save on server** with an administrator token. You can close the browser. The recorder needs no live subscription. If `GET /history/sources` reports `server_export: true`, the full range can span multiple years without raising the [ordinary request limits](#history-range-settings). Select dates from 1 January 2017 UTC through the present. Exchange coverage can be shorter.
+
+| Action | Request | Where the normalized data goes |
+| --- | --- | --- |
+| **Download NDJSON.gz** | `GET /history/download` | One bounded HTTP response to the client |
+| **Add to queue** | `POST /history/jobs` | One temporary result under `history/`, available by job ID until expiry or eviction |
+| **Save on server** | `POST /history/series` | Consecutive parts under `exports/`, accessible [by key and start time](#read-saved-history-parts) without automatic expiry |
+
+The recorder processes one server export at a time. Each part takes a turn in the shared History queue, using the selected priority and the service's CPU and transfer budgets. Each part covers at most 31 daily periods, 24 hourly periods, one calendar month or 31 days of Kline. Smaller configured limits reduce these sizes. File boundaries follow the exchange calendar. Multipart files and required neighbors can add downloads. Exchange retention, individual file limits, missing data and rate limits still apply. Recent trades, other REST samples and recorded windows use the [ordinary download paths](#download-historical-data).
+
+**Submit a range.** This [administrator helper](#use-the-api) example requests Binance USD-M SOLUSDT daily candles for 2024 and 2025. The upper bound is exclusive. For individual trades, use `"source":"archive","feed":"trades"` and omit `kline_interval`. A trade export can require much more disk space. The API requires an explicit source and both time bounds. Use sequential conversion (the default) and omit `after_id`.
+
+```sh
+SERIES=$(tickache_api --json '{
+  "exchange":"binance", "market":"futures", "symbol":"SOLUSDT",
+  "source":"samples", "feed":"kline", "kline_interval":"1d",
+  "from_ms":1704067200000, "to_ms":1767225600000, "priority":"low"
+}' "$API/history/series")
+echo "$SERIES" | jq '{id, key, schema_version, from_ms, to_ms, directory}'
+
+# Repeat this status check until the run is ready, cancelled or failed.
+tickache_api "$API/history/jobs" | jq --arg id "$(echo "$SERIES" | jq -er '.id')" \
+  '.server_export | select(.id == $id)'
+```
+
+**Track the run.** HTTP 202 confirms admission. Keep the response, including `key`, `from_ms`, `to_ms` and the stream identity. For candles the response uses aligned boundaries fixed at submission, excluding the forming candle. `GET /history/jobs` reports only the latest run under `server_export` until restart. Inspect `state`, `parts`, `rows`, `bytes`, `missing_bars` and `next_ms` (the first unfinished boundary). The run's `id` is for cancellation with `DELETE /history/series/{id}`. Its transient `job_id` identifies the current queue slot. Use the stable `key` for reading saved data, even after restart.
+
+**Resume an interruption.** A failed part stops the run. Inspect `error` and respect `retry_at_ms` when present. After a cancellation, failure or service restart, submit the same source, stream and effective time bounds again. The service verifies length and SHA-256 before reusing complete parts and starts the unfinished part over. A damaged saved part requires inspection on the recorder. A different range can select a different directory. Retention checks can still reject an old Kline range. A successful export alone does not prove every trade or candle was published.
+
+**Plan for permanent disk use.** The returned `directory` is relative to `TICKACHE_DATA_DIR`. Each committed part contains `data.ndjson.gz` and `part.json` under `exports/<key>/<from_ms>/`. Ignore temporary `.writing-*` directories. Only temporary inputs and the input cache use the History scratch budget in this mode. Output stays outside both the scratch budget and rolling live cache, including while it is written. Keep exports on the data filesystem. Writes preserve the larger of 2 GiB or the live reserve plus 64 MiB. Cancellation keeps committed parts. Remove unneeded series on the recorder while the service is stopped.
+
+#### Read saved History parts
+
+In **API → History**, choose **Saved part metadata** or **Download saved part** with a reader or administrator token. The form fills in the latest key and first part start when available. Keep the stable `key` and effective bounds with your import checkpoint. Enter those values manually after a restart. The API serves existing files without fetching data from the exchange.
+
+1. Start at the returned `from_ms`. Fetch `GET /history/series/{key}/parts/{from_ms}` for the JSON receipt. Confirm the expected `schema_version`, `from_ms` and increasing `to_ms` within the requested range.
+2. Append `/download` for the gzip body. Compare `Content-Length`, `X-History-Rows`, `X-History-Schema-Version` and `X-History-SHA256` with `bytes`, `rows`, `schema_version` and `sha256`. The digest covers the compressed bytes. The metadata request alone does not hash the file.
+3. Verify the downloaded bytes and decode every gzip member. Commit the rows before advancing the cursor to the receipt's exclusive `to_ms`. Stop at the series' `to_ms`.
+
+A 404 means that part is unavailable. During a run, check `next_ms` before requesting unpublished parts. Inspect a 409 for a receipt or file problem. Discard a failed transfer, including an interrupted HTTP 200. Back off on 429 or 503 and honor `Retry-After` when present.
+
+This Bash example uses `jq`, `shasum`, the [reader helper](#read-only-access) and the `SERIES` response above **after the run is ready**. It checks the two years of daily candles, including leap day, and keeps just one compressed part on the client. A complete grid contains 731 candles. A missing opening causes this strict check to fail.
+
+```bash
+(
+  set -euo pipefail
+  key=$(jq -er '.key' <<<"$SERIES")
+  cursor=$(jq -er '.from_ms' <<<"$SERIES")
+  end=$(jq -er '.to_ms' <<<"$SERIES")
+  tmp=$(mktemp)
+  trap 'rm -f -- "$tmp"' EXIT
+  total=0
+  while (( cursor < end )); do
+    part="$API/history/series/$key/parts/$cursor"
+    meta=$(tickache_read "$part")
+    next=$(jq -er --argjson start "$cursor" --argjson stop "$end" '
+      select(.schema_version == 2 and .from_ms == $start and
+             .to_ms > $start and .to_ms <= $stop and .missing_bars == 0) | .to_ms' <<<"$meta")
+    tickache_read --output "$tmp" "$part/download"
+    [[ $(wc -c < "$tmp") -eq $(jq -er '.bytes' <<<"$meta") ]]
+    [[ $(shasum -a 256 "$tmp" | cut -d" " -f1) == "$(jq -er '.sha256' <<<"$meta")" ]]
+    rows=$(jq -er '.rows' <<<"$meta")
+    gzip -dc "$tmp" | jq -es --argjson start "$cursor" --argjson stop "$next" --argjson rows "$rows" '
+      . as $bars | length == $rows and $start + $rows * 86400000 == $stop and
+      all(range(0; $rows); . as $i | $bars[$i] |
+        .feed == "kline" and .interval == "1d" and .closed == true and
+        .open_ms == $start + $i * 86400000 and .source_ms == .open_ms and
+        ([.open, .high, .low, .close, .volume] | all(type == "string")))' >/dev/null
+    total=$((total + rows))
+    cursor=$next
+  done
+  [[ $total -eq 731 ]]
+  echo "Verified $total daily candles"
+)
+```
+
+**Use the [unified schema](#browse-data-schemas) for each decoded line.** This example buffers at most 31 daily candles. For high-volume feeds stream one line at a time with a decoder that preserves 64-bit integer IDs. Keep exchange, market, symbol, feed and stream parameters with the data. A v1 trade row has `trade_ms` and inherits the feed from the request. A v2 observation includes `feed` and `source_ms`. For Kline, `source_ms` equals `open_ms`. `received_ms` records local retrieval time. Decimal strings preserve exchange precision. Respect quantity units and nullable trade IDs. Use the source's [merge strategy](#trade-format-and-deduplication) when combining parts with live data. Use the receipt for file integrity and the [History reference](web/history-schemas.json) for the mapping from native exchange items to rows.
+
+### History range settings
+
+These limits apply to a single availability check, direct download or temporary job. For longer exports use [Save on server](#save-history-on-the-server). Open **History → Range limits** with an admin token. Select **One year → Save limits** to allow a full year of daily archives, monthly archives or exchange candles. **Last year** fills the previous calendar year from January 1 at 00:00 UTC to the following January 1, exclusive. You can edit either date. Selecting dates does not start a transfer.
+
+| Setting | JSON field | Default | Allowed | One year |
+| --- | --- | ---: | ---: | ---: |
+| Daily files | `daily_files` | 31 | 1–367 | 367 |
+| Monthly files | `monthly_files` | 3 | 1–13 | 13 |
+| Hourly files | `hourly_files` | 24 | 1–744 | Unchanged |
+| Kline days | `kline_days` | 31 | 1–366 | 366 |
+
+The file count includes partial periods at both ends. A leap year in UTC can intersect 367 daily files on an exchange with a UTC+8 cutoff. An unaligned year can touch 13 months. For hourly order books, use **Save on server** or split direct and queued requests at exchange hour boundaries into at most 744 hours each. Recent trades, other public samples and recorded windows keep their own restrictions. Venue coverage, rate limits and retention always apply.
+
+For large archives, use **One file at a time** and **Low** priority. Direct archive downloads stream the normalized output to the client. Use **Copy curl** if the browser cannot stream to disk. A temporary queued output must fit the shared History scratch budget (1 GiB by default) together with staged inputs. Check [resource limits](#history-resource-limits) before queuing a year. You can also split the export or download directly. **After all downloads** is limited to 64 physical files including required neighbors and multipart inputs.
+
+`GET /history/sources` returns `range_limits`, `range_defaults` and `range_maxima`. Submit all four integer fields together. To preserve a customized hourly value, read it first. This example retains the standard hourly limit.
+
+```sh
+tickache_api --json '{"daily_files":367,"hourly_files":24,"monthly_files":13,"kline_days":366}' "$API/history/limits"
+```
+
+The recorder saves the policy in `TICKACHE_DATA_DIR/history-limits.json`. It takes effect immediately for new requests from all users. Running, paused and restored jobs retain their accepted ranges. A server export reads the limits again when planning the next part. Invalid requests return HTTP 400 and leave the saved values intact. If the file cannot be read at startup, the recorder logs a warning and uses defaults. Choose **Restore defaults → Save limits** to reset this policy.
+
 ### Queue historical exports
+
+**History → Export queue** shows active work, waiting jobs and retained results. With **Add to queue**, a year of daily archives within the request limit creates **one temporary job**. Its file counters track work inside that job. **Save on server** shows a separate progress summary for all parts and one transient job for the current part. A waiting position of 1 means the next job eligible to run. A job can return to the queue between files or pages and keep its progress.
+
+**Queue updated** shows when the dashboard last received the queue, in UTC. The visible History tab normally checks every two seconds during an export and every twenty seconds when idle. Use **Refresh** in the queue for an immediate check. **Refresh streams** updates recorder status separately. A temporary status error leaves the queue visible. After reloading the page, reconnect with your token and open **History**. Server-side exports continue while disconnected.
+
+In `GET /history/jobs` or `GET /history/jobs/{id}`, check the optional `activity` object for the exchange file currently being processed. Each file has a calendar label (`date`) and a UTC interval (`start_ms` inclusive, `end_ms` exclusive). These are full exchange periods and can extend beyond the selection.
+
+| Activity field | What the recorder is doing |
+| --- | --- |
+| `checking` | Checking archive availability before transfer. Up to three file checks can be in flight. Compare `checks_done` with `checks_total` for this pass. |
+| `downloading` | Fetching an exchange file, including waits, retries and checksum verification. |
+| `scanning` | Checking a Bitget file for additional parts. |
+| `converting` | Normalizing an archive. In parallel mode a different file can already be downloading. |
+| `reusing` | Copying an already normalized period from a ready export. |
+
+The recorder omits `activity` between archive operations and for REST requests. Use `state`, `position` and the progress counters to track those jobs. Availability checks on resume cover the remaining periods and any required neighboring files. During these checks the downloaded file count can stay at zero.
+
+To inspect active and waiting exports in scheduler order, use the [API helper](#use-the-api) and `jq`.
+
+```sh
+tickache_api "$API/history/jobs" | jq '.jobs[] |
+  select(.state == "running" or .state == "queued") |
+  {id, exchange, market, symbol, feed, state, position, activity,
+   files_total, downloaded, converted, checkpoint_files, bytes}'
+```
 
 The History tab refreshes the job list every two seconds during active work and every 20 seconds when idle. It checks sooner at retry or expiration deadlines and pauses while hidden. If a refresh fails, the wait increases from two seconds to a maximum of 60 seconds. Use **Refresh** to check immediately.
 
@@ -494,11 +628,11 @@ After a clock rollback at startup, a previously prepared file stays available by
 
 On a small VPS, start with **Low** priority. For archives select **One file at a time**. Use **Add to queue** as an administrator to let the server finish the export after you close the browser. **Download NDJSON.gz** keeps the request open while it waits and streams the result directly. Direct requests can reuse a matching single-member ready archive. A sequential request for one period can also stream a matching member of a larger ready result. Otherwise, direct requests appear in **Export queue** with `direct: true` and disappear when processing ends. A direct Kline export releases the worker before transferring the completed temporary file. Saved recorder windows and original exchange links bypass conversion.
 
-The queue has one execution slot and 12 waiting slots. Paused jobs and direct requests count toward this limit. Priority defaults to `normal`. Each uninterrupted minute in the queue promotes a waiting job by one level up to `high`. Tickache chooses the highest effective priority, breaking ties by the time each job last entered the queue. When a job yields, resumes, or is restored after restart, it rejoins at its base priority. Running time, pauses and reader stalls earn no promotions. All priorities share the same resource limits.
+The queue has one execution slot and 12 waiting slots. Paused jobs, direct requests and the current server export part count toward this limit. Priority defaults to `normal`. Each uninterrupted minute in the queue promotes a waiting job by one level up to `high`. Tickache chooses the highest effective priority, breaking ties by the time each job last entered the queue. When a job yields, resumes, or is restored after restart, it rejoins at its base priority. Running time, pauses and reader stalls earn no promotions. All priorities share the same resource limits.
 
-For a multi-day archive import, queue a single export in `sequential` mode. Tickache saves a checkpoint after each complete archive period, including every part of a multipart file. At a checkpoint the worker hands the slot to the oldest waiter at the highest rank if its effective priority equals or exceeds the worker's base priority. Public REST exports can rotate between requests. A running archive period can still delay a new high-priority request until the next checkpoint. If interrupted, it resumes at the first unfinished period. Other archive conversion modes start over when resumed.
+For a temporary multi-day archive import within the request and disk limits, queue one export in `sequential` mode. Tickache saves a checkpoint after each complete archive period, including every part of a multipart file. At a checkpoint the worker hands the slot to the oldest waiter at the highest rank if its effective priority equals or exceeds the worker's base priority. Public REST exports can rotate between requests. A running archive period can still delay a new high-priority request until the next checkpoint. If interrupted, it resumes at the first unfinished period. Other archive conversion modes start over when resumed.
 
-**Kline checkpoints.** A background export fixes the closing boundary at the start of processing. For an unaligned end it saves the cutoff before fetching the first page. In that case `effective_to_ms` and `checkpoint_next_ms` can appear with zero output bytes. A retry can add a previously absent opening without duplicating a confirmed candle. The worker commits output every eight completed REST pages if more pages remain. After a pause, failure or restart, the worker resumes at the first uncommitted page. It checks exchange retention for the remaining range, so a saved prefix can outlive the venue's rolling history. A retry after an empty result starts from the beginning with the saved cutoff. Empty pages advance the time range and leave their missing openings unfilled.
+**Kline checkpoints.** A temporary queued export fixes the closing boundary at the start of processing. For an unaligned end it saves the cutoff before fetching the first page. In that case `effective_to_ms` and `checkpoint_next_ms` can appear with zero output bytes. A retry can add a previously absent opening without duplicating a confirmed candle. The worker commits output every eight completed REST pages if more pages remain. After a pause, failure or restart, the worker resumes at the first uncommitted page. It checks exchange retention for the remaining range, so a saved prefix can outlive the venue's rolling history. A retry after an empty result starts from the beginning with the saved cutoff. Empty pages advance the time range and leave their missing openings unfilled.
 
 | Archive conversion | API value | When conversion starts | Temporary input space |
 | --- | --- | --- | --- |
@@ -531,7 +665,7 @@ Tickache can reuse a queued, running or ready background archive export with the
 | `failed` | Inspect `error`, fix the cause and retry | `tickache_api --request POST "$API/history/jobs/$JOB/retry"` |
 | Any | Cancel work or remove a retained result | `tickache_api --request DELETE "$API/history/jobs/$JOB"` |
 
-In **Export queue**, a job at position 1 runs next. The dashboard estimates the remaining transfer time from recent download speed when the input size is known. Conversion can continue after the download finishes.
+The dashboard estimates the remaining transfer time from recent download speed when the input size is known. Conversion can continue after the download finishes.
 
 - Compare `downloaded` and `converted` with `files_total`. The total can grow as the worker discovers more parts. `checkpoint_files` counts complete archive periods saved for restart. For a partial Kline checkpoint, `checkpoint_next_ms` identifies the first candle opening still to process.
 - `downloaded_bytes` counts network input and `cached_bytes` counts compressed **source** bytes reused from disk. `input_bytes_total` can be null if a file size is unknown.
@@ -550,15 +684,38 @@ tickache_api --remove-on-error --output "$FILE.part" "$API/history/jobs/$JOB/dow
   mv "$FILE.part" "$FILE"
 ```
 
-**History startup.** Tickache opens its job index in the background so a storage outage does not block live capture or the source catalog. While `/status` reports `history_ready: false`, authenticated job and download requests receive HTTP 503 with `Retry-After`. Wait for that delay before retrying. Temporary I/O errors preserve the index and trigger retries with a delay of up to 60 seconds. Invalid worker settings fail startup.
+**History startup.** Tickache opens its job index in the background so a storage outage does not block live capture or the source catalog. While `/status` reports `history_ready: false`, job requests, server export requests (including part reads) and direct History exports receive HTTP 503 with `Retry-After`. Wait for that delay before retrying. Temporary I/O errors preserve the index and trigger retries with a delay of up to 60 seconds. Invalid worker settings fail startup.
 
 On restart, Tickache restores background jobs and ready results from the `history/` directory under `TICKACHE_DATA_DIR`. Ready results keep their original `schema_version` and expiry. This includes an open-ended `recent` export even after `from_ms` ages past 24 hours. If the schema changes, unfinished exports discard incompatible checkpoints and start from the first period. Before appending to a checkpoint after a pause or restart, the worker verifies the committed output against saved SHA-256 hashes under the History output rate limit. If the bytes are missing or changed, even at the same length, the job fails with `error_status=409`. Retry to rebuild from the first page. Retrying an empty archive result rechecks the source from the beginning.
 
 When you pause a job near completion, the recorder keeps uncommitted output charged to the disk budget until it truncates the file or removes it. While `state: paused` includes `pausing: true`, the worker is still releasing its resources. Wait for the flag to disappear before resuming or changing priority. Background retries of failed index writes, file truncations and deletions back off individually from one second to a maximum of 60 seconds. An explicit resume can retry the required cleanup immediately and proceeds only after it succeeds. Retrying an empty archive export refreshes all source parts and bypasses reusable normalized members, including Bitget parts discovered after the first download.
 
-The server keeps up to 16 finished jobs for 30 minutes, evicting the oldest first. Save results before `expires_ms`. If the queue index is malformed, Tickache preserves the directory under `history.quarantine-*` and starts an empty queue. A single invalid job can also be isolated with its metadata and available bytes. Inspect the logs and quarantined files separately. Old unfinished checkpoints without integrity data can restart from the beginning. Direct exports last only for the original HTTP request and do not support pause or resume. HTTP 409 means the action is unavailable in the current state. A running job may still be winding down immediately after you pause it. Refresh the job before retrying.
+The server keeps up to 16 finished temporary jobs for 30 minutes, evicting the oldest first. [Server export parts](#save-history-on-the-server) have no automatic expiry. Save results before `expires_ms`. If the queue index is malformed, Tickache preserves the directory under `history.quarantine-*` and starts an empty queue. A single invalid job can also be isolated with its metadata and available bytes. Inspect the logs and quarantined files separately. Old unfinished checkpoints without integrity data can restart from the beginning. Direct exports last only for the original HTTP request and do not support pause or resume. HTTP 409 means the action is unavailable in the current state. A running job may still be winding down immediately after you pause it. Refresh the job before retrying.
 
 **Disk space after removal.** Deleted, cancelled and expired outputs count toward `limits.used_bytes` until the file is removed and the last reader closes. Check `limits.pending_removals` for outstanding cleanup. Failed deletions are retried without rewriting an unchanged queue index. Regular orphan files that cannot be deleted at startup stay charged and are checked again every 10 seconds. At 29 pending removals the server returns HTTP 507 for new background jobs. Check permissions and free space in the History directory. Direct exports still use the normal disk budget.
+
+#### History resource limits
+
+Open **History → Export queue → Resource limits** with an admin token. Choose **Save limits** to apply changes to all users, including work already in progress. These settings leave the [request range](#history-range-settings), number of queue slots, result lifetime and live recording reserve unchanged. The recorder still reduces rates under [load](#protect-live-recording-during-exports).
+
+| Setting | JSON field | Standard default | Purpose |
+| --- | --- | ---: | --- |
+| Temporary disk | `scratch_bytes` | 1 GiB | Shared space for temporary inputs, cached files, checkpoints and temporary outputs. Server exports charge only inputs and their cache to this limit. |
+| Archive cache | `raw_cache_limit` | 256 MiB | Portion of temporary disk space for source reuse. Set to zero to disable. Maximum one quarter of the requested disk budget. |
+| From exchanges | `download_bytes_per_second` | 4 MiB/s | Archive input rate. |
+| To clients | `output_bps` | 8 MiB/s | Shared rate for direct exports, ready downloads and copies of normalized periods. |
+| Conversion CPU | `cpu_percent` | 40% | Conversion target on one logical CPU core. A delegated Linux worker group can impose a lower ceiling. |
+
+Use `GET /history/jobs` to read the configured `resource_limits` and this recorder's `resource_minima`, `resource_maxima` and `resource_defaults`. The `limits` object reports actual usage and effective rates under load. Send all five settings as integers in bytes, bytes per second and percent. For example, to double the current disk budget while preserving the other settings, first check available space on the server, then run the following with the [admin helper](#use-the-api) and `jq`.
+
+```sh
+SETTINGS=$(tickache_api "$API/history/jobs" | jq -ec '.resource_limits | .scratch_bytes *= 2') &&
+  tickache_api --json "$SETTINGS" "$API/history/resources" | jq '.resource_limits'
+```
+
+The recorder saves these settings in `TICKACHE_DATA_DIR/history-resources.json`. Startup [environment variables](#deploy-on-linux) provide the defaults. If the saved file is invalid, the recorder logs a warning and uses those defaults. An invalid update returns HTTP 400. Lowering the scratch budget below current use returns HTTP 409. Check `limits.used_bytes` before reducing it. Reservations made before the change takes effect still count, including writes admitted while saving.
+
+**If a queued export runs out of space**, inspect `error` and `error_status`. HTTP 507 can mean a full scratch budget or insufficient free space above the disk reserve. Check both before increasing the budget. For a sequential archive export, choose **Retry** on the same failed job before it expires. The recorder verifies the saved output and resumes at the first unfinished period. If you need time to adjust the budget while the job is still running, choose **Pause**, then **Resume** when ready.
 
 #### Protect live recording during exports
 
@@ -586,9 +743,9 @@ A single busy stream can raise the pressure level. Tickache uses the worst signa
 | CPU usage | 75% | 90% | 98% |
 | Memory usage | 85% | 93% | 98% |
 
-Tickache raises pressure immediately on detection and steps down one level after two seconds of relief. Archive export availability checks, new archive input, public History pages and conversion wait during critical pressure and continue automatically. Export requests check pressure before and after acquiring a host permit, including alternate URLs, retries, resumed transfers and checksums. Interactive archive listings stay available. Waiting for pressure to ease does not use the 30-second archive preflight budget. Encoders hash output in chunks of up to 64 KiB under CPU pacing. A job saves the digest only when the completed member ends at the synchronized file offset. Only a manually paused job requires **Resume**. Conversion CPU percentages are pacing targets. Check [live latency](#interpreting-live-delay) and [writer metrics](#interpreting-write-metrics) on the intended host.
+Tickache raises pressure immediately on detection and steps down one level after two seconds of relief. Archive export availability checks, new archive input, public History pages and conversion wait during critical pressure and continue automatically. Export requests check pressure before and after acquiring a host permit, including alternate URLs, retries, resumed transfers and checksums. Interactive archive listings stay available. Waiting for pressure to ease does not use the archive preflight budget. Encoders hash output in chunks of up to 64 KiB under CPU pacing. A job saves the digest only when the completed member ends at the synchronized file offset. Only a manually paused job requires **Resume**. Conversion CPU percentages are pacing targets. Check [live latency](#interpreting-live-delay) and [writer metrics](#interpreting-write-metrics) on the intended host.
 
-**Disk budget.** The default 1 GiB limit includes compressed source files, checkpoints and ready results. Compare `used_bytes` with `scratch_bytes` and allow another 64 MiB above the [disk reserve](#storage-limits). If you lower `TICKACHE_HISTORY_SCRATCH_BYTES`, restored results and checkpoints keep their disk reservations. `used_bytes` can exceed the new budget. Further growth must wait until enough space is released. Remove unneeded jobs, shorten the range or use a direct sequential download.
+**Disk budget.** Compare `used_bytes` with `scratch_bytes` and allow another 64 MiB above the [disk reserve](#storage-limits). A sequential temporary job stages one input file at a time and accumulates its whole compressed output inside the scratch budget. [Server exports](#save-history-on-the-server) keep at least 2 GiB free on the same volume. Exchange file sizes alone cannot predict the size of the normalized result. If the effective budget at startup is smaller than previously saved results and checkpoints, those files keep their disk reservations. `used_bytes` can exceed the new budget. Further growth requires sufficient space. Adjust the [resource limits](#history-resource-limits), remove unneeded jobs, shorten the range or use a direct sequential archive download.
 
 History also checks free space before each write. Source downloads, compressed output, reused periods and Kline exports draw from the same disk reading. Pending writes stay charged across readings. A missing reading or one at least six seconds old blocks new History writes. Other applications and live recording can still consume space between probes.
 
@@ -949,7 +1106,7 @@ Prices and quantities retain decimal strings. OKX, Gate.io, HTX, KuCoin and MEXC
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `TICKACHE_BIND` | `127.0.0.1:8787` | HTTP listener |
-| `TICKACHE_DATA_DIR` | `./data` | Token, subscriptions, process lock, journals, snapshots and export queue |
+| `TICKACHE_DATA_DIR` | `./data` | Token, subscriptions, process lock, journals, snapshots, export queue and [saved History parts](#save-history-on-the-server) |
 | `TICKACHE_LIVE_BUFFER_EVENTS` | `512` | Replay events per stream per mode, from 16 to 4096. |
 | `TICKACHE_LIVE_BUFFER_BYTES` | `262144` | Serialized replay payload per stream per mode, from 256 KiB to 1 MiB in bytes. Across 32 streams with both modes active this allows 16 MiB by default or up to 64 MiB, excluding metadata and in-flight readers. |
 | `TICKACHE_LIVE_BURST_BYTES` | `0` | Optional extra payload reserve shared across both delivery modes and all streams. Use a multiple of 262144 up to 64 MiB. |
@@ -960,7 +1117,7 @@ Prices and quantities retain decimal strings. OKX, Gate.io, HTX, KuCoin and MEXC
 | `TICKACHE_ORIGINS` | Empty for the standalone binary | Additional exact browser origins separated by commas, without paths or trailing slashes. The supplied systemd unit includes `https://apex.tickache.defencore.com`. |
 | `TICKACHE_MAX_CACHE_BYTES` | `4294967296` (4 GiB) | Suspend capture when the combined cache reaches this many bytes. Set to `0` to disable. |
 | `TICKACHE_MIN_FREE_BYTES` | `1073741824` (1 GiB) | Suspend capture when free bytes on the data volume reach or fall below this reserve, or cannot be measured. Set to `0` to disable. |
-| `TICKACHE_HISTORY_SCRATCH_BYTES` | `1073741824` (1 GiB) | Positive byte limit shared by staged files, cached inputs, checkpoints and [history results](#queue-historical-exports). |
+| `TICKACHE_HISTORY_SCRATCH_BYTES` | `1073741824` (1 GiB) | Positive byte limit shared by staged files, cached inputs, checkpoints and [temporary results](#queue-historical-exports). Saved server output is exempt. |
 | `TICKACHE_HISTORY_RAW_CACHE_BYTES` | `268435456` (256 MiB) | Cached source file budget, capped at one quarter of the scratch limit. Set to `0` to disable source caching. |
 | `TICKACHE_HISTORY_DOWNLOAD_BPS` | `4194304` (4 MiB/s) | Positive archive input rate in bytes per second. |
 | `TICKACHE_HISTORY_OUTPUT_BPS` | `8388608` (8 MiB/s) | Shared output rate for direct exports, prepared downloads and normalized copies in bytes per second. Minimum `16384`. |
@@ -1369,6 +1526,13 @@ cargo test --locked --bin apex-tickache live_binance_refill_preserves_visible_de
 
 # History checks against real trades, derivative samples, L2 and file exports
 cargo test --locked --bin apex-tickache -- --ignored --test-threads=1 live_recent_exports live_observation_history live_htx_l2_replays live_historical_export
+
+# Download 731 daily Binance Futures SOLUSDT candles, reopen storage and
+# verify all 24 compressed parts through the reader API, including checksums.
+cargo test --locked --bin apex-tickache live_history_series_two_years_via_reader_after_restart -- --ignored --nocapture
+
+# Check 13 monthly Gate.io Spot trade archives for YFIUSDT via the same reader.
+cargo test --locked --bin apex-tickache live_history_series_thirteen_months_of_trades -- --ignored --nocapture
 
 # Verify the export queue across midnight and download a sample of each public History option
 cargo test --release --locked --bin apex-tickache api::tests::history_ -- --ignored --nocapture --test-threads=1

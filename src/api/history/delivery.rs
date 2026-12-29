@@ -1,8 +1,7 @@
 //! Direct exports and prepared files share a single paced output stream.
 //! Apply backpressure before reading from disk or requesting more gzip bytes.
-use super::queue::{Artifact, DigestBlock, Member};
+use super::queue::{Artifact, DigestBlock, Member, Policy};
 use super::{ApiError, App, attachment, queue::Permit};
-use anyhow::{Context, ensure};
 use axum::{
     Extension,
     body::{Body, Bytes},
@@ -12,7 +11,7 @@ use axum::{
 };
 use futures_util::{StreamExt, stream};
 use sha2::{Digest, Sha256};
-use std::{collections::VecDeque, env, fs::File, io, sync::Arc};
+use std::{collections::VecDeque, fs::File, io, sync::Arc};
 use tokio::{
     sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc},
     time::{Duration, Instant, sleep_until, timeout},
@@ -24,31 +23,16 @@ const MIN_RATE: u64 = 16 << 10;
 const STALL: Duration = Duration::from_secs(60);
 
 pub(crate) struct Delivery {
-    bps: u64,
+    policy: Arc<Policy>,
     next: Mutex<Instant>,
     readers: Arc<Semaphore>,
     direct: Arc<Semaphore>,
 }
 
 impl Delivery {
-    pub(crate) fn configured() -> anyhow::Result<Arc<Self>> {
-        let bps = match env::var("TICKACHE_HISTORY_OUTPUT_BPS") {
-            Ok(value) => value
-                .parse()
-                .context("Invalid TICKACHE_HISTORY_OUTPUT_BPS")?,
-            Err(env::VarError::NotPresent) => 8 << 20,
-            Err(err) => return Err(err.into()),
-        };
-        ensure!(
-            bps >= MIN_RATE,
-            "TICKACHE_HISTORY_OUTPUT_BPS must be at least {MIN_RATE}"
-        );
-        Ok(Arc::new(Self::new(bps)))
-    }
-
-    fn new(bps: u64) -> Self {
+    pub(in crate::api::history) fn new(policy: Arc<Policy>) -> Self {
         Self {
-            bps,
+            policy,
             next: Mutex::new(Instant::now()),
             readers: Arc::new(Semaphore::new(2)),
             // Limit parked converters and in-flight payloads independently
@@ -67,11 +51,15 @@ impl Delivery {
     }
 
     pub fn rate(&self, level: u8) -> u64 {
+        Self::effective_rate(self.policy.get().output_bps, level)
+    }
+
+    pub(super) fn effective_rate(bps: u64, level: u8) -> u64 {
         match level {
-            0 => self.bps,
-            1 => self.bps / 2,
-            2 => self.bps / 4,
-            _ => (self.bps / 4).min(256 << 10),
+            0 => bps,
+            1 => bps / 2,
+            2 => bps / 4,
+            _ => (bps / 4).min(256 << 10),
         }
         .max(MIN_RATE)
     }
@@ -221,7 +209,24 @@ pub(super) fn prepared(
 
 enum Input {
     Ready(Arc<Artifact>),
-    Checkpoint(File),
+    File(File),
+}
+
+pub(super) fn saved(
+    app: App,
+    revoked: CancellationToken,
+    response: axum::http::response::Builder,
+    file: File,
+    block: DigestBlock,
+) -> Result<Response, ApiError> {
+    let slice = Slice {
+        file: Input::File(file),
+        offset: 0,
+        end: block.end,
+        hash: Sha256::new(),
+        verify: VecDeque::from([block]),
+    };
+    serve(app, revoked, response, slice)
 }
 
 struct Slice {
@@ -268,7 +273,7 @@ impl Slice {
             let mut bytes = vec![0; n];
             let input = match &self.file {
                 Input::Ready(file) => &file.file,
-                Input::Checkpoint(file) => file,
+                Input::File(file) => file,
             };
             if let Err(error) = read_at(input, self.offset, &mut bytes) {
                 if error.kind() == io::ErrorKind::UnexpectedEof
@@ -315,7 +320,7 @@ pub(super) async fn verify_checkpoint(
     }
     let input = file.try_clone().await.map_err(|_| super::jobs::space())?;
     let mut slice = Slice {
-        file: Input::Checkpoint(input.into_std().await),
+        file: Input::File(input.into_std().await),
         offset: 0,
         end: length,
         hash: Sha256::new(),
@@ -802,7 +807,9 @@ mod tests {
 
     #[tokio::test]
     async fn output_bound_is_shared_and_cancellation_does_not_accumulate_debt() {
-        let delivery = Delivery::new(8 << 20);
+        let queue = super::super::queue::Queue::configured().unwrap();
+        let delivery = &queue.delivery;
+        delivery.policy.adjust(|budget| budget.output_bps = 8 << 20);
         let first = delivery.direct_slot().unwrap();
         let _second = delivery.direct_slot().unwrap();
         assert!(matches!(
@@ -816,7 +823,8 @@ mod tests {
         assert_eq!(delivery.rate(1), 4 << 20);
         assert_eq!(delivery.rate(2), 2 << 20);
         assert_eq!(delivery.rate(3), 256 << 10);
-        let small = Delivery::new(MIN_RATE);
+        let small = Delivery::new(delivery.policy.clone());
+        small.policy.adjust(|budget| budget.output_bps = MIN_RATE);
         assert_eq!(small.rate(3), MIN_RATE);
         assert_eq!(small.grant(0, CHUNK).await, (MIN_RATE / 20) as usize);
         let deadline = Instant::now() + STALL;

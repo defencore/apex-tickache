@@ -6,7 +6,7 @@ use super::{
     input,
 };
 use crate::{
-    exchange::archives::Request,
+    exchange::archives::{RangeLimits, Request},
     model::{Feed, now_ms},
 };
 use anyhow::{Context, Result, ensure};
@@ -230,7 +230,9 @@ pub(crate) fn worker_main() -> Result<()> {
     socket.read_exact(&mut bytes)?;
     let (request, start, received_ms, replay): (Request, u64, u64, bool) =
         serde_json::from_slice(&bytes)?;
-    let mut plan = request.plan(now_ms())?;
+    // The parent admitted this range before launching the isolated worker.
+    // Its empty environment must not silently reapply the default limits.
+    let mut plan = request.plan_with_limits(now_ms(), RangeLimits::MAX)?;
     let mut sender = Sender::new(socket);
     if plan.request.exchange == "okx" && plan.request.feed == Feed::Trades {
         plan.guard_okx(now_ms(), false)?;

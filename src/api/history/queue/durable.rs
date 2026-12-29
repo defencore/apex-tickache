@@ -4,9 +4,29 @@ use super::*;
 use crate::files;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs, path::Path};
+use std::{collections::HashSet, fs, io, path::Path};
 
 const ORPHAN_RETRY: Duration = Duration::from_secs(10);
+// At most 29 jobs with 744 archive members each. Even with an independent
+// digest per member, 640 JSON bytes per period leave room for job metadata.
+// Kline checkpoints group eight REST pages and need only the digest list.
+const INDEX_LIMIT: usize = 16 << 20;
+
+struct IndexBytes(Vec<u8>);
+
+impl io::Write for IndexBytes {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > INDEX_LIMIT - self.0.len() {
+            return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Copy, Default)]
 pub(crate) struct Progress {
@@ -341,13 +361,19 @@ impl Queue {
     }
 
     fn read_index(index: &Path) -> Result<Vec<Saved>> {
+        use io::Read;
+
         let meta = fs::symlink_metadata(index)?;
         ensure!(
-            meta.is_file() && meta.len() <= 1 << 20,
+            meta.is_file() && meta.len() <= INDEX_LIMIT as u64,
             "Invalid history queue file"
         );
-        let saved: Vec<Saved> =
-            serde_json::from_slice(&fs::read(index)?).context("Invalid history queue")?;
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        File::open(index)?
+            .take(INDEX_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= INDEX_LIMIT, "Oversized history queue file");
+        let saved: Vec<Saved> = serde_json::from_slice(&bytes).context("Invalid history queue")?;
         ensure!(
             saved.len() <= WAITING + FINISHED + 1,
             "Oversized history queue"
@@ -709,10 +735,19 @@ impl Queue {
         }
     }
 
+    // Never publish a checkpoint which recovery would quarantine for size.
+    fn replace_index(&self, saved: &[Saved]) -> Result<()> {
+        ensure!(
+            saved.len() <= WAITING + FINISHED + 1,
+            "Oversized history queue"
+        );
+        let mut bytes = IndexBytes(Vec::new());
+        serde_json::to_writer(&mut bytes, saved)?;
+        files::replace(&self.root.join("queue.json"), &bytes.0)
+    }
+
     fn write_index(&self, saved: &[Saved]) -> Result<()> {
-        if let Err(error) =
-            files::replace(&self.root.join("queue.json"), &serde_json::to_vec(saved)?)
-        {
+        if let Err(error) = self.replace_index(saved) {
             self.index_retry.lock().unwrap().failed();
             self.dirty.store(true, Relaxed);
             return Err(error);
@@ -984,6 +1019,74 @@ impl Queue {
             tracing::error!(?error, "Could not save history queue");
         }
     }
+}
+
+#[tokio::test]
+async fn admitted_year_survives_default_limits_on_resume_and_retry() -> Result<()> {
+    // No network or generated records. Admission pins the calendar even
+    // when the recorder reopens with its original 31-day default.
+    for (feed, source, periods) in [("trades", "archive", 366), ("kline", "samples", 0)] {
+        let dir = tempfile::tempdir()?;
+        let q = Queue::open(dir.path())?;
+        let request: Request = serde_json::from_value(json!({
+            "exchange":"binance", "market":"futures", "symbol":"SOLUSDT",
+            "feed":feed, "source":source, "from_ms":1_704_067_200_000u64,
+            "to_ms":1_735_689_600_000u64
+        }))?;
+        assert!(request.clone().plan(now_ms()).is_err());
+        let plan = request.plan_with_limits(now_ms(), RangeLimits::MAX)?;
+        let (_, slot) = q.submit_background(&plan).unwrap();
+        let slot = slot.unwrap();
+        let id = slot.job.id.clone();
+        assert_eq!(slot.job.execution_plan(now_ms())?.archives.len(), periods);
+        q.edit(id.clone(), Edit::Pause).await.unwrap();
+        drop(slot);
+        drop(q);
+
+        let q = Queue::open(dir.path())?;
+        assert_eq!(q.detail(&id).unwrap()["state"], "paused");
+        let (_, resumed) = q.resume(&id, false).await.unwrap();
+        assert_eq!(
+            resumed.job.execution_plan(now_ms())?.archives.len(),
+            periods
+        );
+        // A worker dropping its permit without publishing fails the job.
+        drop(resumed);
+        let (_, retried) = q.resume(&id, true).await.unwrap();
+        assert_eq!(
+            retried.job.execution_plan(now_ms())?.archives.len(),
+            periods
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn index_bounds_are_checked_before_publish_and_restore() -> Result<()> {
+    use io::Write;
+
+    let dir = tempfile::tempdir()?;
+    let q = Queue::open(dir.path())?;
+    let index = q.root.join("queue.json");
+    let _permit = tests::submit(&q, Priority::Normal, false).unwrap();
+    q.commit()?;
+    let mut saved = Queue::read_index(&index)?;
+    // Pad a valid index past the old cutoff without fabricating data.
+    File::options()
+        .append(true)
+        .open(&index)?
+        .write_all(&vec![b' '; 1 << 20])?;
+    assert_eq!(Queue::read_index(&index)?.len(), 1);
+    let original = fs::metadata(&index)?.len();
+    saved[0].error = Some(" ".repeat(INDEX_LIMIT));
+    assert!(q.write_index(&saved).is_err());
+    assert_eq!(fs::metadata(&index)?.len(), original);
+    File::options()
+        .write(true)
+        .open(&index)?
+        .set_len(INDEX_LIMIT as u64 + 1)?;
+    assert!(Queue::read_index(&index).is_err());
+    Ok(())
 }
 
 #[tokio::test]

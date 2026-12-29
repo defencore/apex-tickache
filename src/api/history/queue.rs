@@ -1,10 +1,15 @@
 //! Direct HTTP exports and prepared exports compete for one execution slot.
 //! A lease follows the actual worker, even after its HTTP client disconnects.
+mod activity;
+pub(super) use activity::Stage;
 pub(in crate::api) mod audit;
 mod durable;
 mod members;
 pub(super) use members::{DigestBlock, Member, OutputHash};
 mod resources;
+mod settings;
+pub(in crate::api::history) use settings::Policy;
+pub(in crate::api) use settings::update_resources;
 mod startup;
 use super::{delivery::Delivery, export::RawCache};
 pub(super) use durable::{Edit, Progress};
@@ -14,7 +19,10 @@ mod tests;
 use super::{ApiError, App, Plan, Request};
 pub(crate) use crate::exchange::archives::Conversion;
 use crate::{
-    exchange::{archives::Priority, history_trades::Pagination},
+    exchange::{
+        archives::{Priority, RangeLimits},
+        history_trades::Pagination,
+    },
     model::{Feed, candle_ms, now_ms},
 };
 use axum::http::StatusCode;
@@ -38,6 +46,8 @@ const TTL: Duration = Duration::from_secs(1800);
 const PROMOTE_SECS: u64 = 60;
 
 pub(crate) struct Queue {
+    pub(super) series: super::series::Series,
+    pub(super) ranges: super::ranges::Settings,
     audit: audit::Checks,
     pub(super) cooldowns: Arc<super::cooldown::Registry>,
     // Zero only after restoration has registered every saved worker.
@@ -187,6 +197,7 @@ impl From<&str> for Failure {
 pub(crate) struct Job {
     pub(super) id: String,
     pub(super) request: Request,
+    activity: Mutex<activity::Activity>,
     pub raw: Arc<RawCache>,
     pub(super) storage: Arc<Mutex<Reservation>>,
     // A worker can finish the last write just as pause wins the queue lock.
@@ -206,6 +217,9 @@ pub(crate) struct Job {
     schema_version: u8,
     legacy_boundaries: bool,
     pub(super) direct: bool,
+    // A server export borrows a transient direct slot, but still needs a
+    // checksum for the file that will outlive that slot.
+    pub(super) series_id: std::sync::OnceLock<String>,
     created_ms: u64,
     ready: Notify,
     pub cancel: CancellationToken,
@@ -254,7 +268,12 @@ impl Job {
             )?;
             Ok(plan)
         } else {
-            let mut plan = self.request.clone().plan(now)?;
+            // The operator's range limits govern new admissions. Previously
+            // accepted jobs still check the venue lookback and current time.
+            let mut plan = self
+                .request
+                .clone()
+                .plan_with_limits(now, RangeLimits::MAX)?;
             if self.refresh {
                 // The downloader clones the first archive when discovering
                 // further Bitget parts, including alternate naming layouts.
@@ -401,6 +420,11 @@ impl Entry {
             "input_bytes_total":std::num::NonZeroU64::new(job.total.load(Relaxed)),
             "rows":job.rows.load(Relaxed),"bytes":job.output.load(Relaxed)
         });
+        if matches!(self.state, State::Running)
+            && let Some(activity) = job.activity.lock().unwrap().view()
+        {
+            result["activity"] = activity;
+        }
         if let Some(status) = error.and_then(|e| e.status) {
             result["error_status"] = json!(status);
         }
@@ -549,14 +573,17 @@ impl Queue {
     }
 
     fn build(root: PathBuf) -> anyhow::Result<Arc<Self>> {
-        let resources = Arc::new(Resources::configured()?);
+        let policy = Arc::new(Policy::load(&root)?);
+        let resources = Arc::new(Resources::new(policy.clone()));
         Ok(Arc::new(Self {
+            series: Default::default(),
+            ranges: super::ranges::Settings::load(&root),
             audit: audit::Checks::configured()?,
             cooldowns: super::cooldown::Registry::for_queue(&root),
             retry_seconds: AtomicU64::default(),
             started: AtomicBool::default(),
-            raw: Arc::new(RawCache::new(resources.scratch)?),
-            delivery: Delivery::configured()?,
+            raw: Arc::new(RawCache::new(policy.clone())),
+            delivery: Arc::new(Delivery::new(policy)),
             root,
             mutations: Default::default(),
             persist_lock: Mutex::new(()),
@@ -743,6 +770,8 @@ impl Queue {
         Arc::new(Job {
             id,
             request: q.clone(),
+            activity: Mutex::default(),
+            series_id: Default::default(),
             direct,
             created_ms,
             ready: Notify::new(),
@@ -951,7 +980,10 @@ impl Queue {
             && matches!(&e.state, State::Finished { result: Err(error), .. }
                 if error.message == super::klines::NO_CANDLES);
         let plan = if empty_klines {
-            e.job.request.clone().plan(now_ms())
+            e.job
+                .request
+                .clone()
+                .plan_with_limits(now_ms(), RangeLimits::MAX)
         } else {
             e.job.execution_plan(now_ms())
         }
@@ -1025,15 +1057,19 @@ impl Queue {
         let r = &self.resources;
         let limits = r.limits();
         let level = limits.level;
-        json!({"jobs":jobs,"limits":{"max_waiting":WAITING,"scratch_bytes":r.scratch,
-            "used_bytes":r.used.load(Relaxed),"download_bytes_per_second":r.bps,
-            "cpu_percent":r.percent,"ttl_ms":TTL.as_millis(),"throttled":level>0,
+        let config = limits.config;
+        json!({"jobs":jobs,"server_export":self.series.status(),
+            "resource_limits":config,"resource_defaults":r.policy.defaults,
+            "resource_minima":r.policy.minima,"resource_maxima":r.policy.maxima,
+            "limits":{"max_waiting":WAITING,"scratch_bytes":config.scratch_bytes,
+            "used_bytes":r.used.load(Relaxed),"download_bytes_per_second":config.download_bytes_per_second,
+            "cpu_percent":config.cpu_percent,"ttl_ms":TTL.as_millis(),"throttled":level>0,
             "pressure":(["normal","moderate","high","critical"][level as usize]),
             "pressure_age_ms":limits.age_ms,
             "pending_removals":self.removals.lock().unwrap().len(),
             "effective_download_bps":limits.input_rate,"effective_cpu_percent":limits.cpu_percent,
-            "output_bps":self.delivery.rate(level),
-            "raw_cache_bytes":self.raw.bytes(),"raw_cache_limit":self.raw.limit(),"raw_cache_hits":self.raw.hits()}})
+            "output_bps":Delivery::effective_rate(config.output_bps, level),
+            "raw_cache_bytes":self.raw.bytes(),"raw_cache_limit":config.raw_cache_limit,"raw_cache_hits":self.raw.hits()}})
     }
 
     pub(super) fn detail(&self, id: &str) -> Result<Value, ApiError> {

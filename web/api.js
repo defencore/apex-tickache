@@ -81,10 +81,16 @@ const apiGuide = (() => {
     ]],
     ["History", [
       ["historySources", "GET", "History sources", "/history/sources", "Find a feed and source in options for the selected exchange and market. Check quotes, max_files, utc_offset_minutes, recent_limits and merge_strategy. For Kline, check kline_intervals and max_days. Match by open_ms only within one stream and candle interval. Open Data schemas → History to compare original rows and normalized exports."],
+      ["historyLimits", "POST", "Set History limits", "/history/limits", "Replace all four request limits on this recorder. Start with the current values or use the one-year preset in History → Range limits. Accepted jobs retain their ranges. Exchange retention, rate limits and disk budgets still apply."],
+      ["historyResources", "POST", "Set resource limits", "/history/resources", "Update the History disk, cache, transfer rates and CPU budget. These values apply to all exports on this server. The archive cache can use at most a quarter of temporary disk. Use History → Export queue → Resource limits for GiB and MiB units."],
       ["historyArchives", "GET", "List archives", "/history/archives", "Check the exchange calendar before downloading. For OKX trades, inspect required_neighbors near UTC+8 day boundaries. Missing can mean a period is still open. Unknown means the metadata check was inconclusive. If probe_timed_out is true, retry a shorter range. For Bitget the link and size cover the first part. Fetch originals without your Tickache token."],
       ["historyDownload", "GET", "Download history", "/history/download", "Keep the connection open and verify the file with gzip -t. Normalized NDJSON.gz includes the UTC start and excludes the end. Trades use trade_ms and observations use source_ms. Cached rows retain the original retrieval time in received_ms."],
-      ["historyJobs", "GET", "Export queue", "/history/jobs", "When history_ready is false, jobs and downloads return HTTP 503. Wait for Retry-After before retrying. One export runs at a time. Up to 12 more can wait, including paused jobs. Check limits for pressure, pressure_age_ms, pending_removals, effective_download_bps, effective_cpu_percent and output_bps. When pressure is critical or the latest measurement is at least 3 seconds old, new input and conversion wait for recovery."],
+      ["historyJobs", "GET", "Export queue", "/history/jobs", "When history_ready is false, jobs and downloads return HTTP 503. Wait for Retry-After before retrying. Follow activity for file dates during availability checks, downloads and conversion. The next waiting job has position 1. One export runs at a time. Up to 12 more can wait, including paused jobs. Check limits for pressure, pressure_age_ms, pending_removals, effective_download_bps, effective_cpu_percent and output_bps. When pressure is critical or the latest measurement is at least 3 seconds old, new input and conversion wait for recovery."],
       ["historyEnqueue", "POST", "Add to queue", "/history/jobs", "Save the id from HTTP 202 and poll Job status. If reused is true, updates and cancellation affect everyone sharing this export. Sequential archive jobs can reuse matching periods and resume from checkpoints after a restart."],
+      ["historySeries", "POST", "Save on server", "/history/series", "Save an archive or Kline range spanning years as sequential NDJSON.gz parts in the recorder’s data directory. Parts stay on disk after the temporary queue expires. Repeat the same range to resume. Poll server_export in Export queue for progress and the directory."],
+      ["historySeriesCancel", "DELETE", "Cancel server export", "/history/series/{id}", "Stop the active server export. Completed parts stay on disk. Use server_export.id from Export queue, separate from the job_id of the current part."],
+      ["historyPart", "GET", "Saved part metadata", "/history/series/{key}/parts/{from_ms}", "Keep the key and UTC range from Save on server. Start at from_ms, then use the returned to_ms for the next part until you reach the export end. Only committed parts are available. Check rows, bytes, sha256, schema_version and missing_bars."],
+      ["historyPartDownload", "GET", "Download saved part", "/history/series/{key}/parts/{from_ms}/download", "Download a saved NDJSON.gz part without requesting exchange data again. Compare SHA-256 with Saved part metadata. Decode every gzip member. Use Data schemas → History for this feed and keep the exchange, pair, market and interval from the export."],
       ["historyJob", "GET", "Job status", "/history/jobs/{job_id}", "Inspect coverage for recent and sampled data. For Kline, compare effective_to_ms with the requested end and check missing_bars. downloaded_bytes tracks network input and cached_bytes tracks archive cache reads. reused_periods and reused_bytes track normalized output copied from ready exports. Both downloaded and converted include reused_files."],
       ["historyResult", "GET", "Download result", "/history/jobs/{job_id}/download", "Download a ready file promptly. The queue retains up to 16 finished jobs for 30 minutes, so a file can disappear before expires_ms. Use gzip -dc to read every member. Retry an interrupted transfer in full."],
       ["historyPriority", "POST", "Change priority", "/history/jobs/{job_id}/priority", "Change the priority of a waiting or paused export. Changing priority does not resume paused work."],
@@ -206,7 +212,7 @@ const apiGuide = (() => {
     const {method, title, path, description} = spec;
     for (const item of menu.querySelectorAll("button")) item.removeAttribute("aria-current");
     spec.item.setAttribute("aria-current", "true");
-    const download = ["file", "range", "open", "replayStream", "historyDownload", "historyResult"].includes(key);
+    const download = ["file", "range", "open", "replayStream", "historyDownload", "historyResult", "historyPartDownload"].includes(key);
     const warning = $("#api-warning");
     warning.hidden = method === "GET" && !download;
     warning.textContent = download
@@ -232,9 +238,11 @@ const apiGuide = (() => {
       bins.onchange();
     } else if (key === "pairs" || key === "create") {
       marketFields(spec);
-    } else if (key === "historyArchives" || key === "historyDownload" || key === "historyEnqueue") {
+    } else if (key === "historyLimits" || key === "historyResources") {
+      historyLimitFields(spec, revision);
+    } else if (key === "historyArchives" || key === "historyDownload" || key === "historyEnqueue" || key === "historySeries") {
       historyFields(spec, revision);
-    } else if (path.includes("{job_id}")) {
+    } else if (path.includes("{job_id}") || path.includes("{key}") || key === "historySeriesCancel") {
       jobFields(spec, revision);
     } else if (key === "archiveCheckStart") {
       archiveCheckStreams(spec, revision);
@@ -262,17 +270,80 @@ const apiGuide = (() => {
     return row;
   }
 
+  async function historyLimitFields({method, path}, revision) {
+    setRequest(null, "Loading current limits…");
+    try {
+      const resources = path === "/history/resources";
+      const data = resources ? await request("/history/jobs") : await historyGuide.getSources(true);
+      if (revision !== generation) return;
+      const prefix = resources ? "resource" : "range";
+      const limits = data[prefix + "_limits"], maxima = data[prefix + "_maxima"];
+      if (!limits || !maxima) return setRequest(null, "Update the server to configure History limits.");
+      const titles = resources
+        ? {scratch_bytes: "Temporary disk (bytes)", raw_cache_limit: "Archive cache (bytes)",
+          download_bytes_per_second: "From exchanges (B/s)", output_bps: "To clients (B/s)", cpu_percent: "CPU (% of one core)"}
+        : {daily_files: "Daily files", monthly_files: "Monthly files", hourly_files: "Hourly files", kline_days: "Kline days"};
+      const fields = {};
+      const update = () => {
+        const body = {};
+        for (const [key, input] of Object.entries(fields)) {
+          if (!input.checkValidity()) return setRequest(null, titles[key] + " must be a whole number from " + input.min + " to " + input.max + ".");
+          body[key] = input.valueAsNumber;
+        }
+        if (resources && body.raw_cache_limit > Math.floor(body.scratch_bytes / 4)) {
+          return setRequest(null, "Archive cache must fit within a quarter of temporary disk.");
+        }
+        const page = resources ? "Export queue → Resource limits" : "Range limits";
+        setRequest({method, path, body}, "Save these values in History → " + page + " or run the command below.");
+      };
+      let row;
+      for (const [index, [key, title]] of Object.entries(titles).entries()) {
+        if (index % 2 === 0) row = pair();
+        const field = fields[key] = control(row, title, prefix + "-" + key, "number");
+        Object.assign(field, {min: data.resource_minima?.[key] ?? 1, max: maxima[key], required: true, step: 1, value: limits[key], oninput: update});
+      }
+      update();
+    } catch (error) {
+      if (revision === generation) setRequest(null, error.message);
+    }
+  }
+
   async function jobFields({method, path}, revision) {
     setRequest(null, "Loading exports…");
     const refresh = button("Refresh jobs", () => select(operation), "link");
     inputs.append(refresh);
     try {
-      const {jobs} = await request("/history/jobs");
+      const {jobs, server_export: series} = await request("/history/jobs");
       if (revision !== generation) return;
+      if (path.includes("{key}")) {
+        const key = control(inputs, "Server export key", "series-key", "text");
+        const start = control(inputs, "Part start (UTC ms)", "series-from", "text");
+        start.inputMode = "numeric";
+        key.value = series?.key ?? "";
+        start.value = series?.from_ms ?? "";
+        const build = () => {
+          const id = key.value.trim();
+          const ms = start.value.trim();
+          if (!/^[A-Za-z0-9_-]{1,180}-v[12]$/.test(id) || !/^[0-9]{13}$/.test(ms)) {
+            return setRequest(null, "Enter server_export.key and the part’s from_ms. You can reuse saved values after a restart.");
+          }
+          const filename = path.endsWith("/download") ? id + "-" + ms + ".ndjson.gz" : undefined;
+          setRequest({method, path: path.replace("{key}", id).replace("{from_ms}", ms), filename},
+            id === series?.key && Number(ms) >= series.next_ms ? "This part has not been published yet." : "");
+        };
+        key.oninput = start.oninput = build;
+        return build();
+      }
+      if (path === "/history/series/{id}") {
+        if (series?.state !== "running") return setRequest(null, "No server export is running. Refresh to check again.");
+        return setRequest({method, path: historyGuide.seriesPath(series)},
+          series.symbol + " · " + feedName(series.feed) + " · " + stamp(series.from_ms) + " – " + stamp(series.to_ms) + " UTC");
+      }
       const download = path.endsWith("/download");
       const edit = path.endsWith("/priority");
       const action = path.split("/").at(-1);
       const available = jobs.filter(job => {
+        if (method !== "GET" && job.id === series?.job_id) return false;
         if (download) return job.state === "ready";
         if (edit) return historyGuide.canPrioritize(job);
         if (action === "retry" && historyGuide.waitingToRetry(job)) return false;
@@ -313,8 +384,10 @@ const apiGuide = (() => {
       const catalog = await historyGuide.getSources();
       if (revision !== generation) return;
       const list = path === "/history/archives";
+      const series = path === "/history/series";
+      if (series && !catalog.server_export) return setRequest(null, "This recorder does not support saving exports on the server.");
       const sources = catalog.sources.map(s => ({
-        ...s, options: s.options.filter(o => !list || o.source === "archive"),
+        ...s, options: s.options.filter(o => series ? historyGuide.supportsSeries(o) : !list || o.source === "archive"),
       })).filter(s => s.options.length);
       if (!sources.length) return setRequest(null, "This server has no matching history sources.");
       const previous = archiveSelection;
@@ -346,18 +419,23 @@ const apiGuide = (() => {
         priority = control(scheduling, "Priority", "history-priority");
         conversion = control(scheduling, "Archive conversion", "history-conversion");
         historyGuide.priorityOptions(priority, previous?.priority);
-        historyGuide.conversionOptions(conversion, previous?.conversion);
+        historyGuide.conversionOptions(conversion, series ? "sequential" : previous?.conversion);
         priority.onchange = conversion.onchange = build;
       }
       let option;
       function build() {
         const s = sources[market.selectedIndex];
         archiveSelection = {market: market.value, symbol: symbol.value, feed: feed.value, candle: candle.value,
-          priority: priority?.value ?? previous?.priority, conversion: conversion?.value ?? previous?.conversion,
+          priority: priority?.value ?? previous?.priority, conversion: series ? previous?.conversion : conversion?.value ?? previous?.conversion,
           source: option.source, mode: historyGuide.dateMode(option), from: from.value, to: to.value};
         try {
           const query = historyGuide.buildQuery(s.exchange, s.market, option, symbol.value,
-            from.valueAsNumber, to, candle.value);
+            from.valueAsNumber, to, candle.value, series);
+          if (series) {
+            const params = historyGuide.withOptions(query, priority.value, "sequential");
+            return setRequest({method, path, body: historyGuide.jobBody(params)},
+              "Range limits apply per part. Only temporary inputs use the scratch budget. Allow space for saved files plus at least 2 GiB free. Exchange limits still apply.");
+          }
           let note = historyGuide.description(option);
           if (list) return setRequest({method, path: path + "?" + query}, note);
           if (historyGuide.supportsCursor(s.exchange, option)) {
@@ -388,7 +466,7 @@ const apiGuide = (() => {
         option = sources[market.selectedIndex].options.find(o => o.feed === feed.value && o.source === provider.value);
         configureCandles(candle, option.kline_intervals, candle.value || previous?.candle);
         if (!list) {
-          conversion.parentElement.hidden = option.source !== "archive";
+          conversion.parentElement.hidden = series || option.source !== "archive";
           afterId.parentElement.hidden = !historyGuide.supportsCursor(sources[market.selectedIndex].exchange, option);
           afterId.value = "";
         }

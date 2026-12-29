@@ -5,7 +5,7 @@ mod resume;
 
 use super::{
     ApiError, App, Archive, CHUNK, Client, Control, Conversion, Job, MAX_FILE, Output, Plan,
-    Reservation, cancelled, missing, too_large, upstream, zip_rows,
+    Reservation, Stage, cancelled, missing, too_large, upstream, zip_rows,
 };
 use crate::{
     exchange::{archives::Availability, more_files},
@@ -24,7 +24,7 @@ use std::{
 };
 use tokio::runtime::Handle;
 
-const MAX_STAGED_FILES: usize = 64;
+pub(in crate::api::history) const MAX_STAGED_FILES: usize = 64;
 const BITGET_ROWS: u64 = 100_000;
 
 pub(super) struct Staged {
@@ -253,14 +253,18 @@ fn only_missing_layouts_can_advance_to_a_different_archive() {
 
 impl Downloader<'_> {
     fn headroom(&self, remaining: u64) -> Result<&std::path::Path, ApiError> {
-        self.app
-            .engine
-            .history_scratch(self.app.host.borrow().history_free(), remaining)
-            .ok_or_else(space)
+        let free = self.app.host.borrow().history_free();
+        if self.control.job.persistent_export() {
+            self.app.engine.series_scratch(free, remaining)
+        } else {
+            self.app.engine.history_scratch(free, remaining)
+        }
+        .ok_or_else(space)
     }
 
     async fn fetch(&self, file: &mut Archive) -> Result<Staged, ApiError> {
         let job = &self.control.job;
+        let mut download = None;
         let mut denied = false;
         let (mut response, mut permit) = loop {
             if job.wait_input().await == 0 {
@@ -277,6 +281,7 @@ impl Downloader<'_> {
                 job.check_capacity(bytes)?;
                 self.headroom(bytes)?;
             }
+            download.get_or_insert_with(|| job.stage(Stage::Downloading, file));
             let transfer = get(self.client, job, file, &file.url).await?;
             let status = transfer.0.status();
             if status == StatusCode::OK {
@@ -347,11 +352,7 @@ impl Downloader<'_> {
                     return Err(too_large(file));
                 }
                 job.throttle(n).await;
-                let claim = self
-                    .app
-                    .engine
-                    .history_write(&self.app.host.borrow(), n)
-                    .ok_or_else(space)?;
+                let claim = job.claim_write(self.app, n).ok_or_else(space)?;
                 if total >= next_check
                     && let Some(length) = length
                 {
@@ -431,9 +432,11 @@ impl Downloader<'_> {
                 {
                     Some(match staged.verified_rows {
                         Some(rows) => rows,
-                        None => self
-                            .part_size(&mut staged)
-                            .map_err(|err| self.control.invalid(&file, err))?,
+                        None => {
+                            let _scan = job.stage(Stage::Scanning, &file);
+                            self.part_size(&mut staged)
+                                .map_err(|err| self.control.invalid(&file, err))?
+                        }
                     })
                 } else {
                     None

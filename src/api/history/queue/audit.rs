@@ -346,7 +346,7 @@ async fn begin(
             "At least one required exchange file has not closed yet",
         ));
     }
-    if let Err(limit) = compare::capacity(local, 0, 0, q.resources.scratch) {
+    if let Err(limit) = compare::capacity(local, 0, 0, q.resources.scratch()) {
         let message = limit.to_string();
         if automatic {
             let finished = now_ms();

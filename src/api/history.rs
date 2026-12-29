@@ -8,12 +8,15 @@ pub(crate) use export::worker_main;
 pub(super) mod jobs;
 mod klines;
 mod public;
+mod ranges;
+pub(super) mod series;
+pub(super) use ranges::update_limits;
 pub(crate) mod queue;
 
 use super::{ApiError, App, Role};
 use crate::exchange::archives::Priority;
 use crate::{
-    exchange::archives::{self, Archive, Availability, Kind, MAX_DAYS, MAX_FILE, Plan, Request},
+    exchange::archives::{self, Archive, Availability, Kind, MAX_FILE, Plan, RangeLimits, Request},
     model::{Feed, now_ms},
 };
 use anyhow::Context;
@@ -37,21 +40,55 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) async fn sources(State(app): State<App>) -> Json<Value> {
-    Json(
-        json!({"server_ms":now_ms(), "sources":archives::sources(app.engine.exchanges()), "max_days":MAX_DAYS, "max_archive_bytes":MAX_FILE}),
-    )
+    source_catalog(&app, app.history.ranges.get())
 }
 
-fn plan(query: Result<Query<Request>, QueryRejection>) -> Result<Plan, ApiError> {
+fn source_catalog(app: &App, limits: RangeLimits) -> Json<Value> {
+    Json(json!({
+        "server_ms": now_ms(),
+        "sources": archives::sources_with_limits(app.engine.exchanges(), limits),
+        "max_days": limits.daily_files,
+        "max_archive_bytes": MAX_FILE,
+        "range_limits": limits,
+        "range_defaults": RangeLimits::default(),
+        "range_maxima": RangeLimits::MAX,
+        "server_export": true,
+    }))
+}
+
+fn admit(queue: &queue::Queue, request: Request) -> Result<Plan, ApiError> {
+    let plan = request
+        .plan_with_limits(now_ms(), queue.ranges.get())
+        .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
+    check_staging(&plan)?;
+    Ok(plan)
+}
+
+fn check_staging(plan: &Plan) -> Result<(), ApiError> {
+    // Avoid probing and downloading dozens of archives for a conversion
+    // that cannot fit. The downloader also counts dynamically discovered parts.
+    if plan.request.conversion == queue::Conversion::AfterDownload
+        && plan.archives.len() > export::MAX_STAGED_FILES
+    {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Download first supports up to 64 files including parts. Select sequential or parallel conversion.",
+        ));
+    }
+    Ok(())
+}
+
+fn plan(
+    queue: &queue::Queue,
+    query: Result<Query<Request>, QueryRejection>,
+) -> Result<Plan, ApiError> {
     let Query(request) = query.map_err(|_| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
             "Check exchange, market, symbol, feed, source, kline_interval, from_ms, to_ms and after_id",
         )
     })?;
-    request
-        .plan(now_ms())
-        .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))
+    admit(queue, request)
 }
 
 // A dedicated client keeps authorization and the venue's live connection
@@ -271,9 +308,12 @@ async fn inspect(
                 return Ok(());
             };
             if file.status != Availability::Available && !job.raw.resolve(file) {
+                job.checking(file);
                 probe(client, file, Some(job)).await?;
             }
-            check_archive(file)
+            check_archive(file)?;
+            job.checked(file);
+            Ok(())
         },
     );
     tokio::select! {
@@ -331,7 +371,7 @@ pub(super) async fn archives(
     Extension(revoked): Extension<CancellationToken>,
     query: Result<Query<Request>, QueryRejection>,
 ) -> Result<Json<ArchiveListing>, ApiError> {
-    let mut plan = plan(query)?;
+    let mut plan = plan(&app.history, query)?;
     if plan.request.source != Some(Kind::Archive) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -345,7 +385,8 @@ pub(super) async fn archives(
         )
     })?;
     plan.guard_okx(now_ms(), false)?;
-    listing(&app.history, &app.stop, &revoked, plan, LIST_TIMEOUT)
+    let budget = probe_budget(plan.archives.len());
+    listing(&app.history, &app.stop, &revoked, plan, budget)
         .await
         .map(Json)
 }
@@ -440,7 +481,7 @@ pub(super) async fn download(
             .body(Body::empty())
             .map_err(|err| anyhow::Error::from(err).into());
     }
-    let plan = plan(query)?;
+    let plan = plan(&app.history, query)?;
     if role == Role::Reader && plan.request.priority == Priority::High {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -596,6 +637,20 @@ async fn probe_batch(
     }
 }
 
+// Listings and exports need time to check long ranges without raising
+// per-host concurrency or changing the timeout for a single request.
+fn probe_budget(files: usize) -> Duration {
+    LIST_TIMEOUT + Duration::from_secs((files as u64).saturating_sub(31))
+}
+
+#[test]
+fn listing_and_export_budgets_scale_with_archive_count() {
+    assert_eq!(probe_budget(1), LIST_TIMEOUT);
+    assert_eq!(probe_budget(31), LIST_TIMEOUT);
+    assert_eq!(probe_budget(366), Duration::from_secs(365));
+    assert_eq!(probe_budget(744), Duration::from_secs(743));
+}
+
 async fn preflight(
     app: &App,
     revoked: &CancellationToken,
@@ -603,6 +658,8 @@ async fn preflight(
     plan: &mut Plan,
     slot: &queue::Permit,
 ) -> Result<(), ApiError> {
+    // Execution may have added adjacent OKX files after admission.
+    check_staging(plan)?;
     // Reject known holes before sending any bytes. Some providers do not
     // implement HEAD, so an unknown result must still allow a real GET.
     plan.archives.iter().try_for_each(check_archive)?;
@@ -612,9 +669,10 @@ async fn preflight(
             .first()
             .is_some_and(|a| !a.alternatives.is_empty())
     {
-        // Include host permits, redirects and fallback layouts. Time spent
+        // Include host permits and fallback layouts. Time spent
         // yielding the execution slot is not part of the active probe budget.
-        let mut remaining = LIST_TIMEOUT;
+        let _checks = slot.job.begin_checks(plan.archives.len());
+        let mut remaining = probe_budget(plan.archives.len());
         for chunk in plan.archives.chunks_mut(cooldown::PER_HOST) {
             let probes = inspect(&app.stop, revoked, client, chunk, Some(&slot.job));
             probe_batch(&app.stop, revoked, slot, &mut remaining, probes).await?;

@@ -3,19 +3,66 @@
 mod catalog;
 mod decode;
 use super::{archive_books, gate_files, kline, more_files, vision};
-use crate::model::{Feed, Market, exchange_key, normalize_symbol};
+use crate::model::{Feed, Market, candle_ms, exchange_key, normalize_symbol};
 use anyhow::{Context, Result, bail, ensure};
-pub(crate) use catalog::{Kind, MergeStrategy, merge_strategy, sources};
+pub(crate) use catalog::{Kind, MergeStrategy, merge_strategy, sources_with_limits};
 use catalog::{Offer, Period};
 use chrono::{DateTime, Datelike, Months, NaiveDate};
 pub(crate) use decode::Decoder;
 use serde::{Deserialize, Serialize};
 
-pub(crate) const MAX_DAYS: u64 = 31;
 pub(crate) const DAY: u64 = 86_400_000;
 const HOUR: u64 = 3_600_000;
 pub(crate) const MAX_FILE: u64 = 512 << 20;
 const START: u64 = 1_483_228_800_000;
+
+/// Admission limits count nominal exchange periods. Multipart files and
+/// neighboring OKX trade files are handled separately during execution.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RangeLimits {
+    pub daily_files: u64,
+    pub hourly_files: u64,
+    pub monthly_files: u64,
+    pub kline_days: u64,
+}
+
+impl Default for RangeLimits {
+    fn default() -> Self {
+        Self {
+            daily_files: 31,
+            hourly_files: 24,
+            monthly_files: 3,
+            kline_days: 31,
+        }
+    }
+}
+
+impl RangeLimits {
+    // An unaligned leap year can intersect 367 trading days or 13 months.
+    // Hourly books have a separate ceiling of 31 full days.
+    pub(crate) const MAX: Self = Self {
+        daily_files: 367,
+        hourly_files: 744,
+        monthly_files: 13,
+        kline_days: 366,
+    };
+
+    pub(crate) fn validate(self) -> Result<()> {
+        for (field, value, max) in [
+            ("daily_files", self.daily_files, Self::MAX.daily_files),
+            ("hourly_files", self.hourly_files, Self::MAX.hourly_files),
+            ("monthly_files", self.monthly_files, Self::MAX.monthly_files),
+            ("kline_days", self.kline_days, Self::MAX.kline_days),
+        ] {
+            ensure!(
+                (1..=max).contains(&value),
+                "{field} must be between 1 and {max}"
+            );
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -155,6 +202,13 @@ impl Plan {
     }
 }
 
+#[derive(PartialEq)]
+enum Planning {
+    Single,
+    SeriesPart,
+    Restore,
+}
+
 impl Request {
     // Only explicitly selected recent fills can use an open end. Keep the
     // 24-hour cap even while the exchange is handling the HTTP request.
@@ -166,16 +220,81 @@ impl Request {
     }
 
     pub(crate) fn plan(self, now: u64) -> Result<Plan> {
-        self.build_plan(now, true)
+        self.plan_with_limits(now, RangeLimits::default())
+    }
+
+    pub(crate) fn plan_with_limits(self, now: u64, limits: RangeLimits) -> Result<Plan> {
+        limits.validate()?;
+        self.build_plan(now, Planning::Single, limits)
+    }
+
+    /// Pin the full range once before iterating. Candle bounds refer to opens
+    /// and exclude the current bar even if it closes during a long export.
+    pub(crate) fn series_window(&self, now: u64) -> Result<std::ops::Range<u64>> {
+        ensure!(
+            self.source == Some(Kind::Archive) && self.feed != Feed::Kline
+                || self.source == Some(Kind::Samples) && self.feed == Feed::Kline,
+            "Select an archive or Kline samples for a History series"
+        );
+        ensure!(
+            self.conversion == Conversion::Sequential && self.after_id.is_none(),
+            "A History series requires sequential conversion without after_id"
+        );
+        let end = self.to_ms.context("Specify to_ms for a History series")?;
+        ensure!(
+            self.from_ms >= START
+                && self.from_ms < end
+                && end <= now
+                && i64::try_from(end)
+                    .ok()
+                    .and_then(DateTime::from_timestamp_millis)
+                    .is_some(),
+            "Use a past UTC interval with 2017-01-01 <= from_ms < to_ms <= now"
+        );
+        let window = self.from_ms..end;
+        if self.feed != Feed::Kline {
+            return Ok(window);
+        }
+        let step = candle_ms(self.kline_interval.as_deref().unwrap_or("1m"))?;
+        let aligned = kline::aligned(window, now, step);
+        ensure!(
+            !aligned.is_empty(),
+            "No completed candle opens in the selected interval"
+        );
+        Ok(aligned)
+    }
+
+    /// Plan just the next bounded job. The caller advances to the returned
+    /// exclusive end only after committing the part. Smaller recorder limits
+    /// remain effective, including limits lowered between parts.
+    pub(crate) fn series_part(&self, now: u64, limits: RangeLimits) -> Result<Plan> {
+        limits.validate()?;
+        let window = self.series_window(now)?;
+        let limits = RangeLimits {
+            daily_files: limits.daily_files.min(31),
+            hourly_files: limits.hourly_files.min(24),
+            monthly_files: 1,
+            kline_days: limits.kline_days.min(31),
+        };
+        let mut part = self.clone();
+        part.from_ms = window.start;
+        if part.feed == Feed::Kline {
+            // All supported intervals divide a UTC day. Cutting only after
+            // alignment avoids zero-bar parts for unaligned daily requests.
+            part.to_ms = Some(window.end.min(window.start + limits.kline_days * DAY));
+        }
+        part.build_plan(now, Planning::SeriesPart, limits)
     }
 
     // Recovery reads local metadata. Rolling retention limits and the age
     // of an open-ended trade query are checked again before any execution.
+    // Lowering admission limits must not invalidate a previously accepted job.
     pub(crate) fn restore_plan(self, now: u64) -> Result<Plan> {
-        self.build_plan(now, false)
+        self.build_plan(now, Planning::Restore, RangeLimits::MAX)
     }
 
-    fn build_plan(mut self, now: u64, check_retention: bool) -> Result<Plan> {
+    fn build_plan(mut self, now: u64, mode: Planning, limits: RangeLimits) -> Result<Plan> {
+        let check_retention = mode != Planning::Restore;
         self.exchange = exchange_key(&self.exchange);
         self.symbol = normalize_symbol(&self.symbol)?;
         ensure!(
@@ -196,7 +315,7 @@ impl Request {
             self.from_ms >= START && self.from_ms < end && end <= now,
             "Use a past UTC interval with 2017-01-01 <= from_ms < to_ms <= now"
         );
-        let option = catalog::options(&self.exchange, self.market)
+        let option = catalog::options(&self.exchange, self.market, limits)
             .into_iter()
             .find(|o| o.feed == self.feed && self.source.is_none_or(|kind| kind == o.source))
             .context("Unsupported historical source. Check /history/sources.")?;
@@ -216,8 +335,9 @@ impl Request {
                 "Unsupported kline_interval. Check /history/sources."
             );
             ensure!(
-                end - self.from_ms <= MAX_DAYS * DAY,
-                "Select up to {MAX_DAYS} days per Kline request"
+                end - self.from_ms <= limits.kline_days * DAY,
+                "Select up to {} days per Kline request",
+                limits.kline_days
             );
             if check_retention {
                 kline::validate_range(
@@ -300,6 +420,12 @@ impl Request {
         let mut archives = Vec::new();
         let mut cursor = self.from_ms;
         while cursor < end {
+            // The cursor is the next venue boundary computed by dates(),
+            // including UTC offsets and months of different lengths.
+            if mode == Planning::SeriesPart && archives.len() == option.max_files as usize {
+                self.to_ms = Some(cursor);
+                break;
+            }
             ensure!(
                 archives.len() < option.max_files as usize,
                 "Select at most {} archive periods",
@@ -471,6 +597,253 @@ mod tests {
             to_ms: Some(ms(to)),
             after_id: None,
         }
+    }
+
+    #[test]
+    fn range_limits_enforce_every_ceiling_before_planning() -> Result<()> {
+        let mut limits = serde_json::to_value(RangeLimits::MAX)?;
+        for name in ["daily_files", "monthly_files", "hourly_files", "kline_days"] {
+            let max = limits[name].as_u64().unwrap();
+            for value in [0, 1, max, max + 1, u64::MAX] {
+                limits[name] = value.into();
+                let candidate: RangeLimits = serde_json::from_value(limits.clone())?;
+                assert_eq!(candidate.validate().is_ok(), (1..=max).contains(&value));
+            }
+            limits[name] = max.into();
+        }
+        limits["unknown"] = 1.into();
+        assert!(serde_json::from_value::<RangeLimits>(limits).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn series_parts_cover_multi_year_and_leap_year_calendars_once() -> Result<()> {
+        for (venue, feed, year, periods, cap) in [
+            ("binance", Feed::Trades, 2017, 8 * 365 + 2, 31usize),
+            ("okx", Feed::Trades, 2024, 367, 31),
+            ("gate.io", Feed::OrderBook, 2024, 366 * 24, 24),
+        ] {
+            let mut q = range(
+                venue,
+                &format!("{year}-01-01T00:00:00Z"),
+                "2025-01-01T00:00:00Z",
+            );
+            q.source = Some(Kind::Archive);
+            q.feed = feed;
+            let end = q.window().end;
+            let now = end + 2 * DAY;
+            let mut count = 0;
+            let mut previous = None;
+            while q.from_ms < end {
+                let part = q.series_part(now, RangeLimits::MAX)?;
+                let slice = part.request.window();
+                assert_eq!(slice.start, q.from_ms);
+                assert!(slice.start < slice.end && slice.end <= end);
+                assert_eq!(part.archives.len(), cap.min(periods - count));
+                for file in &part.archives {
+                    if let Some(boundary) = previous {
+                        assert_eq!(file.start_ms, boundary);
+                    }
+                    previous = Some(file.end_ms);
+                    count += 1;
+                }
+                assert_eq!(slice.end, previous.unwrap().min(end));
+                assert_eq!(
+                    part.request.restore_plan(now)?.archives.len(),
+                    part.archives.len()
+                );
+                q.from_ms = slice.end;
+            }
+            assert_eq!(count, periods);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn series_parts_respect_local_boundaries_and_lower_limits() -> Result<()> {
+        let mut q = range("okx", "2024-02-28T15:45:00Z", "2024-03-01T16:15:00Z");
+        q.source = Some(Kind::Archive);
+        let now = q.window().end + 3 * DAY;
+        let limits = RangeLimits {
+            daily_files: 1,
+            ..RangeLimits::MAX
+        };
+        let first = q.series_part(now, limits)?;
+        assert_eq!(first.request.window(), q.from_ms..q.from_ms + 15 * 60_000);
+        q.from_ms = first.request.window().end;
+        let next = q.series_part(now, limits)?;
+        assert_eq!(next.archives[0].date, "2024-02-29");
+        assert_eq!(next.request.window(), q.from_ms..q.from_ms + DAY);
+
+        q = range("gate", "2024-01-31T08:00:00Z", "2024-03-01T00:00:00Z");
+        q.source = Some(Kind::Archive);
+        let jan = q.series_part(now, RangeLimits::MAX)?;
+        assert_eq!(jan.request.window().end, q.from_ms + 16 * HOUR);
+        q.from_ms = jan.request.window().end;
+        let feb = q.series_part(now, RangeLimits::MAX)?;
+        assert_eq!(feb.request.window(), q.from_ms..q.from_ms + 29 * DAY);
+        assert_eq!(feb.request.to_ms, q.to_ms);
+        Ok(())
+    }
+
+    #[test]
+    fn series_candles_are_closed_aligned_and_never_repeated() -> Result<()> {
+        for interval in ["1m", "1d"] {
+            let mut q = range(
+                "binance",
+                "2023-12-31T00:00:00.001Z",
+                "2025-01-01T00:00:00.001Z",
+            );
+            q.source = Some(Kind::Samples);
+            q.feed = Feed::Kline;
+            q.kline_interval = Some(interval.into());
+            let now = q.window().end;
+            let step = candle_ms(interval)?;
+            let window = q.series_window(now)?;
+            assert_eq!(window, q.from_ms - 1 + step..now - 1);
+            let mut cursor = window.start;
+            while cursor < window.end {
+                let days = if cursor == window.start { 1 } else { 31 };
+                let limits = RangeLimits {
+                    kline_days: if days == 1 { 1 } else { 366 },
+                    ..RangeLimits::MAX
+                };
+                let part = q.series_part(now, limits)?;
+                assert_eq!(
+                    part.request.window(),
+                    cursor..(cursor + days * DAY).min(window.end)
+                );
+                cursor = part.request.window().end;
+                q.from_ms = cursor;
+            }
+            assert_eq!(cursor, window.end);
+            assert!(q.series_part(now, RangeLimits::MAX).is_err());
+            // After the bar closes, a fresh request includes that last open.
+            assert_eq!(q.series_window(now + step)?, cursor..cursor + step);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn series_preserves_request_and_exchange_restrictions() {
+        let mut q = range("binance", "2024-01-01T00:00:00Z", "2025-01-01T00:00:00Z");
+        let now = q.window().end;
+        let rejected = |q: &Request| assert!(q.series_part(now, RangeLimits::MAX).is_err());
+        rejected(&q);
+        q.source = Some(Kind::Recent);
+        rejected(&q);
+        q.source = Some(Kind::Samples);
+        rejected(&q);
+        q.exchange = "hyperliquid".into();
+        q.feed = Feed::Kline;
+        rejected(&q);
+        q.exchange = "binance".into();
+        q.feed = Feed::Trades;
+        q.source = Some(Kind::Archive);
+        rejected(&Request {
+            to_ms: None,
+            ..q.clone()
+        });
+        rejected(&Request {
+            to_ms: Some(now + 1),
+            ..q.clone()
+        });
+        rejected(&Request {
+            from_ms: START - 1,
+            ..q.clone()
+        });
+        rejected(&Request {
+            after_id: Some(1),
+            ..q.clone()
+        });
+        rejected(&Request {
+            conversion: Conversion::Parallel,
+            ..q.clone()
+        });
+        q.to_ms = Some(u64::MAX);
+        assert!(q.series_window(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn nominal_period_limits_follow_venue_boundaries_even_in_a_leap_year() -> Result<()> {
+        let mut q = range("binance", "2024-01-01T00:00:00Z", "2025-01-01T00:00:00Z");
+        let now = q.window().end + 60 * DAY;
+        let mut limits = RangeLimits {
+            daily_files: 366,
+            ..RangeLimits::default()
+        };
+        assert!(q.clone().plan(now).is_err());
+        let calendar = q.clone().plan_with_limits(now, limits)?;
+        assert_eq!(calendar.archives.len(), 366);
+        assert_eq!(calendar.archives[59].date, "2024-02-29");
+        assert_eq!(calendar.archives.last().unwrap().end_ms, q.window().end);
+        // The same UTC request overlaps one extra UTC+8 trading day.
+        q.exchange = "okx".into();
+        assert!(q.clone().plan_with_limits(now, limits).is_err());
+        let accepted = q.clone().plan_with_limits(now, RangeLimits::MAX)?;
+        assert_eq!(accepted.archives.len(), 367);
+        assert_eq!(accepted.request.restore_plan(now)?.archives.len(), 367);
+        q.to_ms = Some(q.window().end + DAY);
+        assert!(q.restore_plan(now).is_err());
+
+        let mut gate = range("gate", "2024-01-15T00:00:00Z", "2025-01-15T00:00:00Z");
+        limits.monthly_files = 12;
+        assert!(gate.clone().plan_with_limits(now, limits).is_err());
+        assert_eq!(
+            gate.clone()
+                .plan_with_limits(now, RangeLimits::MAX)?
+                .archives
+                .len(),
+            13
+        );
+        gate.feed = Feed::OrderBook;
+        gate.to_ms = Some(gate.from_ms + 31 * DAY);
+        assert_eq!(
+            gate.clone()
+                .plan_with_limits(now, RangeLimits::MAX)?
+                .archives
+                .len(),
+            744
+        );
+        gate.to_ms = Some(gate.window().end + 1);
+        assert!(gate.plan_with_limits(now, RangeLimits::MAX).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn kline_limits_preserve_venue_retention_and_recent_trade_caps() -> Result<()> {
+        let mut q = range("binance", "2024-01-01T00:00:00Z", "2025-01-01T00:00:00Z");
+        let now = q.window().end + DAY;
+        q.feed = Feed::Kline;
+        assert!(q.clone().plan(now).is_err());
+        let accepted = q.clone().plan_with_limits(now, RangeLimits::MAX)?;
+        assert!(accepted.request.restore_plan(now).is_ok());
+        q.to_ms = Some(q.window().end + 1);
+        assert!(q.clone().plan_with_limits(now, RangeLimits::MAX).is_err());
+        q.to_ms = Some(now - DAY);
+        q.exchange = "hyperliquid".into();
+        assert!(q.clone().plan_with_limits(now, RangeLimits::MAX).is_err());
+        q.kline_interval = Some("1d".into());
+        assert!(q.plan_with_limits(now, RangeLimits::MAX).is_ok());
+
+        let mut short = range(
+            "binance",
+            "2024-01-01T00:00:00Z",
+            "2024-01-02T00:00:00.001Z",
+        );
+        let lowered = RangeLimits {
+            daily_files: 1,
+            kline_days: 1,
+            ..RangeLimits::default()
+        };
+        assert!(short.clone().plan(now).is_ok());
+        assert!(short.clone().plan_with_limits(now, lowered).is_err());
+        short.feed = Feed::Kline;
+        assert!(short.clone().plan_with_limits(now, lowered).is_err());
+        short.feed = Feed::Trades;
+        short.source = Some(Kind::Recent);
+        assert!(short.plan_with_limits(now, RangeLimits::MAX).is_err());
+        Ok(())
     }
 
     #[test]
