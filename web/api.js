@@ -87,9 +87,11 @@ const apiGuide = (() => {
       ["historyDownload", "GET", "Download history", "/history/download", "Keep the connection open and verify the file with gzip -t. Normalized NDJSON.gz includes the UTC start and excludes the end. Trades use trade_ms and observations use source_ms. Cached rows retain the original retrieval time in received_ms."],
       ["historyJobs", "GET", "Export queue", "/history/jobs", "When history_ready is false, jobs and downloads return HTTP 503. Wait for Retry-After before retrying. Follow activity for file dates during availability checks, downloads and conversion. The next waiting job has position 1. One export runs at a time. Up to 12 more can wait, including paused jobs. Check limits for pressure, pressure_age_ms, pending_removals, effective_download_bps, effective_cpu_percent and output_bps. When pressure is critical or the latest measurement is at least 3 seconds old, new input and conversion wait for recovery."],
       ["historyEnqueue", "POST", "Add to queue", "/history/jobs", "Save the id from HTTP 202 and poll Job status. If reused is true, updates and cancellation affect everyone sharing this export. Sequential archive jobs can reuse matching periods and resume from checkpoints after a restart."],
+      ["historyList", "GET", "Saved on server", "/history/series", "Find permanent exports on this recorder, including earlier runs and partial results. Compare ranges with the requested UTC bounds. Complete time coverage does not guarantee continuous trade IDs. Use next_after for the next page and key to list saved parts."],
       ["historySeries", "POST", "Save on server", "/history/series", "Save an archive or Kline range spanning years as sequential NDJSON.gz parts in the recorder’s data directory. Parts stay on disk after the temporary queue expires. Repeat the same range to resume. Poll server_export in Export queue for progress and the directory."],
       ["historySeriesCancel", "DELETE", "Cancel server export", "/history/series/{id}", "Stop the active server export. Completed parts stay on disk. Use server_export.id from Export queue, separate from the job_id of the current part."],
-      ["historyPart", "GET", "Saved part metadata", "/history/series/{key}/parts/{from_ms}", "Keep the key and UTC range from Save on server. Start at from_ms, then use the returned to_ms for the next part until you reach the export end. Only committed parts are available. Check rows, bytes, sha256, schema_version and missing_bars."],
+      ["historyParts", "GET", "List saved parts", "/history/series/{key}/parts", "Use a key from Saved on server to see published files in time order. For the next page, enter next_after_ms. A null cursor ends the list. The recorder checks receipts and file sizes locally. Downloads verify the compressed bytes."],
+      ["historyPart", "GET", "Saved part metadata", "/history/series/{key}/parts/{from_ms}", "Enter a key from Saved on server and a part’s from_ms from List saved parts. Check rows, bytes, sha256, schema_version and missing_bars."],
       ["historyPartDownload", "GET", "Download saved part", "/history/series/{key}/parts/{from_ms}/download", "Download a saved NDJSON.gz part without requesting exchange data again. Compare SHA-256 with Saved part metadata. Decode every gzip member. Use Data schemas → History for this feed and keep the exchange, pair, market and interval from the export."],
       ["historyJob", "GET", "Job status", "/history/jobs/{job_id}", "Inspect coverage for recent and sampled data. For Kline, compare effective_to_ms with the requested end and check missing_bars. downloaded_bytes tracks network input and cached_bytes tracks archive cache reads. reused_periods and reused_bytes track normalized output copied from ready exports. Both downloaded and converted include reused_files."],
       ["historyResult", "GET", "Download result", "/history/jobs/{job_id}/download", "Download a ready file promptly. The queue retains up to 16 finished jobs for 30 minutes, so a file can disappear before expires_ms. Use gzip -dc to read every member. Retry an interrupted transfer in full."],
@@ -242,7 +244,9 @@ const apiGuide = (() => {
       historyLimitFields(spec, revision);
     } else if (key === "historyArchives" || key === "historyDownload" || key === "historyEnqueue" || key === "historySeries") {
       historyFields(spec, revision);
-    } else if (path.includes("{job_id}") || path.includes("{key}") || key === "historySeriesCancel") {
+    } else if (key === "historyList" || path.includes("{key}")) {
+      savedFields(spec, revision);
+    } else if (path.includes("{job_id}") || key === "historySeriesCancel") {
       jobFields(spec, revision);
     } else if (key === "archiveCheckStart") {
       archiveCheckStreams(spec, revision);
@@ -308,6 +312,59 @@ const apiGuide = (() => {
     }
   }
 
+  async function savedFields({method, path}, revision) {
+    const key = path.includes("{key}") && control(inputs, "Server export key", "series-key", "text");
+    const start = path.includes("{from_ms}") && control(inputs, "Part start (UTC ms)", "series-from", "text");
+    const page = !start && pair();
+    const limit = page && control(page, "Page size", "series-limit", "number");
+    const after = page && control(page, key ? "After start (UTC ms)" : "After key", "series-after", "text");
+    const validKey = id => /^[A-Za-z0-9_-]{1,180}-v[12]$/.test(id);
+    const validMs = value => /^\d+$/.test(value) && Number.isSafeInteger(Number(value));
+    let edited = false;
+    function build() {
+      const id = key && key.value.trim();
+      if (key && !validKey(id)) return setRequest(null, "Enter a key from Saved on server.");
+      const route = key ? path.replace("{key}", id) : path;
+      if (start) {
+        const ms = start.value.trim();
+        if (!validMs(ms) || Number(ms) < 1483228800000) return setRequest(null, "Enter from_ms from List saved parts.");
+        const filename = path.endsWith("/download") ? id + "-" + ms + ".ndjson.gz" : undefined;
+        return setRequest({method, path: route.replace("{from_ms}", ms), filename});
+      }
+      if (!limit.checkValidity()) return setRequest(null, "Use a page size from 1 to 100.");
+      const params = new URLSearchParams({limit: limit.valueAsNumber});
+      const cursor = after.value.trim();
+      if (cursor) {
+        if (!(key ? validMs(cursor) : validKey(cursor))) {
+          return setRequest(null, key ? "Enter next_after_ms from List saved parts." : "Enter next_after from Saved on server.");
+        }
+        params.set(key ? "after_ms" : "after", cursor);
+      }
+      setRequest({method, path: route + "?" + params});
+    }
+    if (start) {
+      start.inputMode = "numeric";
+      start.oninput = () => { edited = true; build(); };
+    } else {
+      Object.assign(limit, {min: 1, max: 100, step: 1, required: true, value: 50, oninput: build});
+      if (key) after.inputMode = "numeric";
+      after.oninput = build;
+    }
+    if (!key) return build();
+    key.oninput = () => { edited = true; build(); };
+    setRequest(null, "Looking up saved exports…");
+    try {
+      const {series} = await request("/history/series?limit=1");
+      if (revision !== generation || edited) return;
+      if (!series.length) return setRequest(null, "No saved exports found. Enter a key or save a range in History.");
+      key.value = series[0].key;
+      if (start) start.value = series[0].ranges[0]?.from_ms ?? "";
+      build();
+    } catch (e) {
+      if (revision === generation && !edited) setRequest(null, e.message + " Enter a saved key manually.");
+    }
+  }
+
   async function jobFields({method, path}, revision) {
     setRequest(null, "Loading exports…");
     const refresh = button("Refresh jobs", () => select(operation), "link");
@@ -315,25 +372,6 @@ const apiGuide = (() => {
     try {
       const {jobs, server_export: series} = await request("/history/jobs");
       if (revision !== generation) return;
-      if (path.includes("{key}")) {
-        const key = control(inputs, "Server export key", "series-key", "text");
-        const start = control(inputs, "Part start (UTC ms)", "series-from", "text");
-        start.inputMode = "numeric";
-        key.value = series?.key ?? "";
-        start.value = series?.from_ms ?? "";
-        const build = () => {
-          const id = key.value.trim();
-          const ms = start.value.trim();
-          if (!/^[A-Za-z0-9_-]{1,180}-v[12]$/.test(id) || !/^[0-9]{13}$/.test(ms)) {
-            return setRequest(null, "Enter server_export.key and the part’s from_ms. You can reuse saved values after a restart.");
-          }
-          const filename = path.endsWith("/download") ? id + "-" + ms + ".ndjson.gz" : undefined;
-          setRequest({method, path: path.replace("{key}", id).replace("{from_ms}", ms), filename},
-            id === series?.key && Number(ms) >= series.next_ms ? "This part has not been published yet." : "");
-        };
-        key.oninput = start.oninput = build;
-        return build();
-      }
       if (path === "/history/series/{id}") {
         if (series?.state !== "running") return setRequest(null, "No server export is running. Refresh to check again.");
         return setRequest({method, path: historyGuide.seriesPath(series)},

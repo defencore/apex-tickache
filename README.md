@@ -273,8 +273,10 @@ tickache_api --output SOLUSDT.ndjson.gz "$API/subscriptions/$ID/download" &&
 | `POST /history/resources` | Set shared [storage, bandwidth and CPU budgets](#history-resource-limits) for History (admin) |
 | `GET /history/archives` | Check archive availability and get public links to the original files |
 | `GET /history/download` | Export [historical data](#download-historical-data) by exchange time as NDJSON.gz |
+| `GET /history/series` | [List saved server exports](#find-saved-history) with actual UTC coverage, counts and compressed sizes |
 | `POST /history/series` | [Save a multi-year export on the server](#save-history-on-the-server) in consecutive parts (admin) |
 | `DELETE /history/series/{id}` | Cancel remaining work and keep saved parts (admin) |
+| `GET /history/series/{key}/parts` | [List published files](#find-saved-history) for one key, including parts on either side of a gap |
 | `GET /history/series/{key}/parts/{from_ms}` | [Read one saved part's time bounds, schema version, counts and SHA-256](#read-saved-history-parts) |
 | `GET /history/series/{key}/parts/{from_ms}/download` | Download that part as normalized NDJSON.gz |
 | `GET /history/jobs` | Inspect the [export queue](#queue-historical-exports), progress and resource limits |
@@ -427,7 +429,7 @@ The recorder saves the first expected UTC opening in `.kline-start` before the f
 
 ### Download historical data
 
-Open **History** and choose an exchange, market, pair, data type, source and UTC interval. Type a delisted pair directly if it is missing from the suggestions. The choices come from the connected server. Each source explains its limits. Both reader and administrator tokens work for direct downloads. Public exports run independently of the rolling cache. They do not start subscriptions or feed historical rows into live latency statistics. Administrators can [save years of history on the server](#save-history-on-the-server) or [queue one temporary download](#queue-historical-exports) and collect it later.
+Open **History** to see [Saved on server](#find-saved-history), including permanent exports from earlier sessions. For a new request, choose an exchange, market, pair, data type, source and UTC interval. Type a delisted pair directly if it is missing from the suggestions. The choices come from the connected server. Each source explains its limits. Both reader and administrator tokens work for direct downloads. Public exports run independently of the rolling cache. They do not start subscriptions or feed historical rows into live latency statistics. Administrators can [save years of history on the server](#save-history-on-the-server) or [queue one temporary download](#queue-historical-exports) and collect it later.
 
 ![Exchange exports filter records by exchange time and use the export queue. Recorder downloads include overlapping closed windows without converting them again. Both produce NDJSON.gz.](docs/history-flow.drawio.png)
 
@@ -494,7 +496,8 @@ In **History**, choose **Exchange archive** or **Exchange candles**, enter the e
 | --- | --- | --- |
 | **Download NDJSON.gz** | `GET /history/download` | One bounded HTTP response to the client |
 | **Add to queue** | `POST /history/jobs` | One temporary result under `history/`, available by job ID until expiry or eviction |
-| **Save on server** | `POST /history/series` | Consecutive parts under `exports/`, accessible [by key and start time](#read-saved-history-parts) without automatic expiry |
+| **Save on server** | `GET /history/series` | [List saved server exports](#find-saved-history) with actual UTC coverage, counts and compressed sizes |
+| `POST /history/series` | Consecutive parts under `exports/`, accessible [by key and start time](#read-saved-history-parts) without automatic expiry |
 
 **Example with 724 daily archives.** For Binance USD-M Futures SOLUSDT trades, select **Exchange archive** from 2025-01-01 00:00 UTC through 2026-12-26 00:00 UTC exclusive. With a 367-period limit, **Check availability** automatically checks the dates in batches. This only probes the exchange. Choose **Save on server** to export the entire range in one submission. You can skip the availability check. **Add to queue** and **Download NDJSON.gz** each accept one bounded request.
 
@@ -525,9 +528,37 @@ Under `server_export`, `reused_parts`, `reused_rows` and `reused_bytes` show how
 
 **Plan for permanent disk use.** The returned `directory` is relative to `TICKACHE_DATA_DIR`. Each committed part contains `data.ndjson.gz` and `part.json` under `exports/<key>/<from_ms>/`. Ignore temporary `.writing-*` directories. Only temporary inputs and the input cache use the History scratch budget in this mode. Output stays outside both the scratch budget and rolling live cache, including while it is written. Keep exports on the data filesystem. Writes preserve the larger of 2 GiB or the live reserve plus 64 MiB. Cancellation keeps committed parts. Remove unneeded series on the recorder while the service is stopped.
 
+#### Find saved History
+
+Open **History → Saved on server** to see what the connected recorder already stores. The list survives restarts and includes partial exports. **View files** lists published parts, checksums and download actions. **Use range** fills the form with the original request without starting an export. The form counts overlapping time intervals only once. For example, if 359 days of a 724-day selection are saved, it shows 365 days outside the saved ranges. Whole UTC dates in the table include the last saved day. The form and API use an exclusive upper bound. Date coverage does not guarantee consecutive trade IDs or a candle for every interval.
+
+**Export queue** shows temporary jobs and current progress. **Check availability** queries the exchange. An empty queue or an empty archive cache can coexist with years of saved data.
+
+Reader and administrator tokens can use **API → History → Saved on server** and **List saved parts**. Check `server_export_inventory` in `GET /history/sources` when connecting to an older recorder. These lists read local receipts and file lengths without downloading data or recalculating file hashes.
+
+- Compare the requested `[from_ms, to_ms)` with `ranges`, the merged intervals actually stored in exchange time. A gap between two intervals is missing from this export. `complete` requires coverage of the whole selection with no invalid parts. Check trade IDs or `missing_bars` separately for gaps in the underlying data.
+- `parts`, `rows` and `bytes` count valid published files, their records and their logical compressed size. The same file can appear in more than one export via hard links. Adding these totals can double-count records and disk use.
+- Inspect `invalid_parts` and `skipped_series` for excluded files or directories. Unfinished writes stay out of the list. Verify the SHA-256 of each downloaded file before importing it.
+
+This Bash example uses the [reader helper](#read-only-access) and `jq` to list saved data and inspect the first page of files for one export. Both endpoints default to 50 entries and accept `limit` from 1 to 100.
+
+```bash
+page=$(tickache_read "$API/history/series?limit=50")
+jq '.series[] | {key, exchange, market, symbol, feed, kline_interval,
+                 ranges, parts, rows, bytes, complete, invalid_parts}' <<<"$page"
+if key=$(jq -er 'first(.series[] | select(.parts > 0) | .key)' <<<"$page"); then
+  tickache_read "$API/history/series/$key/parts?limit=50" |
+    jq '{parts, next_after_ms, invalid_parts}'
+fi
+```
+
+For the next page, pass `next_after` as `after` when listing series or `next_after_ms` as `after_ms` when listing files. Stop when the relevant cursor is null. The file cursor is an **exclusive start time**. Passing the last file’s end can skip the following file.
+
 #### Read saved History parts
 
-In **API → History**, choose **Saved part metadata** or **Download saved part** with a reader or administrator token. The form fills in the latest key and first part start when available. Keep the stable `key` and effective bounds with your import checkpoint. Enter those values manually after a restart. The API serves existing files without fetching data from the exchange.
+In **API → History**, choose **Saved part metadata** or **Download saved part** with a reader or administrator token. The form suggests the first key and part start when available. You can paste another `key` from **Saved on server** and `from_ms` from **List saved parts**. The API serves existing files without fetching data from the exchange.
+
+For an incomplete export, use the listed file starts to read across gaps. For a complete export, walk its consecutive parts as follows.
 
 1. Start at the returned `from_ms`. Fetch `GET /history/series/{key}/parts/{from_ms}` for the JSON receipt. Confirm the expected `schema_version`, `from_ms` and increasing `to_ms` within the requested range.
 2. Append `/download` for the gzip body. Compare `Content-Length`, `X-History-Rows`, `X-History-Schema-Version` and `X-History-SHA256` with `bytes`, `rows`, `schema_version` and `sha256`. The digest covers the compressed bytes. The metadata request alone does not hash the file.
@@ -1508,6 +1539,7 @@ cargo test --locked
 node --check web/app.js
 node --check web/api.js
 node --check web/history.js
+node --check web/saved.js
 node --check web/schemas.js
 python3 tests/check_diagrams.py
 python3 -B -m unittest discover -s tests -p 'test_soak.py'

@@ -121,7 +121,7 @@ impl Catalog {
                     if !entry.file_type().map_err(anyhow::Error::from)?.is_dir() {
                         return Err(conflict(start));
                     }
-                    let (receipt, _) = storage::load(&entry.path(), start, range.end, version)
+                    let receipt = storage::metadata(&entry.path(), start, range.end, version)
                         .map_err(|_| conflict(start))?;
                     let end = receipt.to_ms;
                     if end <= requested.start || (!clip && end > requested.end) {

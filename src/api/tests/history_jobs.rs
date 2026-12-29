@@ -327,34 +327,187 @@ async fn multi_year_server_export_is_bounded_and_can_be_cancelled_before_downloa
     client.close().await;
 }
 
-#[tokio::test]
-async fn saved_series_part_reads_legacy_receipts_and_checks_integrity_without_a_run() {
+// A single captured row is enough for a committed part. Test boundaries
+// come from the recording, including the original candle open and close.
+fn save_inventory_row(
+    series: &FsPath,
+    from: u64,
+    to: u64,
+    row: &impl serde::Serialize,
+    version: u8,
+) -> u64 {
     use flate2::{Compression, write::GzEncoder};
     use sha2::{Digest, Sha256};
     use std::io::Write;
+
+    let part = series.join(from.to_string());
+    fs::create_dir_all(&part).unwrap();
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+    serde_json::to_writer(&mut gzip, row).unwrap();
+    gzip.write_all(b"\n").unwrap();
+    let data = gzip.finish().unwrap();
+    let receipt = json!({"from_ms":from,"to_ms":to,"rows":1,"bytes":data.len(),
+        "missing_bars":0,"schema_version":version,"sha256":format!("{:x}",Sha256::digest(&data))});
+    fs::write(part.join("part.json"), receipt.to_string()).unwrap();
+    fs::write(part.join("data.ndjson.gz"), &data).unwrap();
+    data.len() as u64
+}
+
+#[tokio::test]
+async fn saved_series_inventory_pages_committed_ranges_and_keeps_gaps_visible() {
+    const LIST: &str = "/history/series";
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("exports");
+    let trades = exchange::recorded_trades();
+    let at = |i: usize| trades[i].trade_ms;
+    let key = format!(
+        "binance-futures-SOLUSDT-trades-archive-{}-{}-v1",
+        at(2),
+        at(7)
+    );
+    let saved = root.join(&key);
+    let mut bytes = 0;
+    // Publish out of order. The second and third valid parts are separated
+    // by two damaged commits. Neither can contribute to the saved totals.
+    for i in [6, 4, 3, 5, 2] {
+        let size = save_inventory_row(&saved, at(i), at(i + 1), &trades[i], 1);
+        let folder = saved.join(at(i).to_string());
+        match i {
+            4 => fs::write(folder.join("part.json"), b"{").unwrap(),
+            5 => fs::write(folder.join("data.ndjson.gz"), b"").unwrap(),
+            _ => bytes += size,
+        }
+    }
+    fs::create_dir(saved.join(".writing-incomplete")).unwrap();
+    let examples: Value =
+        serde_json::from_str(include_str!("../../../web/history-schemas.json")).unwrap();
+    let example = &examples["binance.futures.kline.samples"]["example"];
+    let candle: Value = serde_json::from_str(example["row"].as_str().unwrap()).unwrap();
+    let open = candle["open_ms"].as_u64().unwrap();
+    let close = candle["close_ms"].as_u64().unwrap() + 1;
+    let day = 86_400_000;
+    let start = open - open % day;
+    let date = crate::download::utc_day(start, start + day).unwrap();
+    let candles = format!("{date}-binance-futures-SOLUSDT-kline-1m-samples-v2");
+    save_inventory_row(&root.join(&candles), open, close, &candle, 2);
+
+    let mut client = Client::open(dir.path()).await;
+    let parts = format!("{LIST}/{key}/parts");
+    let all = client.get(LIST).await;
+    assert_eq!(all["series"].as_array().unwrap().len(), 2);
+    assert_eq!(all["skipped_series"], 0);
+    assert!(all["next_after"].is_null());
+    client.token = client.issue("/reader-token").await;
+    let first = client.get("/history/series?limit=1").await;
+    assert_eq!(first["next_after"], candles);
+    assert_eq!(first["series"], json!([all["series"][0]]));
+    let bars = &first["series"][0];
+    assert_eq!(bars["key"], candles);
+    assert_eq!(bars["source"], "samples");
+    assert_eq!(bars["feed"], "kline");
+    assert_eq!(bars["kline_interval"], "1m");
+    assert_eq!(bars["schema_version"], 2);
+    assert_eq!(bars["from_ms"], start);
+    assert_eq!(bars["to_ms"], start + day);
+    assert_eq!(bars["complete"], false);
+    assert_eq!(bars["ranges"], json!([{"from_ms":open,"to_ms":close}]));
+    let second = client.get(&format!("{LIST}?limit=1&after={candles}")).await;
+    assert!(second["next_after"].is_null());
+    assert_eq!(second["series"], json!([all["series"][1]]));
+    let entry = &second["series"][0];
+    assert_eq!(entry["key"], key);
+    assert_eq!(entry["exchange"], "binance");
+    assert_eq!(entry["market"], "futures");
+    assert_eq!(entry["symbol"], "SOLUSDT");
+    assert_eq!(entry["feed"], "trades");
+    assert_eq!(entry["source"], "archive");
+    assert!(entry["kline_interval"].is_null());
+    assert_eq!(entry["from_ms"], at(2));
+    assert_eq!(entry["to_ms"], at(7));
+    assert_eq!(entry["complete"], false);
+    assert_eq!(entry["invalid_parts"], 2);
+    assert_eq!(entry["parts"], 3);
+    assert_eq!(entry["rows"], 3);
+    assert_eq!(entry["bytes"], bytes);
+    assert_eq!(
+        entry["ranges"],
+        json!([
+            {"from_ms":at(2),"to_ms":at(4)}, {"from_ms":at(6),"to_ms":at(7)}
+        ])
+    );
+    let page = client.get(&format!("{parts}?limit=2")).await;
+    assert_eq!(page["key"], key);
+    assert_eq!(page["invalid_parts"], 2);
+    assert_eq!(page["parts"].as_array().unwrap().len(), 2);
+    assert_eq!(page["parts"][0]["from_ms"], at(2));
+    assert_eq!(page["parts"][1]["from_ms"], at(3));
+    assert_eq!(page["next_after_ms"], at(3));
+    let tail = client
+        .get(&format!("{parts}?limit=2&after_ms={}", at(3)))
+        .await;
+    assert!(tail["next_after_ms"].is_null());
+    let receipt = client.get(&format!("{parts}/{}", at(6))).await;
+    assert_eq!(tail["parts"], json!([receipt]));
+    assert!(client.get(JOBS).await["server_export"].is_null());
+    client.close().await;
+}
+
+#[tokio::test]
+async fn empty_inventory_requires_auth_and_validates_keys_and_cursors_before_lookup() {
+    let dir = tempdir().unwrap();
+    let mut client = Client::open(dir.path()).await;
+    let list = "/history/series";
+    let parts = format!(
+        "{list}/binance-futures-SOLUSDT-trades-archive-{MIDNIGHT}-{}-v1/parts",
+        MIDNIGHT + 1
+    );
+    for route in [list, parts.as_str()] {
+        let req = HttpRequest::get(format!("/api/v1{route}"))
+            .body(Body::empty())
+            .unwrap();
+        client.send(req, 401).await;
+        for limit in [0, 101] {
+            client
+                .call(Method::GET, &format!("{route}?limit={limit}"), None, 400)
+                .await;
+        }
+    }
+    client.token = client.issue("/reader-token").await;
+    client.call(Method::POST, list, None, 403).await;
+    client
+        .call(Method::GET, "/history/series/bad.name-v1/parts", None, 400)
+        .await;
+    client
+        .call(Method::GET, "/history/series?after=bad.name-v1", None, 400)
+        .await;
+    client.call(Method::GET, &parts, None, 404).await;
+    let empty = client.get(list).await;
+    assert_eq!(empty["series"], json!([]));
+    assert!(empty["next_after"].is_null());
+    assert_eq!(empty["skipped_series"], 0);
+    assert!(!dir.path().join("exports").exists());
+    client.close().await;
+}
+
+#[tokio::test]
+async fn saved_series_part_reads_legacy_receipts_and_checks_integrity_without_a_run() {
+    use sha2::{Digest, Sha256};
 
     let dir = tempdir().unwrap();
     let row = &exchange::recorded_trades()[0];
     let start = row.trade_ms;
     let end = start + 1;
     let key = format!("binance-futures-SOLUSDT-trades-archive-{start}-{end}-v1");
-    let folder = dir
-        .path()
-        .join("exports")
-        .join(&key)
-        .join(start.to_string());
-    fs::create_dir_all(&folder).unwrap();
-    let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
-    serde_json::to_writer(&mut gzip, row).unwrap();
-    gzip.write_all(b"\n").unwrap();
-    let mut data = gzip.finish().unwrap();
+    let series = dir.path().join("exports").join(&key);
+    save_inventory_row(&series, start, end, row, 1);
+    let folder = series.join(start.to_string());
+    let manifest = folder.join("part.json");
+    let body = folder.join("data.ndjson.gz");
+    let mut data = fs::read(&body).unwrap();
     let sha = format!("{:x}", Sha256::digest(&data));
     let mut receipt = json!({"from_ms":start,"to_ms":end,"rows":1,"bytes":data.len(),
                              "missing_bars":0,"sha256":sha});
-    let manifest = folder.join("part.json");
-    let body = folder.join("data.ndjson.gz");
     fs::write(&manifest, receipt.to_string()).unwrap();
-    fs::write(&body, &data).unwrap();
     let mut client = Client::open(dir.path()).await;
     let path = format!("/history/series/{key}/parts/{start}");
     let download = format!("{path}/download");
@@ -368,6 +521,11 @@ async fn saved_series_part_reads_legacy_receipts_and_checks_integrity_without_a_
     client.token = client.issue("/reader-token").await;
     assert!(client.get(JOBS).await["server_export"].is_null());
     receipt["schema_version"] = 1.into();
+    let listed = client.get("/history/series").await;
+    assert_eq!(listed["series"][0]["complete"], true);
+    assert_eq!(listed["series"][0]["schema_version"], 1);
+    let parts = client.get(&format!("/history/series/{key}/parts")).await;
+    assert_eq!(parts["parts"], json!([receipt]));
     assert_eq!(client.get(&path).await, receipt);
     let response = client.call(Method::GET, &download, None, 200).await;
     assert_eq!(response.headers()["x-history-rows"], "1");
@@ -400,10 +558,22 @@ async fn saved_series_part_reads_legacy_receipts_and_checks_integrity_without_a_
     #[cfg(unix)]
     {
         let root = dir.path().join("exports");
-        std::os::unix::fs::symlink(root.join(&key), root.join("link-v1")).unwrap();
+        let alias = key.replace("SOLUSDT", "BTCUSDT");
+        std::os::unix::fs::symlink(root.join(&key), root.join(&alias)).unwrap();
         client
-            .call(Method::GET, &path.replace(&key, "link-v1"), None, 409)
+            .call(Method::GET, &path.replace(&key, &alias), None, 409)
             .await;
+        client
+            .call(
+                Method::GET,
+                &format!("/history/series/{alias}/parts"),
+                None,
+                409,
+            )
+            .await;
+        let safe = client.get("/history/series").await;
+        assert_eq!(safe["skipped_series"], 1);
+        assert_eq!(safe["series"], listed["series"]);
     }
     data[0] ^= 1;
     fs::write(&body, &data).unwrap();

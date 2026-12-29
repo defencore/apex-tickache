@@ -232,6 +232,26 @@ pre { font: 13px/1.6 var(--mono); padding: 14px; background: var(--bg); overflow
 #history .toolbar, #history-results .between, #history-results .row { flex-wrap: wrap; }
 #history .toolbar .row { flex-wrap: wrap; gap: 4px 18px; }
 #history-search { padding: 18px 20px; }
+#saved-history { margin-bottom: 16px; }
+#saved-history .row, #saved-history .between { flex-wrap: wrap; gap: 4px 14px; }
+#saved-history .saved-heading { padding: 12px 18px; }
+#saved-title { font-size: 16px; }
+#saved-list > .scroll { max-height: 350px; overflow: auto; }
+#saved-list th { position: sticky; top: 0; }
+#saved-list td, #saved-list th { padding-block: 10px; }
+#saved-list details { max-width: 34em; margin: 3px 0; font-size: 13px; }
+#saved-list summary { color: var(--accent); }
+#saved-list code { white-space: normal; overflow-wrap: anywhere; font-size: 12px; }
+#saved-message:not(:empty) { margin: 0 18px 12px; font-size: 13px; }
+#saved-pages:not(:empty) { padding: 8px 18px; justify-content: flex-end; border-top: 1px solid var(--line); }
+#saved-coverage { margin-top: 14px; padding: 9px 12px; color: var(--ink); background: #f0f5fb; border-radius: 4px; }
+#saved-coverage strong { color: var(--accent); }
+@media (max-width: 740px) {
+  #saved-list td { padding-block: 3px; }
+  #saved-list td > div { min-width: 0; }
+  #saved-list td::before { flex-shrink: 0; }
+  #saved-list .responsive tr { border-top: 1px solid var(--line); }
+}
 #history-fields, .history-dates, #history-options, #history-server-option {
   display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; align-items: end;
   margin: 0; padding: 0; border: none; min-width: 0;

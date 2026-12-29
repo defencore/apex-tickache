@@ -3,7 +3,9 @@
 import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
-import {mkdtemp, readFile, rm, writeFile} from "node:fs/promises";
+import {mkdir, mkdtemp, readFile, rm, writeFile} from "node:fs/promises";
+import {createHash} from "node:crypto";
+import {gzipSync} from "node:zlib";
 import {tmpdir} from "node:os";
 import {join, resolve} from "node:path";
 import {setTimeout as sleep} from "node:timers/promises";
@@ -111,6 +113,21 @@ try {
   const config = {exchange: "binance", market: "futures", symbol: "SOLUSDT",
     feed: "agg_trades", interval_minutes: 15, retention_hours: 48};
   const candles = {...config, feed: "kline", kline_interval: "1m", interval_minutes: 1440};
+  // Use a public capture to exercise discovery independently of the job queue.
+  const schemas = JSON.parse(await readFile(new URL("../web/history-schemas.json", import.meta.url), "utf8"));
+  const capture = schemas["binance.futures.trades.archive"].example;
+  const trade = JSON.parse(capture.row);
+  const savedStart = trade.trade_ms;
+  const savedKey = ["binance", "futures", capture.symbol, "trades", "archive", savedStart, savedStart + 1, "v1"].join("-");
+  const folder = join(root, "exports", savedKey, String(savedStart));
+  await mkdir(folder, {recursive: true});
+  const payload = gzipSync(JSON.stringify(trade) + "\n");
+  const digest = createHash("sha256").update(payload).digest("hex");
+  await writeFile(join(folder, "data.ndjson.gz"), payload);
+  await writeFile(join(folder, "part.json"), JSON.stringify({
+    from_ms: savedStart, to_ms: savedStart + 1, rows: 1, bytes: payload.length,
+    missing_bars: 0, sha256: digest, schema_version: 1,
+  }));
   await writeFile(join(root, "subscriptions.json"), JSON.stringify([
     {config, enabled: false}, {config: candles, enabled: false},
   ]));
@@ -548,6 +565,27 @@ try {
   await wait("#history-refresh:enabled");
   await wait("#history-resources:enabled");
   await wait("#history-updated:not(:empty)");
+  await wait("#saved-list .use-period:enabled");
+  assert(await run(({symbol, start}) => {
+    const {el, fill} = controls;
+    const saved = el("saved-list");
+    if (!saved.textContent.includes(symbol) || !saved.textContent.includes("1 file")) return false;
+    saved.querySelector(".use-period").click();
+    const dates = el("history-from").valueAsNumber === start && el("history-to").valueAsNumber === start + 1;
+    const full = el("saved-coverage").textContent.includes("Entire selection saved");
+    fill("history-to", new Date(start + 2).toISOString().slice(0, 23));
+    const partial = el("saved-coverage").textContent.includes("1 ms not saved");
+    saved.querySelector("button:not(.use-period)").click();
+    return dates && full && partial && el("history-market").value === "futures" && el("history-symbol").value === symbol;
+  }, {symbol: capture.symbol, start: savedStart}), "Select saved dates and compare partial coverage without an exchange request");
+  await wait("#saved-list .download");
+  assert(await run(sha => {
+    const {el} = controls;
+    const valid = el("saved-list").textContent.includes(sha) && el("saved-pages").textContent.includes("Page 1");
+    el("saved-back").click();
+    return valid;
+  }, digest), "A published file must show its stored SHA-256 and download action");
+  await wait("#saved-list .use-period:enabled");
   assert(await run(async () => {
     const {el} = controls;
     const updated = el("history-updated").textContent;

@@ -251,8 +251,12 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
         .allow_private_network(true)
         .max_age(Duration::from_secs(300));
     let history_jobs = Router::new()
-        .route("/history/series", post(history::series::submit))
+        .route(
+            "/history/series",
+            get(history::series::list).post(history::series::submit),
+        )
         .route("/history/series/{id}", delete(history::series::cancel))
+        .route("/history/series/{key}/parts", get(history::series::parts))
         .route(
             "/history/series/{key}/parts/{from_ms}",
             get(history::series::receipt),
@@ -352,6 +356,10 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
         .route(
             "/api.js",
             asset!("web/api.js", "text/javascript; charset=utf-8"),
+        )
+        .route(
+            "/saved.js",
+            asset!("web/saved.js", "text/javascript; charset=utf-8"),
         )
         .route(
             "/history.js",

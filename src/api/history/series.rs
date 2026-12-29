@@ -1,6 +1,7 @@
 //! A long export uses one transient queue slot at a time. Completed parts
 //! live outside the scratch queue. Their receipts are the resume cursor.
 mod clip;
+mod inventory;
 mod reuse;
 mod storage;
 
@@ -9,17 +10,29 @@ use crate::model::{Feed, now_ms};
 use anyhow::Context;
 use axum::{
     Extension, Json,
-    extract::{Path, State, rejection::JsonRejection},
+    extract::{Path, Query, State, rejection::JsonRejection},
     http::StatusCode,
     response::Response,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Default)]
-pub(super) struct Series(Mutex<Option<Arc<Run>>>);
+pub(super) struct Series {
+    current: Mutex<Option<Arc<Run>>>,
+    scans: Arc<Semaphore>,
+}
+
+impl Default for Series {
+    fn default() -> Self {
+        Self {
+            current: Mutex::default(),
+            scans: Arc::new(Semaphore::new(2)),
+        }
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,7 +72,7 @@ struct Run {
 
 impl Series {
     pub(super) fn status(&self) -> Value {
-        self.0
+        self.current
             .lock()
             .unwrap()
             .as_ref()
@@ -67,7 +80,7 @@ impl Series {
     }
 
     fn begin(&self, run: Arc<Run>) -> Result<(), ApiError> {
-        let mut current = self.0.lock().unwrap();
+        let mut current = self.current.lock().unwrap();
         if current.as_ref().is_some_and(|s| s.active()) {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
@@ -151,6 +164,81 @@ impl Run {
 
 fn invalid(e: anyhow::Error) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, e.to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::api) struct SeriesQuery {
+    after: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::api) struct PartsQuery {
+    after_ms: Option<u64>,
+    limit: Option<usize>,
+}
+
+// Keep scans separate from the exchange listing permits. Hold the permit
+// inside the worker so a disconnected client cannot start unbounded scans.
+async fn scan(
+    app: &App,
+    limit: Option<usize>,
+    read: impl FnOnce(&std::path::Path, usize) -> Result<Value, ApiError> + Send + 'static,
+) -> Result<Json<Value>, ApiError> {
+    let limit = limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Choose a limit between 1 and 100.",
+        ));
+    }
+    let root = app
+        .history
+        .root
+        .parent()
+        .context("Missing data directory")?
+        .join("exports");
+    let permit = app
+        .history
+        .series
+        .scans
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Saved History is busy. Retry shortly.",
+            )
+        })?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        read(&root, limit).map(Json)
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+}
+
+pub(in crate::api) async fn list(
+    State(app): State<App>,
+    Query(q): Query<SeriesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    scan(&app, q.limit, move |root, limit| {
+        inventory::list(root, q.after.as_deref(), limit)
+    })
+    .await
+}
+
+pub(in crate::api) async fn parts(
+    State(app): State<App>,
+    Path(key): Path<String>,
+    Query(q): Query<PartsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    scan(&app, q.limit, move |root, limit| {
+        inventory::parts(root, &key, q.after_ms, limit)
+    })
+    .await
 }
 
 // A key names a committed export, independent of the ephemeral run ID.
@@ -242,7 +330,7 @@ pub(in crate::api) async fn cancel(
     State(app): State<App>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let current = app.history.series.0.lock().unwrap();
+    let current = app.history.series.current.lock().unwrap();
     let run = current
         .as_ref()
         .filter(|r| r.id == id)

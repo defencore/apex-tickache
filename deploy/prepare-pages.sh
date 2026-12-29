@@ -7,9 +7,10 @@ cd "$(dirname "$0")/.."
 node --check web/app.js
 node --check web/api.js
 node --check web/history.js
+node --check web/saved.js
 node --check web/schemas.js
 mkdir "$out"
-for asset in index.html styles.css mark.svg app.js api.js history.js schemas.js schemas.json history-schemas.json CNAME; do
+for asset in index.html styles.css mark.svg app.js api.js saved.js history.js schemas.js schemas.json history-schemas.json CNAME; do
   if [[ ! -s "web/$asset" || -L "web/$asset" || ! -f "web/$asset" ]]; then
     echo "Expected a nonempty public file at web/$asset" >&2
     exit 1

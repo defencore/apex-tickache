@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="./styles.css">
   <script src="./app.js" defer></script>
   <script src="./api.js" defer></script>
+  <script src="./saved.js" defer></script>
   <script src="./history.js" defer></script>
   <script src="./schemas.js" defer></script>
 </head>
@@ -101,6 +102,21 @@
             <button id="history-settings" type="button" aria-haspopup="dialog" aria-controls="history-limit-dialog" disabled>Range limits</button>
           </div>
         </div>
+        <section id="saved-history" class="panel" aria-labelledby="saved-title" hidden>
+          <div class="between saved-heading">
+            <div class="row">
+              <h2 id="saved-title" tabindex="-1">Saved on server</h2>
+              <span id="saved-count" class="sub"></span>
+            </div>
+            <div class="row">
+              <button type="button" id="saved-back" class="link" hidden>All saved exports</button>
+              <button type="button" id="saved-refresh" class="link" aria-label="Refresh saved data">Refresh</button>
+            </div>
+          </div>
+          <p id="saved-message" role="status"></p>
+          <div id="saved-list"></div>
+          <div id="saved-pages" class="row"></div>
+        </section>
         <form class="panel" id="history-search" autocomplete="off" hidden>
           <fieldset id="history-fields" aria-label="Historical data">
             <div><label for="history-exchange">Exchange</label><select id="history-exchange" required></select></div>
@@ -132,6 +148,7 @@
             <p class="sub" id="history-mode" aria-live="polite"></p>
             <button type="button" id="history-enqueue" hidden>Add to queue</button>
           </div>
+          <p id="saved-coverage" aria-live="polite" hidden></p>
           <div id="history-server-option" hidden>
             <p class="sub" id="history-server-hint"><strong>Multi-year export</strong> · Save NDJSON.gz parts on the server, one at a time. No browser download.
               <span id="history-reuse" hidden></span> Repeat the same range to resume.

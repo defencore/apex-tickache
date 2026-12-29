@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: APEX Tickache
-  version: 1.13.0
+  version: 1.14.0
   description: |
     The service generates the admin bearer token in the token file on first
     start. An admin can issue a separate reader token in the reader-token file.
@@ -178,6 +178,8 @@ paths:
         If server_export is true, an admin can use createHistorySeries
         for longer periods with any archive option or Kline samples.
         The request limits then apply to each part of the export.
+        If server_export_inventory is true, readers and admins can discover
+        saved files with listHistorySeries and listHistorySeriesParts.
         No subscription is required. The dashboard's Recorder option uses
         listSnapshots and downloadPeriod with time_basis=source_ms. These
         return whole retained windows and use the live record schemas.
@@ -531,6 +533,37 @@ paths:
           content:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
   /api/v1/history/series:
+    get:
+      operationId: listHistorySeries
+      summary: Find historical data saved on this recorder
+      description: |
+        Reader and admin tokens can inspect permanent server exports, including
+        partial results from earlier runs. Temporary jobs and live snapshots
+        have separate lists. No exchange requests or exports are started.
+
+        Entries are ordered by key. Pass next_after as after until the cursor
+        is null. The requested bounds can include unsaved periods. Use ranges
+        for the actual union of published intervals and listHistorySeriesParts
+        for individual files. The recorder checks receipts and file lengths
+        without reading the full compressed data. Download a part to verify
+        SHA-256. Time coverage alone cannot establish trade ID continuity.
+      parameters:
+        - {$ref: '#/components/parameters/HistoryInventoryLimit'}
+        - name: after
+          in: query
+          description: Exclusive key cursor returned as next_after on the previous page.
+          schema: {$ref: '#/components/schemas/HistorySeriesKey'}
+      responses:
+        '200':
+          description: One page of saved exports in ascending key order.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/HistoryInventory'}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409': {$ref: '#/components/responses/HistoryInventoryInvalid'}
+        '429': {$ref: '#/components/responses/HistoryInventoryBusy'}
+        '500': {$ref: '#/components/responses/Failure'}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
     post:
       operationId: createHistorySeries
       summary: Save consecutive normalized parts on the recorder
@@ -642,17 +675,49 @@ paths:
           content:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '503': {$ref: '#/components/responses/HistoryUnavailable'}
+  /api/v1/history/series/{key}/parts:
+    get:
+      operationId: listHistorySeriesParts
+      summary: List published part receipts by start time
+      description: |
+        Reader and admin tokens can list saved parts even if the original
+        run has stopped or the recorder has restarted. Use a key from
+        listHistorySeries. Pass next_after_ms as after_ms until the cursor
+        is null. This lists existing files across any gaps in the series.
+        Use each receipt's from_ms in downloadHistorySeriesPart.
+        The listing checks metadata and file sizes without recalculating
+        the SHA-256 digest.
+      parameters:
+        - {$ref: '#/components/parameters/HistorySeriesKey'}
+        - {$ref: '#/components/parameters/HistoryInventoryLimit'}
+        - name: after_ms
+          in: query
+          description: Exclusive part start cursor from next_after_ms. This is a start time, not the previous part's end.
+          schema: {$ref: '#/components/schemas/UInt'}
+      responses:
+        '200':
+          description: One page of valid receipts in ascending from_ms order.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/HistoryPartPage'}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404':
+          description: No saved series exists for this key.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '409': {$ref: '#/components/responses/HistoryInventoryInvalid'}
+        '429': {$ref: '#/components/responses/HistoryInventoryBusy'}
+        '500': {$ref: '#/components/responses/Failure'}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
   /api/v1/history/series/{key}/parts/{from_ms}:
     get:
       operationId: getHistorySeriesPart
       summary: Read the receipt of one saved server export part
       description: |
         Reader and admin tokens can retrieve published parts independently
-        of the current queue. Keep the key and effective bounds returned by
-        createHistorySeries. Begin with its from_ms. After processing each
-        verified download, use the receipt's to_ms as the next from_ms.
-        Stop at the series to_ms. Each part starts at the previous part's
-        exclusive end, even when the file calendar or part size changes.
+        of the current queue. Use the key from listHistorySeries and the
+        exact from_ms from listHistorySeriesParts. For a complete export,
+        the receipt's to_ms gives the next start until the series ends.
 
         A missing part before the end can indicate work in progress or
         an interrupted run. Inspect the matching server_export in
@@ -750,6 +815,7 @@ paths:
         process. Match its job_id to jobs[].id to inspect the current
         part. This transient direct job has no retained queue download.
         The 30-minute expiry only applies to temporary queue results.
+        Use listHistorySeries to find permanent data across all runs.
       responses:
         '200':
           description: Current queue, retained results and temporary space usage.
@@ -1981,17 +2047,22 @@ components:
       required: true
       description: Opaque ID returned by createHistoryJob or listHistoryJobs.
       schema: {type: string}
+    HistoryInventoryLimit:
+      name: limit
+      in: query
+      description: Maximum number of entries on this page.
+      schema: {type: integer, minimum: 1, maximum: 100, default: 50}
     HistorySeriesKey:
       name: key
       in: path
       required: true
-      description: Persistent key returned by createHistorySeries. Use it unchanged across runs.
+      description: Persistent key returned by listHistorySeries or createHistorySeries. Use it unchanged across runs.
       schema: {$ref: '#/components/schemas/HistorySeriesKey'}
     HistoryPartFrom:
       name: from_ms
       in: path
       required: true
-      description: Exact part start in UTC Unix milliseconds. Use the series from_ms or the previous receipt's to_ms.
+      description: Exact part start in UTC Unix milliseconds. Use from_ms from listHistorySeriesParts.
       schema: {type: integer, minimum: 1483228800000}
     HistoryExchange:
       in: query
@@ -2115,6 +2186,14 @@ components:
         application/json: {schema: {$ref: '#/components/schemas/Error'}}
     HistoryJobMissing:
       description: Unknown, expired, evicted or removed job. Completed direct exports also disappear from the queue.
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    HistoryInventoryInvalid:
+      description: Invalid or redirected server export directory.
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    HistoryInventoryBusy:
+      description: Two inventory scans are already in progress. Retry later.
       content:
         application/json: {schema: {$ref: '#/components/schemas/Error'}}
     HistoryPartMissing:
@@ -2386,6 +2465,62 @@ components:
       type: string
       pattern: '^[0-9a-f]{64}$'
       description: Lowercase hexadecimal SHA-256 digest of the complete compressed file.
+    HistoryInventory:
+      type: object
+      required: [series, next_after, skipped_series]
+      properties:
+        series:
+          type: array
+          maxItems: 100
+          items: {$ref: '#/components/schemas/SavedHistorySeries'}
+        next_after:
+          oneOf:
+            - {$ref: '#/components/schemas/HistorySeriesKey'}
+            - {type: 'null'}
+          description: Last returned key if more entries follow, otherwise null.
+        skipped_series: {$ref: '#/components/schemas/UInt', description: Unrecognized or redirected series directories skipped during the scan.}
+    SavedHistorySeries:
+      type: object
+      required: [key, exchange, market, symbol, feed, source, kline_interval, schema_version, from_ms, to_ms, parts, rows, bytes, missing_bars, invalid_parts, complete, ranges]
+      properties:
+        key: {$ref: '#/components/schemas/HistorySeriesKey'}
+        exchange: {$ref: '#/components/schemas/Exchange'}
+        market: {$ref: '#/components/schemas/Market'}
+        symbol: {$ref: '#/components/schemas/Symbol'}
+        feed: {$ref: '#/components/schemas/Feed'}
+        source: {type: string, enum: [archive, samples]}
+        kline_interval:
+          oneOf:
+            - {$ref: '#/components/schemas/KlineInterval'}
+            - {type: 'null'}
+        schema_version: {$ref: '#/components/schemas/HistorySchemaVersion'}
+        from_ms: {$ref: '#/components/schemas/UInt', description: Inclusive start of the requested series after any candle alignment.}
+        to_ms: {$ref: '#/components/schemas/UInt', description: Exclusive end of the requested series after any candle alignment.}
+        parts: {$ref: '#/components/schemas/UInt', description: Published parts that passed metadata checks.}
+        rows: {$ref: '#/components/schemas/UInt', description: Rows in the listed parts.}
+        bytes: {$ref: '#/components/schemas/UInt', description: Logical compressed bytes. Overlapping series may share files through hard links.}
+        missing_bars: {$ref: '#/components/schemas/UInt', description: Kline openings missing within the saved parts. Zero for other feeds.}
+        invalid_parts: {$ref: '#/components/schemas/UInt', description: Parts excluded from totals and ranges because they failed metadata checks.}
+        complete: {type: boolean, description: Valid parts span the full requested interval with no invalid parts. The exchange can still omit trades or candles.}
+        ranges:
+          type: array
+          description: Merged saved intervals in ascending exchange time order. Gaps remain visible between intervals.
+          items: {$ref: '#/components/schemas/CoverageRange'}
+    HistoryPartPage:
+      type: object
+      required: [key, parts, next_after_ms, invalid_parts]
+      properties:
+        key: {$ref: '#/components/schemas/HistorySeriesKey'}
+        parts:
+          type: array
+          maxItems: 100
+          items: {$ref: '#/components/schemas/HistorySeriesPart'}
+        next_after_ms:
+          oneOf:
+            - {$ref: '#/components/schemas/UInt'}
+            - {type: 'null'}
+          description: Last returned start time if more parts follow, otherwise null.
+        invalid_parts: {$ref: '#/components/schemas/UInt', description: Parts excluded because they failed metadata checks.}
     HistorySeriesPart:
       type: object
       description: |
@@ -2763,6 +2898,7 @@ components:
       properties:
         server_export: {type: boolean, description: Whether this recorder supports createHistorySeries.}
         server_export_reuse: {type: boolean, description: Whether createHistorySeries can reuse saved parts across ranges.}
+        server_export_inventory: {type: boolean, description: Whether listHistorySeries and listHistorySeriesParts are available.}
         server_ms: {$ref: '#/components/schemas/UInt', description: Recorder time in UTC Unix milliseconds for selecting a historical range.}
         sources: {type: array, items: {$ref: '#/components/schemas/HistorySource'}}
         max_days: {type: integer, minimum: 1, maximum: 367, example: 31, description: Daily archive limit. Use the option's max_days for Kline.}
@@ -4276,7 +4412,7 @@ components:
             recovery: {$ref: '#/components/schemas/LiveRecovery'}
     CoverageRange:
       type: object
-      description: Half-open UTC interval in receipt time. Bootstrap history_ranges use trade_ms and candle coverage ranges use open_ms.
+      description: Half-open UTC interval in receipt time unless otherwise specified. Saved History ranges use exchange time. Bootstrap history_ranges use trade_ms and candle coverage ranges use open_ms.
       required: [from_ms, to_ms]
       properties:
         from_ms: {$ref: '#/components/schemas/UInt', description: Inclusive start in UTC Unix milliseconds.}

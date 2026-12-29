@@ -80,6 +80,38 @@ const historyGuide = (() => {
     parallel: ["While downloading", "Fetch the next file while converting the current file."],
   };
 
+  const saved = createSavedHistory({
+    selection() {
+      if (current?.source !== "archive" && !(current?.source === "samples" && current.feed === "kline")) return;
+      const pair = normalize(symbol.value), start = from.valueAsNumber, end = to.valueAsNumber;
+      if (pair.length < 2 || !(end > start)) return;
+      return {start, end, symbol: pair, exchange: exchange.value, market: market.value,
+        feed: feed.value, source: current.source, version: current.schema_version,
+        interval: feed.value === "kline" ? candle.value : null};
+    },
+    apply(item) {
+      if (active || submitting) return;
+      const option = find(item.exchange, item.market)?.options.find(o => o.feed === item.feed && o.source === item.source);
+      if (!option || (item.kline_interval && !option.kline_intervals.includes(item.kline_interval))) {
+        return message("This stream is no longer offered. View files to read the saved data.", true);
+      }
+      exchange.value = item.exchange;
+      symbol.value = item.symbol;
+      configureMarkets(item.market, item.feed);
+      configureChoices(item.source);
+      if (item.kline_interval) candle.value = item.kline_interval;
+      from.valueAsNumber = item.from_ms;
+      to.valueAsNumber = item.to_ms;
+      delete from.dataset.suggested;
+      delete to.dataset.suggested;
+      afterId.value = "";
+      clearResults();
+      from.focus({preventScroll: true});
+      search.scrollIntoView({block: "nearest"});
+    },
+    download: downloadFile, copy: copyRequest,
+  });
+
   function priorityOptions(input, value = "normal") {
     const names = canManage() ? ["low", "normal", "high"] : ["low", "normal"];
     input.replaceChildren(...names.map(name => new Option(capitalize(name), name)));
@@ -140,6 +172,7 @@ const historyGuide = (() => {
   }
   queueJump.onclick = queueFocus;
   function configureOptions() {
+    saved.compare();
     $("#history-options").hidden = current.source === "recorded";
     serverOption.hidden = !supportsSeries(current);
     $("#history-reuse").hidden = catalog?.server_export_reuse !== true;
@@ -535,6 +568,7 @@ const historyGuide = (() => {
     status.textContent = text;
   }
   function updateEnqueue() {
+    saved.actionState(!!active || !!submitting);
     const unavailable = current?.source === "archive" && !results.hidden && !selection;
     const busy = $("#history-fields").disabled || !!submitting;
     enqueue.disabled = busy || enqueue.hidden || unavailable;
@@ -710,7 +744,10 @@ const historyGuide = (() => {
   market.onchange = () => configureFeeds(feed.value);
   feed.onchange = () => configureChoices();
   provider.onchange = () => configureSource(true);
-  candle.onchange = () => adjustCandleDates(current, from, to, candle.value);
+  candle.onchange = () => {
+    adjustCandleDates(current, from, to, candle.value);
+    clearResults();
+  };
   symbol.oninput = () => {
     if (recordingsKey() !== streamKey) configureChoices(provider.value);
     else showPairs();
@@ -727,7 +764,7 @@ const historyGuide = (() => {
   async function open() {
     privacy();
     sync();
-    if (!search.hidden) return;
+    if (!search.hidden) return saved.open(catalog?.server_export_inventory);
     conversionOptions(conversion);
     const owner = session;
     message("Loading history sources…");
@@ -741,6 +778,7 @@ const historyGuide = (() => {
       symbol.value = initial?.symbol ?? "";
       configureMarkets(initial?.market, initial?.feed);
       search.hidden = false;
+      saved.open(catalog.server_export_inventory);
       message("");
     } catch (e) {
       if (session !== owner) return;
@@ -1357,6 +1395,7 @@ const historyGuide = (() => {
   function renderQueue({jobs: list, limits, resource_limits, server_export}) {
     lastLimits = limits;
     renderSeries(server_export);
+    saved.observe(server_export);
     setText("#history-server-budget", "Only temporary inputs count toward the shared " + bytes(limits.scratch_bytes) + " limit.");
     resources.disabled = loadingResources || !canManage() || !resource_limits;
     const access = $("#history-access");
@@ -1501,6 +1540,7 @@ const historyGuide = (() => {
 
   function reset() {
     leave();
+    saved.reset();
     role = null;
     lastYear.hidden = true;
     settings.disabled = resources.disabled = true;

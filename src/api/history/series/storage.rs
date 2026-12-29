@@ -131,7 +131,7 @@ fn initialize(dir: &Path, first: bool) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn load(path: &Path, start: u64, end: u64, version: u8) -> Result<(Receipt, File)> {
+pub(super) fn metadata(path: &Path, start: u64, end: u64, version: u8) -> Result<Receipt> {
     let meta = path.join(META);
     let data = path.join(DATA);
     let m = fs::symlink_metadata(&meta)?;
@@ -153,7 +153,12 @@ pub(super) fn load(path: &Path, start: u64, end: u64, version: u8) -> Result<(Re
         "Invalid part bounds or length"
     );
     receipt.digest()?;
-    Ok((receipt, File::open(data)?))
+    Ok(receipt)
+}
+
+fn load(path: &Path, start: u64, end: u64, version: u8) -> Result<(Receipt, File)> {
+    let receipt = metadata(path, start, end, version)?;
+    Ok((receipt, File::open(path.join(DATA))?))
 }
 
 pub(super) fn open_saved(
