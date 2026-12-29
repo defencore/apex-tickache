@@ -32,23 +32,24 @@ async function until(check, label) {
     if (await check()) return;
     await sleep(75);
   }
-  // Labels are static test descriptions. Keep credentials and page content
-  // out of public diagnostics, including GitHub's check annotations.
-  const message = "Timed out waiting for " + label;
-  if (process.env.GITHUB_ACTIONS) console.error("::error file=tests/check_dashboard.mjs::" + message);
-  throw new Error(message);
+  throw new Error("Timed out waiting for " + label);
 }
 
 // Chrome DevTools Protocol over private pipes. No listening debug port.
 async function browser() {
   const process = start(chrome, [
-    "--headless=new", "--disable-background-networking", "--disable-extensions",
+    "--headless=new", "--disable-background-networking", "--disable-extensions", "--disable-dev-shm-usage",
     "--no-first-run", "--disable-sync", "--no-default-browser-check", "--remote-debugging-pipe",
     "--user-data-dir=" + join(root, "profile"), "about:blank",
   ], {stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"]});
   const pending = new Map();
   const errors = [];
   let sequence = 0, buffer = "", sessionId;
+  let loaded;
+  process.once("exit", (code, signal) => {
+    const error = {message: "Browser exited " + (signal ?? code)};
+    for (const respond of pending.values()) respond({error});
+  });
   process.stdio[4].setEncoding("utf8").on("data", chunk => {
     buffer += chunk;
     let boundary;
@@ -56,13 +57,20 @@ async function browser() {
       const event = JSON.parse(buffer.slice(0, boundary));
       buffer = buffer.slice(boundary + 1);
       if (event.method === "Runtime.exceptionThrown") errors.push(event.params.exceptionDetails.text);
+      if (event.method === "Page.loadEventFired" && event.sessionId === sessionId) loaded?.();
       pending.get(event.id)?.(event);
     }
   });
   function call(method, params = {}) {
     const id = ++sequence;
+    // Preserve the caller across timer callbacks without logging evaluated
+    // expressions, which can contain the ephemeral recorder token.
+    const timeout = new Error("No reply to " + method);
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("No reply to " + method)), 15000);
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(timeout);
+      }, 15000);
       pending.set(id, event => {
         clearTimeout(timer);
         pending.delete(id);
@@ -78,6 +86,16 @@ async function browser() {
   await call("Page.enable");
   // History intentionally suspends its queue requests in hidden tabs.
   await call("Page.bringToFront");
+  async function navigate(url) {
+    // Page.navigate acknowledges the request before Chrome replaces the
+    // blank page's execution context. Do not evaluate in that context.
+    let complete = false;
+    loaded = () => { complete = true; };
+    const result = await call("Page.navigate", {url});
+    if (result.errorText) throw new Error("Dashboard navigation failed");
+    await until(() => complete, "dashboard page load");
+    loaded = null;
+  }
   async function evaluate(expression) {
     const reply = await call("Runtime.evaluate", {expression, returnByValue: true, awaitPromise: true});
     if (reply.exceptionDetails) {
@@ -86,7 +104,7 @@ async function browser() {
     }
     return reply.result.value;
   }
-  return {call, evaluate, errors};
+  return {call, evaluate, errors, navigate};
 }
 
 try {
@@ -107,10 +125,10 @@ try {
   const port = Number(address());
   assert(port > 1024 && port !== 8787);
   const token = (await readFile(join(root, "token"), "utf8")).trim();
-  const {call, evaluate, errors} = await browser();
+  const {call, evaluate, errors, navigate} = await browser();
   const run = (fn, ...args) => evaluate("(" + fn + ")(..." + JSON.stringify(args) + ")");
   const wait = selector => until(() => run(s => !!document.querySelector(s), selector), selector);
-  await call("Page.navigate", {url: "http://127.0.0.1:" + port + "/"});
+  await navigate("http://127.0.0.1:" + port + "/");
   await until(() => evaluate('!document.hidden && document.readyState === "complete" && !!document.querySelector("#connect")'), "visible login");
   await run(key => {
     window.controls = {
@@ -763,6 +781,15 @@ try {
   }), "L2 examples should allow switching between genuine snapshots and deltas");
   assert.deepEqual(errors, []);
   console.log("Dashboard passed archive checks, stream budgets and revisions, focused reporting, Kline timing, quality warnings, pair paging, replay, snapshot cursor, download timeout, History polling, server time, merge keys and headers, MEXC limits, integer precision, mobile layout and L2 capture checks.");
+} catch (error) {
+  if (process.env.GITHUB_ACTIONS) {
+    // Report only static labels and test line numbers in the public check.
+    const reason = /^(?:Timed out waiting for |No reply to |Browser exited )/.test(error.message)
+      ? error.message.split("\n")[0] : "Dashboard assertion or browser error";
+    const lines = [...String(error.stack).matchAll(/check_dashboard\.mjs:(\d+):/g)].map(m => m[1]);
+    console.log("::error::" + reason + " (check_dashboard.mjs lines " + lines.join(", ") + ")");
+  }
+  throw error;
 } finally {
   for (const child of children.reverse()) {
     if (child.pid && child.exitCode == null && child.signalCode == null) {
