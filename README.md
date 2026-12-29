@@ -370,7 +370,7 @@ Omit `interval_minutes` for automatic Kline windows. Read the effective value in
 | --- | --- | --- |
 | Updates received on a UTC day | **Snapshots → Download** on the date row | `YYYY-MM-DD-binance-futures-SOLUSDT-kline-1m.ndjson.gz` |
 | Updates received today up to a fixed cutoff | **Snapshots → Download today** or `GET /subscriptions/{id}/open` | The dashboard adds `-open.ndjson` to the dated stream name |
-| Closed candles that opened on a UTC day | **History → Exchange candles**, from midnight to the next midnight | `YYYY-MM-DD-binance-futures-SOLUSDT-kline-1m-samples.ndjson.gz` |
+| Closed candles that opened on a UTC day | **History → Exchange candles**. Click the same date twice in **Date range (UTC)**. | `YYYY-MM-DD-binance-futures-SOLUSDT-kline-1m-samples.ndjson.gz` |
 
 The recorder groups updates by `received_ms`. The final update for the 23:59 one-minute candle normally arrives in the next day's file. A file can also contain late confirmations for earlier days. To locate the updates across files, select **Candle open time** in **Snapshots → Download range**. A first partial day contains only the collected updates. An open download has no gzip compression. Verify its line count against `X-Window-Rows` and use `X-Window-Start-Ms` for the date. HTTP 204 means the window is empty.
 
@@ -434,7 +434,11 @@ Open **History** to see [Saved on server](#find-saved-history), including perman
 
 ![Exchange exports filter records by exchange time and use the export queue. Recorder downloads include overlapping closed windows without converting them again. Both produce NDJSON.gz.](docs/history-flow.drawio.png)
 
-**Choose the interval carefully.** Exchange exports include the start and exclude the end. Recorder downloads keep each matching window intact. When combining them, trim individual trades downstream by exchange time. For L2, replay the checkpoint and all earlier deltas in order before reading the book at the requested start.
+**Select dates in History.** For **Exchange archive** or **Exchange candles**, open **Date range (UTC)** and click the first and last dates in the same calendar. Both dates are included. Click the same date twice for one day, or choose **Yesterday**, **Last 7 days**, **Last 30 days** or **Last year**. The calendar covers complete UTC days through yesterday. Selecting dates does not start a transfer.
+
+**Recent trades**, **Exchange samples** and **Recorder** keep precise time controls. The **API** tab and HTTP requests use UTC milliseconds with an inclusive start and exclusive end, `[from_ms, to_ms)`. For example, selecting May 5 through May 7 requests May 5 at 00:00 UTC up to May 8 at 00:00 UTC, covering all three days.
+
+Recorder downloads keep each matching window intact. When combining them with exchange exports, trim individual trades downstream by exchange time. For L2, replay the checkpoint and all earlier deltas in order before reading the book at the requested start.
 
 | Source | How to download | Coverage |
 | --- | --- | --- |
@@ -491,7 +495,7 @@ tickache_read --remove-on-error --output "$FILE.part" "$API/history/download?$QU
 
 ### Save History on the server
 
-In **History**, choose **Exchange archive** or **Exchange candles**, enter the entire UTC range and choose **Save on server** with an administrator token. You can close the browser. The recorder needs no live subscription. If `GET /history/sources` reports `server_export: true`, the full range can span multiple years without raising the [ordinary request limits](#history-range-settings). Select dates from 1 January 2017 UTC through the present. Exchange coverage can be shorter.
+In **History**, choose **Exchange archive** or **Exchange candles**, select the full **Date range (UTC)** and choose **Save on server** with an administrator token. You can close the browser. The recorder needs no live subscription. If `GET /history/sources` reports `server_export: true`, the full range can span multiple years without raising the [ordinary request limits](#history-range-settings). The calendar starts on January 1, 2017 UTC. Exchange coverage can be shorter.
 
 | Action | Request | Where the normalized data goes |
 | --- | --- | --- |
@@ -499,7 +503,7 @@ In **History**, choose **Exchange archive** or **Exchange candles**, enter the e
 | **Add to queue** | `POST /history/jobs` | One temporary result under `history/`, available by job ID until expiry or eviction |
 | **Save on server** | `POST /history/series` | Consecutive parts under `exports/`, accessible [by key and start time](#read-saved-history-parts) without automatic expiry |
 
-**Example with 724 daily archives.** For Binance USD-M Futures SOLUSDT trades, select **Exchange archive** from 2025-01-01 00:00 UTC through 2026-12-26 00:00 UTC exclusive. With a 367-period limit, **Check availability** automatically checks the dates in batches. This only probes the exchange. Choose **Save on server** to export the entire range in one submission. You can skip the availability check. **Add to queue** and **Download NDJSON.gz** each accept one bounded request.
+**Example with 724 daily archives.** For Binance USD-M Futures SOLUSDT trades, select **Exchange archive** and click January 1, 2025 and December 25, 2026 in the calendar. The API request ends at December 26, 2026 at 00:00 UTC, exclusive. With a 367-period limit, **Check availability** automatically checks the dates in batches. This only probes the exchange. Choose **Save on server** to export the entire range in one submission. You can skip the availability check. **Add to queue** and **Download NDJSON.gz** each accept one bounded request.
 
 **Newest first** is the default for **Save on server**. In the example above, the recorder publishes December 25, 2026 first, then December 24 and so on. You can read each file as soon as it appears in **Saved on server**. Rows within a file stay chronological. Check `server_export_orders` in `GET /history/sources` for supported choices.
 
@@ -539,7 +543,7 @@ Under `server_export`, `reused_parts`, `reused_rows` and `reused_bytes` show how
 
 #### Find saved History
 
-Open **History → Saved on server** to see what the connected recorder already stores. The list survives restarts and includes partial exports. **View files** lists published parts, checksums and download actions. **Use range** fills the form with the original request without starting an export. The form counts overlapping time intervals only once. For example, if 359 days of a 724-day selection are saved, it shows 365 days outside the saved ranges. Whole UTC dates in the table include the last saved day. The form and API use an exclusive upper bound. Date coverage does not guarantee consecutive trade IDs or a candle for every interval.
+Open **History → Saved on server** to see what the connected recorder already stores. The list survives restarts and includes partial exports. **View files** lists published parts, checksums and download actions. **Use range** restores the original timestamps, including partial days, without starting an export. Selecting new dates in the calendar replaces those timestamps with complete UTC days. The form counts overlapping time intervals only once. For example, if 359 days of a 724-day selection are saved, it shows 365 days outside the saved ranges. Date coverage does not guarantee consecutive trade IDs or a candle for every interval.
 
 **Export queue** shows temporary jobs and current progress. **Check availability** queries the exchange. An empty queue or an empty archive cache can coexist with years of saved data.
 
@@ -635,7 +639,7 @@ This Bash example uses `jq`, `shasum`, the [reader helper](#read-only-access) an
 
 ### History range settings
 
-These limits apply to one API availability request, direct download or temporary job. The dashboard splits longer availability checks automatically. For longer exports use [Save on server](#save-history-on-the-server). Open **History → Range limits** with an admin token. Select **One year → Save limits** to allow a full year of daily archives, monthly archives or exchange candles. **Last year** fills the previous calendar year from January 1 at 00:00 UTC to the following January 1, exclusive. You can edit either date. Selecting dates does not start a transfer.
+These limits apply to one API availability request, direct download or temporary job. The dashboard splits longer availability checks automatically. For longer exports use [Save on server](#save-history-on-the-server). Open **History → Range limits** with an admin token. Select **One year → Save limits** to allow a full year of daily archives, monthly archives or exchange candles. **Last year** selects January 1 through December 31 of the previous UTC calendar year.
 
 | Setting | JSON field | Default | Allowed | One year |
 | --- | --- | ---: | ---: | ---: |
@@ -1568,6 +1572,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 node --check web/app.js
 node --check web/api.js
+node --check web/calendar.js
 node --check web/history.js
 node --check web/saved.js
 node --check web/schemas.js

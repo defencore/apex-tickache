@@ -27,6 +27,8 @@ const historyGuide = (() => {
   const provider = $("#history-source");
   const from = $("#history-from");
   const to = $("#history-to");
+  const dateTrigger = $("#history-date-range");
+  const calendar = createHistoryCalendar(from, to, setRange);
   const lastYear = $("#history-last-year");
   const settings = $("#history-settings");
   const resources = $("#history-resources");
@@ -87,7 +89,7 @@ const historyGuide = (() => {
       !lastLimits ? "Waiting for the export queue." : "",
     onDeleted: () => refreshJobs(true),
     selection() {
-      if (current?.source !== "archive" && !(current?.source === "samples" && current.feed === "kline")) return;
+      if (!dayMode(current)) return;
       const pair = normalize(symbol.value), start = from.valueAsNumber, end = to.valueAsNumber;
       if (pair.length < 2 || !(end > start)) return;
       return {start, end, symbol: pair, exchange: exchange.value, market: market.value,
@@ -105,13 +107,8 @@ const historyGuide = (() => {
       configureMarkets(item.market, item.feed);
       configureChoices(item.source);
       if (item.kline_interval) candle.value = item.kline_interval;
-      from.valueAsNumber = item.from_ms;
-      to.valueAsNumber = item.to_ms;
-      delete from.dataset.suggested;
-      delete to.dataset.suggested;
-      afterId.value = "";
-      clearResults();
-      from.focus({preventScroll: true});
+      setRange(item.from_ms, item.to_ms);
+      dateTrigger.focus({preventScroll: true});
       search.scrollIntoView({block: "nearest"});
     },
     download: downloadFile, copy: copyRequest,
@@ -189,6 +186,7 @@ const historyGuide = (() => {
   }
   queueJump.onclick = queueFocus;
   function configureOptions() {
+    if (dayMode(current)) calendar.sync();
     saved.compare();
     $("#history-options").hidden = current.source === "recorded";
     serverOption.hidden = !supportsSeries(current);
@@ -218,9 +216,11 @@ const historyGuide = (() => {
     updateEnqueue();
   }
   conversion.onchange = configureOptions;
+  function dayMode(option) {
+    return option?.source === "archive" || (option?.source === "samples" && option.feed === "kline");
+  }
   function supportsSeries(option) {
-    return catalog?.server_export === true && canManage() &&
-      (option?.source === "archive" || (option?.source === "samples" && option.feed === "kline"));
+    return catalog?.server_export === true && canManage() && dayMode(option);
   }
   function needsServerExport() {
     if (!supportsSeries(current)) return false;
@@ -462,8 +462,10 @@ const historyGuide = (() => {
   }
   function setDates(option, start, end, interval) {
     const now = Math.floor(serverNow() / 1000) * 1000;
+    // The API explorer still suggests a single native exchange period.
+    const wholeDays = start === from && dayMode(option);
     if (option.source === "archive") {
-      const offset = option.utc_offset_minutes * 60000;
+      const offset = wholeDays ? 0 : option.utc_offset_minutes * 60000;
       if (option.period === "month") {
         const local = new Date(now + offset);
         const y = local.getUTCFullYear(), m = local.getUTCMonth();
@@ -471,8 +473,11 @@ const historyGuide = (() => {
         end.valueAsNumber = Date.UTC(y, m, 1) - offset;
       } else {
         start.valueAsNumber = (Math.floor((now + offset) / day) - 4) * day - offset;
-        end.valueAsNumber = start.valueAsNumber + (option.period === "hour" ? hour : day);
+        end.valueAsNumber = start.valueAsNumber + (!wholeDays && option.period === "hour" ? hour : day);
       }
+    } else if (wholeDays) {
+      end.valueAsNumber = now - now % day;
+      start.valueAsNumber = end.valueAsNumber - day;
     } else if (option.recording?.kline_interval) {
       // Retention keeps the whole receipt file overlapping the cutoff. Select
       // by candle open time, including updates to a still-forming candle.
@@ -492,7 +497,7 @@ const historyGuide = (() => {
       else end.valueAsNumber = now;
       start.valueAsNumber = now - (option.source === "recent" ? 5 * 60000 : (option.recording?.retention_hours || 24) * hour);
     }
-    if (option.feed === "kline" || option.source === "recorded") {
+    if (wholeDays || option.feed === "kline" || option.source === "recorded") {
       start.dataset.suggested = start.value;
       end.dataset.suggested = end.value;
     }
@@ -534,11 +539,17 @@ const historyGuide = (() => {
       : end - start <= option.max_days * day;
     return {start, end, fits};
   }
-  lastYear.onclick = () => {
-    const {start, end, fits} = previousYear(current);
+  function setRange(start, end) {
     from.valueAsNumber = start;
     to.valueAsNumber = end;
+    delete from.dataset.suggested;
+    delete to.dataset.suggested;
+    afterId.value = "";
     clearResults();
+  }
+  lastYear.onclick = () => {
+    const {start, end, fits} = previousYear(current);
+    setRange(start, end);
     if (!fits && current.period !== "hour") editLimits(true);
   };
   function limitHint(key, needed) {
@@ -608,6 +619,7 @@ const historyGuide = (() => {
   }
   function setBusy(controller, checking = false) {
     active = controller;
+    dateTrigger.disabled = !!active;
     lastYear.disabled = !!active;
     $("#history-fields").disabled = checking;
     afterId.disabled = checking;
@@ -686,12 +698,18 @@ const historyGuide = (() => {
   function configureSource(resetDates = false) {
     const option = choices[provider.selectedIndex];
     configureEnd(option, to);
+    const days = dayMode(option);
+    $("#history-time-fields").hidden = days;
+    $("#history-day-fields").hidden = !days;
+    from.disabled = to.disabled = days;
+    const keepRange = days && dayMode(current) && !from.dataset.suggested &&
+      from.valueAsNumber % day === 0 && to.valueAsNumber % day === 0;
     const preferred = current ? candle.value || current.recording?.kline_interval : source()?.kline_interval;
     configureCandles(candle, option.kline_intervals, preferred);
     const recorded = option.source === "recorded";
     if (recorded && current?.source === "recorded" && feed.value === "kline") {
       if (option.recording && dateMode(current) !== dateMode(option)) adjustCandleDates(option, from, to, candle.value);
-    } else if (resetDates || !current || dateMode(current) !== dateMode(option)) setDates(option, from, to, candle.value);
+    } else if (!keepRange && (resetDates || !current || dateMode(current) !== dateMode(option))) setDates(option, from, to, candle.value);
     else if (option.feed === "kline" && preferred !== candle.value) adjustCandleDates(option, from, to, candle.value);
     current = option;
     const annual = option.source === "archive" ? option.period !== "hour" || supportsSeries(option) : option.feed === "kline" && !recorded;
@@ -1507,7 +1525,7 @@ const historyGuide = (() => {
     clearTimeout(queueTimer);
     queueTimer = null;
   }
-  function leave() {
+  function stopPolling() {
     sample = null;
     pollFailures = 0;
     stopQueueTimer();
@@ -1515,9 +1533,13 @@ const historyGuide = (() => {
     polling = null;
     refresh.disabled = false;
   }
+  function leave() {
+    calendar.close();
+    stopPolling();
+  }
   async function refreshJobs(force = false) {
     if (!session || view !== "history" || document.hidden) return;
-    if (force) leave();
+    if (force) stopPolling();
     if (polling) return;
     stopQueueTimer();
     const controller = polling = new AbortController();
@@ -1557,7 +1579,7 @@ const historyGuide = (() => {
     }
   }
   refresh.onclick = () => refreshJobs(true);
-  document.addEventListener("visibilitychange", () => document.hidden ? leave() : refreshJobs());
+  document.addEventListener("visibilitychange", () => document.hidden ? stopPolling() : refreshJobs());
   window.addEventListener("online", () => refreshJobs(true));
   window.addEventListener("pageshow", event => { if (event.persisted) refreshJobs(true); });
 

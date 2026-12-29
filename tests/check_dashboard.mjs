@@ -158,6 +158,12 @@ try {
         input.dispatchEvent(new Event(kind, {bubbles: true}));
       },
       select: (id, value) => controls.fill(id, value, "change"),
+      calendarDay(ms) {
+        const date = new Date(ms);
+        controls.select("history-calendar-year", String(date.getUTCFullYear()));
+        controls.select("history-calendar-month", String(date.getUTCMonth()));
+        return controls.el("history-calendar").querySelector('button[data-date="' + date.toISOString().slice(0, 10) + '"]');
+      },
     };
     const {el} = controls;
     el("endpoint").value = location.origin;
@@ -682,15 +688,27 @@ try {
     return saved && defaults;
   }), "Reopening must show saved resources and allow restoring startup defaults");
   await wait("#history-resource-dialog:not([open])");
-  await run(() => {
+  assert(await run(() => {
     const {el, fill, select} = controls;
     select("history-exchange", "binance");
     select("history-market", "futures");
     select("history-feed", "trades");
     select("history-source", "archive");
     fill("history-symbol", "SOLUSDT");
-    el("history-last-year").click();
-  });
+    const trigger = el("history-date-range");
+    if (!trigger.getClientRects().length || el("history-from").getClientRects().length ||
+        el("history-to").getClientRects().length) return false;
+    trigger.click();
+    const calendar = el("history-calendar");
+    const day = 86400000, today = Math.floor(serverNow() / day) * day;
+    if (!calendar.open || controls.calendarDay(today - day).disabled) return false;
+    const todayButton = calendar.querySelector('button[data-date="' + new Date(today).toISOString().slice(0, 10) + '"]');
+    if (!todayButton?.disabled) return false;
+    calendar.querySelector('button[data-days="7"]').click();
+    return !calendar.open && el("history-from").valueAsNumber === today - 7 * day &&
+      el("history-to").valueAsNumber === today;
+  }), "Archive ranges should hide times, disable today and offer the last seven complete UTC days");
+  await run(() => controls.el("history-last-year").click());
   await wait("#history-limit-dialog[open]");
   assert(await run(() => {
     const {el, fill} = controls;
@@ -719,6 +737,27 @@ try {
       params.get("symbol") === "SOLUSDT" && el("history-source").value === "archive" &&
       Number(params.get("to_ms")) - Number(params.get("from_ms")) >= 365 * 86400000;
   }), "Saving History limits must refresh the catalog without losing dates or the selected instrument");
+  assert(await run(() => {
+    const {el, select} = controls;
+    const calendar = el("history-calendar"), trigger = el("history-date-range");
+    const from = el("history-from"), to = el("history-to");
+    const start = from.valueAsNumber, end = to.valueAsNumber, label = trigger.textContent;
+    const unchanged = () => start === from.valueAsNumber && end === to.valueAsNumber && label === trigger.textContent;
+    const pickStart = () => {
+      trigger.click();
+      controls.calendarDay(Date.UTC(2024, 1, 29)).click();
+    };
+    pickStart();
+    select("history-calendar-month", "2");
+    if (!calendar.open || !unchanged()) return false;
+    el("history-calendar-close").click();
+    if (calendar.open || !unchanged()) return false;
+    pickStart();
+    if (!calendar.open || !unchanged()) return false;
+    calendar.querySelector('button[data-date="2024-02-29"]').click();
+    return !calendar.open && trigger.textContent !== label &&
+      from.valueAsNumber === Date.UTC(2024, 1, 29) && to.valueAsNumber === Date.UTC(2024, 2, 1);
+  }), "Cancel should discard a pending range and clicking leap day twice should select one complete UTC day");
   assert(await run(async () => {
     const {el, fill, select} = controls;
     const day = 86400000;
@@ -727,7 +766,12 @@ try {
     fill("history-from", iso(start));
     fill("history-to", iso(start + 367 * day));
     if (el("history-enqueue").hidden || !el("history-submit").classList.contains("primary")) return false;
-    fill("history-to", iso(end));
+    const calendar = el("history-calendar");
+    el("history-date-range").click();
+    controls.calendarDay(start).click();
+    if (!calendar.open || el("history-to").valueAsNumber !== start + 367 * day) return false;
+    controls.calendarDay(end - day).click();
+    if (calendar.open || el("history-from").valueAsNumber !== start || el("history-to").valueAsNumber !== end) return false;
     select("history-priority", "high");
     const save = el("history-server-save");
     if (el("history-order").disabled || el("history-order").value !== "newest_first") return false;
@@ -806,13 +850,15 @@ try {
     select("history-market", "futures");
     select("history-feed", "agg_trades");
     select("history-source", "recent");
-    const trades = el("history-note").textContent.includes("native ID") && el("history-server-option").hidden;
+    const visible = id => el(id).getClientRects().length > 0;
+    const trades = el("history-note").textContent.includes("native ID") && el("history-server-option").hidden &&
+      visible("history-from") && visible("history-to") && !visible("history-date-range");
     fill("history-after-id", "18446744073709551614");
     select("history-feed", "kline");
     select("history-source", "samples");
     return trades && !el("history-after-id").value && el("history-note").textContent.includes("open_ms") &&
-      !el("history-server-option").hidden;
-  }), "History should identify merge keys and discard aggregate cursors after changing feeds");
+      !el("history-server-option").hidden && visible("history-date-range") && !visible("history-from") && !visible("history-to");
+  }), "Switching from recent trades to Kline should clear the cursor, update merge keys and replace times with a day range");
   assert(await run(() => {
     const {el, fill} = controls;
     fill("history-from", iso(Date.UTC(2023, 0, 1)));
@@ -853,6 +899,14 @@ try {
   }), "History must use server time and respect the MEXC Spot one-hour limit");
   await call("Emulation.setDeviceMetricsOverride", {width: 375, height: 760, deviceScaleFactor: 1, mobile: true});
   assert(await run(() => document.documentElement.scrollWidth <= 375));
+  assert(await run(() => {
+    const {el} = controls;
+    el("history-date-range").click();
+    const calendar = el("history-calendar");
+    const fits = calendar.open && calendar.offsetWidth <= window.innerWidth && calendar.scrollWidth <= calendar.clientWidth;
+    el("history-calendar-close").click();
+    return fits;
+  }), "The History calendar should fit a phone viewport without horizontal scrolling");
   await run(() => controls.show("schemas"));
   await wait("#schema-content:not([hidden])");
   assert(await run(() => {

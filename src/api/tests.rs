@@ -589,6 +589,7 @@ async fn embedded_dashboard_scripts_are_public_javascript() {
         ("/app.js", include_str!("../../web/app.js")),
         ("/api.js", include_str!("../../web/api.js")),
         ("/history.js", include_str!("../../web/history.js")),
+        ("/calendar.js", include_str!("../../web/calendar.js")),
         ("/saved.js", include_str!("../../web/saved.js")),
         ("/schemas.js", include_str!("../../web/schemas.js")),
     ] {

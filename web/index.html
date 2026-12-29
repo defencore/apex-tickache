@@ -11,6 +11,7 @@
   <script src="./app.js" defer></script>
   <script src="./api.js" defer></script>
   <script src="./saved.js" defer></script>
+  <script src="./calendar.js" defer></script>
   <script src="./history.js" defer></script>
   <script src="./schemas.js" defer></script>
 </head>
@@ -130,14 +131,21 @@
               <div hidden><label for="history-kline-interval">Candle</label><select id="history-kline-interval" aria-label="Candle interval"></select></div>
             </div>
             <div><label for="history-source">Source</label><select id="history-source" required></select></div>
-            <div class="history-dates">
-              <div>
-                <div class="between">
-                  <label for="history-from">From (UTC)</label>
-                  <button type="button" id="history-last-year" class="link" title="Select the previous calendar year in UTC" hidden>Last year</button>
-                </div>
-                <input type="datetime-local" id="history-from" required step="0.001" min="2017-01-01T00:00">
+            <div class="history-dates" id="history-day-fields" hidden>
+              <div class="between">
+                <label id="history-date-label" for="history-date-range">Date range (UTC)</label>
+                <button type="button" id="history-last-year" class="link" title="Select the previous calendar year in UTC" hidden>Last year</button>
               </div>
+              <button type="button" id="history-date-range" aria-labelledby="history-date-label history-range-label history-range-count" aria-haspopup="dialog" aria-controls="history-calendar">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                  <rect x="3" y="5" width="18" height="16" rx="2"></rect><path d="M7 3v4m10-4v4M3 10h18"></path>
+                </svg>
+                <span id="history-range-label"></span>
+                <span class="sub" id="history-range-count"></span>
+              </button>
+            </div>
+            <div class="history-dates" id="history-time-fields">
+              <div><label for="history-from">From (UTC)</label><input type="datetime-local" id="history-from" required step="0.001" min="2017-01-01T00:00"></div>
               <div><label for="history-to">To (UTC, exclusive)</label><input type="datetime-local" id="history-to" required step="0.001" min="2017-01-01T00:00"></div>
             </div>
             <button id="history-submit" class="primary">Check availability</button>
@@ -405,6 +413,31 @@
       <button id="diagram-zoom" type="button" aria-controls="diagram-canvas">Zoom in</button>
       <a class="schema-link" id="diagram-download" download>Download .drawio.png</a>
     </div>
+  </dialog>
+
+  <dialog id="history-calendar" aria-labelledby="history-calendar-title" aria-describedby="history-calendar-help">
+    <div class="between">
+      <h2 id="history-calendar-title">Date range <span class="sub">UTC</span></h2>
+      <button type="button" class="icon" id="history-calendar-close" aria-label="Cancel date selection" data-close>×</button>
+    </div>
+    <div id="history-calendar-help" class="sub">Choose a start and end date. Both days are included.</div>
+    <div class="calendar-presets">
+      <button type="button" data-days="1">Yesterday</button>
+      <button type="button" data-days="7">Last 7 days</button>
+      <button type="button" data-days="30">Last 30 days</button>
+      <button type="button" data-days="year">Last year</button>
+    </div>
+    <div class="calendar-nav">
+      <button type="button" id="history-calendar-prev" aria-label="Previous month">‹</button>
+      <div>
+        <select id="history-calendar-month" aria-label="Month"></select>
+        <select id="history-calendar-year" aria-label="Year"></select>
+      </div>
+      <strong id="history-calendar-next-title"></strong>
+      <button type="button" id="history-calendar-next" aria-label="Next month">›</button>
+    </div>
+    <div id="history-calendar-days"></div>
+    <div id="history-calendar-status" role="status"></div>
   </dialog>
 
   <dialog id="history-resource-dialog" aria-labelledby="history-resource-title">

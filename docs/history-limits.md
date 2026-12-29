@@ -6,6 +6,8 @@ Choose a [low-priority sequential job](../README.md#queue-historical-exports) to
 
 ## What the limits cover
 
+The [History calendar](../README.md#download-historical-data) includes both selected UTC dates. Estimate download work from the exchange periods that overlap those days. One UTC day can require 24 hourly files or span two daily files on a UTC+8 exchange.
+
 The kernel applies a single budget to all History processes in the worker subgroup, including any overlapping archive scans. The recorder keeps its own live streams, downloader, checksums, result file writes and HTTP transfers. Those operations still use Tickache's application limits. A worker block I/O cap only affects requests charged to the worker on the selected device. It cannot cap those parent writes, page cache hits or network traffic.
 
 The recorder checks multi-file exports in groups of up to three archives. It yields the execution slot between groups to eligible waiting work. The export preflight budget starts at 30 seconds and adds one second per file beyond 31. It includes host permit waits and excludes time paused for critical load or given to another job. Interactive listings use the same formula for their overall deadline and report incomplete checks as `unknown`. [History range settings](../README.md#history-range-settings) bound each ordinary request and can reduce the size of a server export part. They do not cap the full server export. Storage, CPU and network limits still apply. If a job fails with status 504, reduce the range or retry later.

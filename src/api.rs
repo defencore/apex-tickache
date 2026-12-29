@@ -365,6 +365,10 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
             asset!("web/saved.js", "text/javascript; charset=utf-8"),
         )
         .route(
+            "/calendar.js",
+            asset!("web/calendar.js", "text/javascript; charset=utf-8"),
+        )
+        .route(
             "/history.js",
             asset!("web/history.js", "text/javascript; charset=utf-8"),
         )
