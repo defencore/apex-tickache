@@ -32,7 +32,11 @@ async function until(check, label) {
     if (await check()) return;
     await sleep(75);
   }
-  throw new Error("Timed out waiting for " + label);
+  // Labels are static test descriptions. Keep credentials and page content
+  // out of public diagnostics, including GitHub's check annotations.
+  const message = "Timed out waiting for " + label;
+  if (process.env.GITHUB_ACTIONS) console.error("::error file=tests/check_dashboard.mjs::" + message);
+  throw new Error(message);
 }
 
 // Chrome DevTools Protocol over private pipes. No listening debug port.
@@ -72,6 +76,8 @@ async function browser() {
   ({sessionId} = await call("Target.attachToTarget", {targetId, flatten: true}));
   await call("Runtime.enable");
   await call("Page.enable");
+  // History intentionally suspends its queue requests in hidden tabs.
+  await call("Page.bringToFront");
   async function evaluate(expression) {
     const reply = await call("Runtime.evaluate", {expression, returnByValue: true, awaitPromise: true});
     if (reply.exceptionDetails) {
@@ -105,7 +111,7 @@ try {
   const run = (fn, ...args) => evaluate("(" + fn + ")(..." + JSON.stringify(args) + ")");
   const wait = selector => until(() => run(s => !!document.querySelector(s), selector), selector);
   await call("Page.navigate", {url: "http://127.0.0.1:" + port + "/"});
-  await until(() => evaluate('document.readyState === "complete" && !!document.querySelector("#connect")'), "login");
+  await until(() => evaluate('!document.hidden && document.readyState === "complete" && !!document.querySelector("#connect")'), "visible login");
   await run(key => {
     window.controls = {
       el: id => document.getElementById(id),
@@ -651,6 +657,9 @@ try {
       window.fetch = send;
     }
   }), "A 724-day check must be cancellable, with a separate one-click server export of the whole range");
+  // Submitting refreshes the queue in finally, even for an aborted POST.
+  // Wait for it to finish before testing independent refresh actions.
+  await wait("#history-refresh:enabled");
   assert(await run(async () => {
     const {sources} = await historyGuide.getSources();
     const offer = (venue, feed) => sources.find(s => s.exchange === venue && s.market === "futures")
@@ -710,6 +719,7 @@ try {
     return !el("history-submit").hidden && !el("history-direct").hidden && !el("history-enqueue").hidden &&
       !el("history-server-save").classList.contains("primary");
   }), "Long Kline ranges should only offer server export and restore direct actions after shortening");
+  await wait("#history-refresh:enabled");
   await run(() => {
     performance.clearResourceTimings();
     controls.el("refresh").click();
