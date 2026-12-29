@@ -496,8 +496,7 @@ In **History**, choose **Exchange archive** or **Exchange candles**, enter the e
 | --- | --- | --- |
 | **Download NDJSON.gz** | `GET /history/download` | One bounded HTTP response to the client |
 | **Add to queue** | `POST /history/jobs` | One temporary result under `history/`, available by job ID until expiry or eviction |
-| **Save on server** | `GET /history/series` | [List saved server exports](#find-saved-history) with actual UTC coverage, counts and compressed sizes |
-| `POST /history/series` | Consecutive parts under `exports/`, accessible [by key and start time](#read-saved-history-parts) without automatic expiry |
+| **Save on server** | `POST /history/series` | Consecutive parts under `exports/`, accessible [by key and start time](#read-saved-history-parts) without automatic expiry |
 
 **Example with 724 daily archives.** For Binance USD-M Futures SOLUSDT trades, select **Exchange archive** from 2025-01-01 00:00 UTC through 2026-12-26 00:00 UTC exclusive. With a 367-period limit, **Check availability** automatically checks the dates in batches. This only probes the exchange. Choose **Save on server** to export the entire range in one submission. You can skip the availability check. **Add to queue** and **Download NDJSON.gz** each accept one bounded request.
 
