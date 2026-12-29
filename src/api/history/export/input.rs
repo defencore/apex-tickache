@@ -251,6 +251,40 @@ fn only_missing_layouts_can_advance_to_a_different_archive() {
     assert!(!try_alternative(&mut file, StatusCode::GONE));
 }
 
+// Only download-first mode holds the entire input set. Streaming modes
+// must hand the converter each period in replay order as it arrives.
+fn fetch_order(archives: &[Archive], conversion: Conversion) -> impl Iterator<Item = &Archive> {
+    let mut pending = archives.iter();
+    std::iter::from_fn(move || match conversion {
+        Conversion::AfterDownload => pending.next_back(),
+        Conversion::Sequential | Conversion::Parallel => pending.next(),
+    })
+}
+
+#[test]
+fn only_staged_transfers_fetch_newest_first_including_okx_neighbors() -> Result<()> {
+    use crate::exchange::archives::{DAY, Request};
+    let start = 1_746_403_200_000u64 - 8 * 3_600_000;
+    let request: Request = serde_json::from_value(serde_json::json!({
+        "exchange":"okx", "market":"spot", "symbol":"YFIUSDT",
+        "feed":"trades", "source":"archive", "from_ms":start, "to_ms":start + 2 * DAY
+    }))?;
+    let now = start + 4 * DAY;
+    let mut plan = request.plan(now)?;
+    plan.guard_okx(now, false)?;
+    let order = |mode| {
+        fetch_order(&plan.archives, mode)
+            .map(|a| a.start_ms)
+            .collect::<Vec<_>>()
+    };
+    let mut starts = [start - DAY, start, start + DAY, start + 2 * DAY];
+    assert_eq!(order(Conversion::Sequential), starts);
+    assert_eq!(order(Conversion::Parallel), starts);
+    starts.reverse();
+    assert_eq!(order(Conversion::AfterDownload), starts);
+    Ok(())
+}
+
 impl Downloader<'_> {
     fn headroom(&self, remaining: u64) -> Result<&std::path::Path, ApiError> {
         let free = self.app.host.borrow().history_free();
@@ -403,7 +437,7 @@ impl Downloader<'_> {
     ) -> Result<(), ApiError> {
         let job = &self.control.job;
         let mut files = 0;
-        for first in &plan.archives {
+        for first in fetch_order(&plan.archives, job.conversion) {
             if first.guard {
                 job.add_part();
             }
@@ -589,6 +623,9 @@ pub(super) fn run(
                 staged.push(file);
                 Ok(0)
             })?;
+            // A stable sort keeps Bitget parts in discovery order within
+            // each period and restores chronological OKX boundary joins.
+            staged.sort_by_key(|input| input.file.start_ms);
             for file in staged {
                 output.convert(file, plan)?;
             }

@@ -500,7 +500,16 @@ In **History**, choose **Exchange archive** or **Exchange candles**, enter the e
 
 **Example with 724 daily archives.** For Binance USD-M Futures SOLUSDT trades, select **Exchange archive** from 2025-01-01 00:00 UTC through 2026-12-26 00:00 UTC exclusive. With a 367-period limit, **Check availability** automatically checks the dates in batches. This only probes the exchange. Choose **Save on server** to export the entire range in one submission. You can skip the availability check. **Add to queue** and **Download NDJSON.gz** each accept one bounded request.
 
-The recorder processes one server export at a time. Each new part takes a turn in the shared History queue, using the selected priority and the service's CPU and transfer budgets. Each part covers at most 31 daily periods, 24 hourly periods, one calendar month or 31 days of Kline. Smaller configured limits reduce these sizes. File boundaries follow the exchange calendar. Multipart files and required neighbors can add downloads. Exchange retention, individual file limits, missing data and rate limits still apply. Recent trades, other REST samples and recorded windows use the [ordinary download paths](#download-historical-data).
+**Newest first** is the default for **Save on server**. In the example above, the recorder publishes December 25, 2026 first, then December 24 and so on. You can read each file as soon as it appears in **Saved on server**. Rows within a file stay chronological. Check `server_export_orders` in `GET /history/sources` for supported choices.
+
+| Order on `POST /history/series` | New archive parts | Progress in `server_export.next_ms` |
+| --- | --- | --- |
+| `?order=newest_first` (default) | One exchange hour, day or month at a time, starting at the end of the range | Falls from `to_ms` to `from_ms`. The remaining range is `[from_ms, next_ms)`. |
+| `?order=oldest_first` | Up to 24 hourly periods, 31 daily periods or one calendar month, starting at the beginning | Rises from `from_ms` to `to_ms`. The remaining range is `[next_ms, to_ms)`. |
+
+In either order, Kline uses parts of up to 31 days. Smaller configured limits reduce new part sizes. Verified parts keep their original boundaries when reused, so sizes can vary. The order does not change the export key.
+
+The recorder processes one server export at a time. Each new part takes a turn in the shared History queue, using the selected priority and the service's CPU and transfer budgets. File boundaries follow the exchange calendar. Multipart files and required neighbors can add downloads. Exchange retention, individual file limits, missing data and rate limits still apply. Recent trades, other REST samples and recorded windows use the [ordinary download paths](#download-historical-data).
 
 **Submit a range.** This [administrator helper](#use-the-api) example requests Binance USD-M SOLUSDT daily candles for 2024 and 2025. The upper bound is exclusive. For individual trades, use `"source":"archive","feed":"trades"` and omit `kline_interval`. A trade export can require much more disk space. The API requires an explicit source and both time bounds. Use sequential conversion (the default) and omit `after_id`.
 
@@ -509,15 +518,15 @@ SERIES=$(tickache_api --json '{
   "exchange":"binance", "market":"futures", "symbol":"SOLUSDT",
   "source":"samples", "feed":"kline", "kline_interval":"1d",
   "from_ms":1704067200000, "to_ms":1767225600000, "priority":"low"
-}' "$API/history/series")
-echo "$SERIES" | jq '{id, key, schema_version, from_ms, to_ms, directory}'
+}' "$API/history/series?order=newest_first")
+echo "$SERIES" | jq '{id, key, schema_version, order, from_ms, to_ms, directory}'
 
 # Repeat this status check until the run is ready, cancelled or failed.
 tickache_api "$API/history/jobs" | jq --arg id "$(echo "$SERIES" | jq -er '.id')" \
   '.server_export | select(.id == $id)'
 ```
 
-**Track the run.** HTTP 202 confirms admission. Keep the response, including `key`, `from_ms`, `to_ms` and the stream identity. For candles the response uses aligned boundaries fixed at submission, excluding the forming candle. `GET /history/jobs` reports only the latest run under `server_export` until restart. Inspect `state`, `parts`, `rows`, `bytes`, `missing_bars` and `next_ms` (the first unfinished boundary). The run's `id` is for cancellation with `DELETE /history/series/{id}`. Its transient `job_id` identifies the current queue slot. Use the stable `key` for reading saved data, even after restart.
+**Track the run.** HTTP 202 confirms admission. Keep the response, including `key`, `from_ms`, `to_ms` and the stream identity. For candles the response uses aligned boundaries fixed at submission, excluding the forming candle. `GET /history/jobs` reports only the latest run under `server_export` until restart. Inspect `state`, `parts`, `rows`, `bytes` and `missing_bars`. Read `next_ms` according to `order` in the table above. The current or most recent part covers `[part_from_ms, part_to_ms)`. The run's `id` is for cancellation with `DELETE /history/series/{id}`. Its transient `job_id` identifies the current queue slot. Use the stable `key` for reading saved data, even after restart.
 
 **Resume an interruption.** A failed part stops the run. Inspect `error` and respect `retry_at_ms` when present. After a cancellation, failure or service restart, submit the same source, stream and effective time bounds again. The service verifies length and SHA-256 before reusing complete parts and starts the unfinished part over. A damaged saved part requires inspection on the recorder. Retention checks can still reject an old Kline range. A successful export alone does not prove every trade or candle was published.
 
@@ -552,6 +561,8 @@ fi
 ```
 
 For the next page, pass `next_after` as `after` when listing series or `next_after_ms` as `after_ms` when listing files. Stop when the relevant cursor is null. The file cursor is an **exclusive start time**. Passing the last file’s end can skip the following file.
+
+The files list always sorts by increasing `from_ms`. During a newest-first run, newly published files appear **before** the previous page cursor. Refresh `GET /history/series/{key}/parts` without `after_ms` to see them. Track files by `key` and `from_ms` to avoid reading a part twice.
 
 #### Read saved History parts
 
@@ -673,7 +684,7 @@ For a temporary multi-day archive import within the request and disk limits, que
 | Archive conversion | API value | When conversion starts | Temporary input space |
 | --- | --- | --- | --- |
 | One file at a time | `sequential` (default) | Convert each file before fetching the next. | One file |
-| After all downloads | `after_download` | Download all parts before converting the first file. | All compressed files |
+| After all downloads | `after_download` | Fetch archive periods newest first, then convert them in chronological order into one file. | All compressed files |
 | While downloading | `parallel` | Overlap conversion with the download of the next file. Output stays in file order. | Up to two files |
 
 `after_download` accepts up to 64 physical files per export. Every Bitget part counts separately. If you hit this limit (HTTP 413 on a direct request), split the range or use `sequential`. For `recent` and `samples`, leave `conversion` at its default. For recent data the exchange can replace its latest page before the request runs. If you omit `to_ms`, keep `from_ms` within 24 hours of execution, including when resuming or retrying.

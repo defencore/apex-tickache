@@ -206,6 +206,7 @@ impl Plan {
 enum Planning {
     Single,
     SeriesPart,
+    SeriesTail,
     Restore,
 }
 
@@ -284,6 +285,32 @@ impl Request {
             part.to_ms = Some(window.end.min(window.start + limits.kline_days * DAY));
         }
         part.build_plan(now, Planning::SeriesPart, limits)
+    }
+
+    /// Publish the newest exchange file first. Move the remaining exclusive
+    /// end to the returned start only once the part has been committed.
+    pub(crate) fn series_tail(&self, now: u64, limits: RangeLimits) -> Result<Plan> {
+        limits.validate()?;
+        let window = self.series_window(now)?;
+        let mut part = self.clone();
+        if self.feed == Feed::Kline {
+            // Every supported candle interval divides a UTC day. Keep the
+            // newest closed opens aligned even for a partial first day.
+            let span = limits.kline_days.min(31) * DAY;
+            part.from_ms = window.start.max(window.end - span);
+            part.to_ms = Some(window.end);
+            if part.from_ms > window.start {
+                // Check venue retention before fetching any newer candles.
+                kline::validate_range(
+                    &exchange_key(&self.exchange),
+                    self.market,
+                    self.kline_interval.as_deref().unwrap_or("1m"),
+                    window.start..window.start + span,
+                    now,
+                )?;
+            }
+        }
+        part.build_plan(now, Planning::SeriesTail, limits)
     }
 
     // Recovery reads local metadata. Rolling retention limits and the age
@@ -418,6 +445,11 @@ impl Request {
             _ => self.symbol.clone(),
         };
         let mut archives = Vec::new();
+        if mode == Planning::SeriesTail {
+            // The last included millisecond selects exactly one venue period,
+            // including UTC offsets, leap days and short calendar months.
+            self.from_ms = self.from_ms.max(dates(&option, end - 1)?.0);
+        }
         let mut cursor = self.from_ms;
         while cursor < end {
             // The cursor is the next venue boundary computed by dates(),
@@ -687,6 +719,86 @@ mod tests {
     }
 
     #[test]
+    fn series_tail_matches_each_venue_calendar_in_reverse() -> Result<()> {
+        for (venue, feed, from, to) in [
+            (
+                "binance",
+                Feed::Trades,
+                "2024-02-27T10:00:00Z",
+                "2024-03-01T00:00:00Z",
+            ),
+            (
+                "okx",
+                Feed::Trades,
+                "2024-02-28T15:45:00Z",
+                "2024-03-01T16:00:00.001Z",
+            ),
+            (
+                "gate.io",
+                Feed::Trades,
+                "2024-01-31T08:00:00Z",
+                "2024-03-01T00:00:00Z",
+            ),
+            (
+                "gate",
+                Feed::OrderBook,
+                "2024-02-29T22:30:00Z",
+                "2024-03-01T01:00:00Z",
+            ),
+        ] {
+            let mut q = range(venue, from, to);
+            q.source = Some(Kind::Archive);
+            q.feed = feed;
+            let now = q.window().end + 2 * DAY;
+            let calendar = q.clone().plan(now)?;
+            for file in calendar.archives.iter().rev() {
+                let part = q.series_tail(now, RangeLimits::MAX)?;
+                assert_eq!(part.archives.len(), 1);
+                assert_eq!(part.archives[0].url, file.url);
+                assert_eq!(
+                    part.request.window(),
+                    file.start_ms.max(q.from_ms)..q.window().end
+                );
+                q.to_ms = Some(part.request.from_ms);
+            }
+            assert_eq!(q.to_ms, Some(q.from_ms));
+            assert!(q.series_tail(now, RangeLimits::MAX).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn series_tail_bounds_closed_candles_even_when_limits_change() -> Result<()> {
+        for interval in ["1m", "1d"] {
+            let mut q = range(
+                "binance",
+                "2024-01-01T00:00:00.001Z",
+                "2024-03-01T00:00:00.001Z",
+            );
+            q.feed = Feed::Kline;
+            q.source = Some(Kind::Samples);
+            q.kline_interval = Some(interval.into());
+            let now = q.window().end;
+            let start = q.from_ms - 1 + candle_ms(interval)?;
+            let mut end = now - 1;
+            for days in [1, 366, 31] {
+                let limits = RangeLimits {
+                    kline_days: days,
+                    ..RangeLimits::MAX
+                };
+                let part = q.series_tail(now, limits)?;
+                let from = start.max(end - days.min(31) * DAY);
+                assert_eq!(part.request.window(), from..end);
+                q.to_ms = Some(from);
+                end = from;
+            }
+            assert_eq!(end, start);
+            assert!(q.series_tail(now, RangeLimits::MAX).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn series_candles_are_closed_aligned_and_never_repeated() -> Result<()> {
         for interval in ["1m", "1d"] {
             let mut q = range(
@@ -728,7 +840,10 @@ mod tests {
     fn series_preserves_request_and_exchange_restrictions() {
         let mut q = range("binance", "2024-01-01T00:00:00Z", "2025-01-01T00:00:00Z");
         let now = q.window().end;
-        let rejected = |q: &Request| assert!(q.series_part(now, RangeLimits::MAX).is_err());
+        let rejected = |q: &Request| {
+            assert!(q.series_part(now, RangeLimits::MAX).is_err());
+            assert!(q.series_tail(now, RangeLimits::MAX).is_err());
+        };
         rejected(&q);
         q.source = Some(Kind::Recent);
         rejected(&q);
@@ -737,6 +852,10 @@ mod tests {
         q.exchange = "hyperliquid".into();
         q.feed = Feed::Kline;
         rejected(&q);
+        // The newest 31 days fit the 5000-candle cap, but a full year does not.
+        q.kline_interval = Some("1h".into());
+        rejected(&q);
+        q.kline_interval = None;
         q.exchange = "binance".into();
         q.feed = Feed::Trades;
         q.source = Some(Kind::Archive);

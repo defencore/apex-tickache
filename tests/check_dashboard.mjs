@@ -526,11 +526,13 @@ try {
     fill("api-from", iso(start));
     fill("api-to", iso(end));
     const command = el("api-command").textContent;
-    const archive = command.includes("--request POST") && command.includes("/history/series") &&
+    const archive = command.includes("--request POST") && command.includes("/history/series?order=newest_first") &&
       command.includes('"from_ms": ' + start) && command.includes('"to_ms": ' + end) &&
       command.includes('"source": "archive"') && command.includes('"conversion": "sequential"') &&
       !command.includes("--output") && document.querySelector(".api-test").hidden &&
       el("api-history-conversion").parentElement.hidden;
+    select("api-history-order", "oldest_first");
+    if (!el("api-command").textContent.includes("/history/series?order=oldest_first")) return false;
     select("api-feed", "kline");
     fill("api-from", iso(start));
     fill("api-to", iso(end));
@@ -684,6 +686,7 @@ try {
     fill("history-to", iso(end));
     select("history-priority", "high");
     const save = el("history-server-save");
+    if (el("history-order").disabled || el("history-order").value !== "newest_first") return false;
     if (save.disabled || !save.classList.contains("primary") || !el("history-enqueue").hidden || el("history-reuse").hidden ||
         !el("history-conversion").parentElement.hidden || el("history-submit").hidden ||
         !el("history-mode").textContent.includes("724 archive periods")) return false;
@@ -706,6 +709,7 @@ try {
           el("history-status").textContent !== "Check cancelled." || save.disabled) return false;
       await save.onclick();
       if (calls.length !== 2 || calls[1].method !== "POST" || !calls[1].dest.pathname.endsWith("/history/series")) return false;
+      if (calls[1].dest.searchParams.get("order") !== "newest_first") return false;
       const body = JSON.parse(calls[1].body);
       return body.symbol === "SOLUSDT" && body.from_ms === start && body.to_ms === end &&
         body.priority === "high" && body.conversion === "sequential";

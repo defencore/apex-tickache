@@ -87,8 +87,9 @@ Compare those counters with the queue using **API → History → Export queue**
 tickache_read "$API/history/jobs" | jq '{
   server_ms,
   server_export: (.server_export | if . then
-    {key, schema_version, state, job_id, next_ms, to_ms, parts, rows,
-     bytes, missing_bars, error, retry_at_ms} else null end),
+    {key, schema_version, state, job_id, order, from_ms, to_ms, next_ms,
+     part_from_ms, part_to_ms, parts, rows, bytes, missing_bars,
+     error, retry_at_ms} else null end),
   limits: (.limits | {pressure, effective_cpu_percent, effective_download_bps,
                       output_bps, used_bytes, scratch_bytes}),
   jobs: [.jobs[] | {id, state, converted, reused_periods, checkpoint_files,
@@ -98,7 +99,14 @@ tickache_read "$API/history/jobs" | jq '{
 
 The queue reports application targets. The kernel caps remain in force when those targets change. At `critical` pressure the service holds new input and conversion automatically. A job may still say `running`. Wait for pressure to fall. Only a manually paused job needs **Resume**.
 
-For **Save on server**, compare `server_export.next_ms` with `to_ms` to track committed work. Match `job_id` to the transient job for the current part. `limits.used_bytes` covers scratch usage. Monitor free space separately as saved parts accumulate. Keep the returned `key` and effective bounds so a [consumer can read committed parts](../README.md#read-saved-history-parts) even after a restart. To continue interrupted work, submit the same export again. The recorder verifies previously published parts and restarts the first unfinished part.
+For **Save on server**, match `job_id` to the transient job for the current part, which covers `[part_from_ms, part_to_ms)`. Track the time span completed in this run using `server_export.order` and `next_ms`.
+
+| Order | Completed duration in milliseconds | Remaining interval |
+| --- | --- | --- |
+| `newest_first` (default) | `to_ms - next_ms` | `[from_ms, next_ms)` |
+| `oldest_first` | `next_ms - from_ms` | `[next_ms, to_ms)` |
+
+The default publishes one exchange archive period at a time. Kline uses up to 31 days per part in either order. To continue interrupted work, submit the same export again. Switching order preserves the key. The recorder verifies and reuses previously published parts, which may vary in size. Keep the returned `key` and effective bounds so a [consumer can read committed parts](../README.md#read-saved-history-parts) even after a restart. During a newest-first run, refresh the parts list from the beginning to discover earlier files. Monitor free space separately as saved parts accumulate. `limits.used_bytes` covers scratch usage only.
 
 For temporary queued Kline exports, compare `checkpoint_next_ms` with `effective_to_ms` to track the remaining range. Identical requests can share a waiting job before it selects its closing boundary. Once selected, that boundary survives retries and restarts, even if a missing or damaged file forces the download to start over. Submit a new request after rollover to include a newly closed candle. Use the recorder's `server_ms` as the UTC time reference.
 

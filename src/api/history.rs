@@ -53,6 +53,7 @@ fn source_catalog(app: &App, limits: RangeLimits) -> Json<Value> {
         "range_defaults": RangeLimits::default(),
         "range_maxima": RangeLimits::MAX,
         "server_export": true,
+        "server_export_orders": ["newest_first", "oldest_first"],
         "server_export_reuse": true,
         "server_export_inventory": true,
     }))

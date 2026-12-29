@@ -53,6 +53,7 @@ const historyGuide = (() => {
   const priority = $("#history-priority");
   const conversion = $("#history-conversion");
   const enqueue = $("#history-enqueue");
+  const serverOrder = $("#history-order");
   const serverOption = $("#history-server-option");
   const serverSave = $("#history-server-save");
   const seriesPanel = $("#history-series");
@@ -76,7 +77,7 @@ const historyGuide = (() => {
   let pollFailures = 0;
   const modes = {
     sequential: ["One file at a time", "Use less disk. Queued exports can reuse matching periods from ready files."],
-    after_download: ["After all downloads", "Store inputs first. Up to 64 files including parts and required neighbors."],
+    after_download: ["After all downloads", "Store up to 64 files including parts and required neighbors. Convert in time order."],
     parallel: ["While downloading", "Fetch the next file while converting the current file."],
   };
 
@@ -120,6 +121,18 @@ const historyGuide = (() => {
   function conversionOptions(input, value = "sequential") {
     input.replaceChildren(...Object.keys(modes).map(name => new Option(modes[name][0], name)));
     input.value = value;
+  }
+  function orderOptions(input, value) {
+    const orders = catalog?.server_export_orders;
+    const supported = Array.isArray(orders) && orders.includes("newest_first");
+    const choices = supported ? ["newest_first", "oldest_first"].filter(key => orders.includes(key)) : ["oldest_first"];
+    input.replaceChildren(...choices.map(key => new Option(key === "newest_first" ? "Newest first" : "Oldest first", key)));
+    input.value = choices.includes(value) ? value : choices[0];
+    input.disabled = choices.length < 2;
+    input.title = supported ? "" : "Update the recorder to save the newest parts first.";
+  }
+  function seriesEndpoint(order) {
+    return "/history/series" + (catalog?.server_export_orders?.includes(order) ? "?order=" + order : "");
   }
   function withOptions(params, priority, conversion) {
     const options = new URLSearchParams(params);
@@ -194,7 +207,8 @@ const historyGuide = (() => {
       $("#history-mode").textContent = count + " · Choose a priority and click Save on server to split this range automatically." +
         (archive ? " Checking exchange availability is optional." : "");
     } else {
-      $("#history-mode").textContent = archive ? modes[conversion.value][1]
+      const staged = conversion.value === "after_download" && catalog?.server_export_orders?.includes("newest_first");
+      $("#history-mode").textContent = archive ? (staged ? "Fetch newest first. " : "") + modes[conversion.value][1]
         : "Priority applies to waiting exports. Running jobs continue.";
     }
     updateEnqueue();
@@ -229,7 +243,9 @@ const historyGuide = (() => {
     }
     const changed = !sameLimits(catalog?.range_limits, data.range_limits) || catalog?.server_export !== data.server_export ||
       catalog?.server_export_reuse !== data.server_export_reuse;
+    const order = catalog?.server_export_orders ? serverOrder.value : undefined;
     catalog = data;
+    orderOptions(serverOrder, order);
     settings.disabled = !canManage() || !supportsLimits(data);
     if (changed && !search.hidden) {
       // Keep the selected pair, source, UTC inputs and scheduling options.
@@ -1148,7 +1164,7 @@ const historyGuide = (() => {
     updateEnqueue();
     try {
       const body = jobBody(withOptions(query(onServer), priority.value, onServer ? "sequential" : conversion.value));
-      const job = await request(onServer ? "/history/series" : "/history/jobs", "POST", body);
+      const job = await request(onServer ? seriesEndpoint(serverOrder.value) : "/history/jobs", "POST", body);
       if (session === owner) {
         if (onServer) renderSeries(job);
         queueFocus();
@@ -1374,22 +1390,25 @@ const historyGuide = (() => {
       marketName(series.exchange, series.market), series.symbol, feedName(series.feed), series.kline_interval].filter(Boolean).join(" · "));
     const bar = $("#history-series-progress");
     bar.max = series.to_ms - series.from_ms;
-    bar.value = series.next_ms - series.from_ms;
-    setText("#history-series-range", stamp(series.from_ms) + " – " + stamp(series.to_ms) + " UTC");
+    const newest = series.order === "newest_first";
+    bar.value = newest ? series.to_ms - series.next_ms : series.next_ms - series.from_ms;
+    setText("#history-series-range", stamp(series.from_ms) + " – " + stamp(series.to_ms) + " UTC · " +
+      (newest ? "Newest first" : "Oldest first"));
     const detail = [counted(series.parts, "part") + " saved", counted(series.rows, "row"), bytes(series.bytes)];
     if (series.reused_parts) detail.push("Reused " + counted(series.reused_parts, "part") +
       " (" + counted(series.reused_rows, "row") + ", " + bytes(series.reused_bytes) + ")");
     if (series.schema_version) detail.push("Schema v" + series.schema_version);
     if (series.missing_bars) detail.push(counted(series.missing_bars, "missing candle"));
     if (waitingToRetry(series)) detail.push("Retry after " + preciseStamp(series.retry_at_ms) + " UTC");
-    if (seriesActive() && series.part_to_ms > series.next_ms) {
-      detail.push("Current part " + stamp(series.next_ms) + " – " + stamp(series.part_to_ms) + " UTC");
+    const start = series.part_from_ms ?? series.next_ms;
+    if (seriesActive() && series.part_to_ms > start && (series.job_id || !series.parts)) {
+      detail.push("Current part " + stamp(start) + " – " + stamp(series.part_to_ms) + " UTC");
     } else if (series.state === "failed" || series.state === "cancelled") {
-      detail.push("Save the same range to resume at " + stamp(series.next_ms) + " UTC.");
+      detail.push("Save the same range to resume " + (newest ? "before " : "at ") + stamp(series.next_ms) + " UTC.");
     }
     setText("#history-series-detail", detail.join(" · "));
     setText("#history-series-directory", series.directory ? "In the server data directory · " + series.directory +
-      (series.key ? " · API → Saved part metadata · Start at " + series.from_ms : "") : "");
+      (series.key && series.parts ? " · API → Saved part metadata · Start at " + (newest ? series.next_ms : series.from_ms) : "") : "");
     setText("#history-series-error", series.error || "");
   }
   function renderQueue({jobs: list, limits, resource_limits, server_export}) {
@@ -1572,6 +1591,6 @@ const historyGuide = (() => {
     search.hidden = true;
   }
   return {open, reset, sync, leave, getSources, accepts, schemaSelection, buildQuery, downloadName, sourceName, description, setDates, adjustCandleDates, dateMode, configureEnd,
-    supportsSeries, seriesPath, archiveCheckEnd,
+    supportsSeries, seriesPath, archiveCheckEnd, orderOptions, seriesEndpoint,
     priorityOptions, conversionOptions, withOptions, supportsCursor, addCursor, jobBody, jobPath, prepared, nextAction, canPrioritize, waitingToRetry};
 })();

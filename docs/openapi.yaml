@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: APEX Tickache
-  version: 1.14.0
+  version: 1.15.0
   description: |
     The service generates the admin bearer token in the token file on first
     start. An admin can issue a separate reader token in the reader-token file.
@@ -177,6 +177,7 @@ paths:
         dates. A venue can retain fewer candles than fit in one request.
         If server_export is true, an admin can use createHistorySeries
         for longer periods with any archive option or Kline samples.
+        Read server_export_orders for supported processing orders.
         The request limits then apply to each part of the export.
         If server_export_inventory is true, readers and admins can discover
         saved files with listHistorySeries and listHistorySeriesParts.
@@ -572,10 +573,14 @@ paths:
         archive option or Kline samples and specify both UTC boundaries.
         The full selection can span multiple years without a live subscription.
         One run at a time schedules new parts in the shared History queue
-        with sequential conversion. Each part spans at most 31 daily
-        periods, 24 hourly periods, one calendar month or 31 days of Kline.
-        Smaller range limits reduce individual parts. Periods follow the
-        option's file calendar. A period may require several source files.
+        with sequential conversion. By default the recorder starts at the
+        exclusive end and publishes one exchange archive period at a time
+        toward the start. With order=oldest_first, new archive parts start
+        at the beginning and span up to 31 daily periods, 24 hourly periods
+        or one calendar month. Kline uses up to 31 days per part in either
+        order. Smaller range limits reduce new part sizes. Rows within each
+        file stay chronological. Periods follow the option's file calendar.
+        A period may require several source files.
         Venue retention, availability, rate limits and individual file
         limits still apply.
 
@@ -586,6 +591,8 @@ paths:
         submit the same selection using the returned from_ms and to_ms.
         Tickache verifies each saved part's bounds, size and SHA-256 before
         reusing it. Verification failure stops the run for inspection.
+        Changing order preserves the key and permits reuse of verified parts
+        with their original boundaries, even when their sizes differ.
 
         With server_export_reuse, a range can reuse parts from another
         saved series on the same recorder. Exchange, market, symbol, feed,
@@ -609,6 +616,11 @@ paths:
         on the recorder data filesystem outside live retention until removed
         on the server. Writes reserve the larger of 2 GiB and the live disk
         reserve plus 64 MiB.
+      parameters:
+        - name: order
+          in: query
+          description: Direction in which the recorder processes and publishes parts.
+          schema: {$ref: '#/components/schemas/HistorySeriesOrder', default: newest_first}
       requestBody:
         required: true
         content:
@@ -684,6 +696,9 @@ paths:
         run has stopped or the recorder has restarted. Use a key from
         listHistorySeries. Pass next_after_ms as after_ms until the cursor
         is null. This lists existing files across any gaps in the series.
+        Results always sort by ascending from_ms. During a newest_first
+        run, refresh without after_ms to discover newly published parts
+        that precede the previous cursor.
         Use each receipt's from_ms in downloadHistorySeriesPart.
         The listing checks metadata and file sizes without recalculating
         the SHA-256 digest.
@@ -813,7 +828,9 @@ paths:
         the shared budget.
         server_export tracks the latest createHistorySeries run in this
         process. Match its job_id to jobs[].id to inspect the current
-        part. This transient direct job has no retained queue download.
+        part. For newest_first, next_ms decreases toward from_ms as each
+        part completes. For oldest_first, it increases toward to_ms.
+        This transient direct job has no retained queue download.
         The 30-minute expiry only applies to temporary queue results.
         Use listHistorySeries to find permanent data across all runs.
       responses:
@@ -2323,7 +2340,8 @@ components:
         time. Sequential background archive jobs save progress after each
         complete period, including all its parts, and resume at the first
         unfinished period. For archive sources, after_download stages all
-        files first, up to 64 physical files including individual Bitget
+        periods newest first, then converts them chronologically into one
+        file. It accepts up to 64 physical files including individual Bitget
         parts. The parallel mode also requires archive and downloads the next
         file while converting the current one, preserving output order.
         Both after_download and parallel start over after an interruption.
@@ -2457,6 +2475,10 @@ components:
           if: {properties: {source: {const: samples}}}
           then: {properties: {feed: {const: kline}}}
           else: {properties: {feed: {not: {enum: [kline, liquidations]}}}}
+    HistorySeriesOrder:
+      type: string
+      enum: [newest_first, oldest_first]
+      description: Processing order of saved parts. Records within each file remain chronological.
     HistorySeriesKey:
       type: string
       pattern: '^[A-Za-z0-9_-]{1,180}-v[12]$'
@@ -2546,7 +2568,7 @@ components:
         the current candle opening when the request is accepted. This
         excludes the forming candle even if it closes while processing.
         Keep these effective bounds and key for future downloads.
-      required: [id, key, schema_version, state, exchange, market, symbol, feed, source, kline_interval, from_ms, to_ms, next_ms, part_to_ms, parts, rows, bytes, reused_parts, reused_rows, reused_bytes, missing_bars, directory, job_id, error, retry_at_ms]
+      required: [id, key, schema_version, state, exchange, market, symbol, feed, source, kline_interval, from_ms, to_ms, order, next_ms, part_from_ms, part_to_ms, parts, rows, bytes, reused_parts, reused_rows, reused_bytes, missing_bars, directory, job_id, error, retry_at_ms]
       allOf:
         - if: {properties: {feed: {enum: [trades, agg_trades]}}}
           then: {properties: {schema_version: {const: 1}}}
@@ -2577,7 +2599,16 @@ components:
             - {type: 'null'}
         from_ms: {$ref: '#/components/schemas/UInt', description: Inclusive UTC start in milliseconds.}
         to_ms: {$ref: '#/components/schemas/UInt', description: Exclusive UTC end in milliseconds.}
-        next_ms: {$ref: '#/components/schemas/UInt', description: First time still to process in UTC milliseconds.}
+        order: {$ref: '#/components/schemas/HistorySeriesOrder'}
+        next_ms:
+          $ref: '#/components/schemas/UInt'
+          description: |
+            Progress boundary in UTC milliseconds. With newest_first, this
+            is the exclusive end of the unfinished range [from_ms, next_ms)
+            and decreases from to_ms to from_ms. With oldest_first, this
+            is the inclusive start of the unfinished range [next_ms, to_ms)
+            and increases from from_ms to to_ms.
+        part_from_ms: {$ref: '#/components/schemas/UInt', description: Inclusive start of the planned or most recent part in UTC milliseconds.}
         part_to_ms: {$ref: '#/components/schemas/UInt', description: Exclusive end of the planned or most recent part in UTC milliseconds.}
         parts: {$ref: '#/components/schemas/UInt', description: Completed parts including reused parts.}
         rows: {$ref: '#/components/schemas/UInt', description: Normalized rows in completed parts.}
@@ -2897,6 +2928,12 @@ components:
       required: [sources, max_days, max_archive_bytes, server_ms, range_limits, range_defaults, range_maxima, server_export]
       properties:
         server_export: {type: boolean, description: Whether this recorder supports createHistorySeries.}
+        server_export_orders:
+          type: array
+          items: {$ref: '#/components/schemas/HistorySeriesOrder'}
+          uniqueItems: true
+          example: [newest_first, oldest_first]
+          description: Supported values of the order query parameter for createHistorySeries.
         server_export_reuse: {type: boolean, description: Whether createHistorySeries can reuse saved parts across ranges.}
         server_export_inventory: {type: boolean, description: Whether listHistorySeries and listHistorySeriesParts are available.}
         server_ms: {$ref: '#/components/schemas/UInt', description: Recorder time in UTC Unix milliseconds for selecting a historical range.}

@@ -6,6 +6,7 @@ mod reuse;
 mod storage;
 
 use super::{ApiError, App, Plan, Request, delivery, execute, filename, jobs, klines, queue};
+use crate::exchange::archives::RangeLimits;
 use crate::model::{Feed, now_ms};
 use anyhow::Context;
 use axum::{
@@ -16,6 +17,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -44,10 +46,43 @@ enum Phase {
     Failed,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Order {
+    #[default]
+    NewestFirst,
+    OldestFirst,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::api) struct SubmitQuery {
+    #[serde(default)]
+    order: Order,
+}
+
+impl Order {
+    fn plan(self, q: &Request, now: u64, limits: RangeLimits) -> Result<Plan, ApiError> {
+        match self {
+            Self::NewestFirst => q.series_tail(now, limits),
+            Self::OldestFirst => q.series_part(now, limits),
+        }
+        .map_err(invalid)
+    }
+
+    fn cursor(self, remaining: &Range<u64>) -> u64 {
+        match self {
+            Self::NewestFirst => remaining.end,
+            Self::OldestFirst => remaining.start,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Status {
     state: Phase,
     next_ms: u64,
+    part_from_ms: u64,
     part_to_ms: u64,
     parts: u64,
     rows: u64,
@@ -64,6 +99,7 @@ struct Status {
 struct Run {
     id: String,
     request: Request,
+    order: Order,
     key: String,
     schema_version: u8,
     progress: Mutex<Status>,
@@ -93,9 +129,10 @@ impl Series {
 }
 
 impl Run {
-    fn new(first: &Plan, end: u64) -> Self {
+    fn new(first: &Plan, window: Range<u64>, order: Order) -> Self {
         let mut request = first.request.clone();
-        request.to_ms = Some(end);
+        request.from_ms = window.start;
+        request.to_ms = Some(window.end);
         let key = format!(
             "{}-v{}",
             filename(&request).trim_end_matches(".ndjson.gz"),
@@ -105,7 +142,8 @@ impl Run {
             id: format!("{:032x}", rand::random::<u128>()),
             progress: Mutex::new(Status {
                 state: Phase::Running,
-                next_ms: request.from_ms,
+                next_ms: order.cursor(&window),
+                part_from_ms: first.request.from_ms,
                 part_to_ms: first.request.window().end,
                 parts: 0,
                 rows: 0,
@@ -119,6 +157,7 @@ impl Run {
                 retry_at_ms: None,
             }),
             request,
+            order,
             key,
             schema_version: first.schema_version,
             cancel: CancellationToken::new(),
@@ -133,6 +172,7 @@ impl Run {
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
         view["id"] = self.id.clone().into();
+        view["order"] = serde_json::json!(self.order);
         view["directory"] = format!("exports/{}", self.key).into();
         view["key"] = self.key.clone().into();
         view["schema_version"] = self.schema_version.into();
@@ -306,17 +346,16 @@ pub(in crate::api) async fn download(
 pub(in crate::api) async fn submit(
     State(app): State<App>,
     Extension(revoked): Extension<CancellationToken>,
+    Query(SubmitQuery { order }): Query<SubmitQuery>,
     body: Result<Json<Request>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let Json(q) =
         body.map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid server export request."))?;
     app.history.ensure_ready()?;
     let now = now_ms();
-    let end = q.series_window(now).map_err(invalid)?.end;
-    let first = q
-        .series_part(now, app.history.ranges.get())
-        .map_err(invalid)?;
-    let run = Arc::new(Run::new(&first, end));
+    let window = q.series_window(now).map_err(invalid)?;
+    let first = order.plan(&q, now, app.history.ranges.get())?;
+    let run = Arc::new(Run::new(&first, window, order));
     app.history.series.begin(run.clone())?;
     let response = run.view();
     app.jobs.clone().spawn(async move {
@@ -356,15 +395,14 @@ impl Run {
             .parent()
             .context("Missing data directory")?
             .to_owned();
-        let end = self.request.window().end;
         let mut remaining = self.request.clone();
         let mut saved = reuse::Catalog::find(self, &base, app, revoked).await?;
         loop {
             if self.cancel.is_cancelled() || revoked.is_cancelled() || app.stop.is_cancelled() {
                 return Err(queue::cancelled());
             }
-            let source = saved.select(&mut plan, end);
-            let part_end = plan.request.window().end;
+            let source = saved.select(&mut plan, remaining.window());
+            let range = plan.request.window();
             let slot = app.history.submit(&plan, true)?;
             slot.job
                 .series_id
@@ -373,7 +411,8 @@ impl Run {
             {
                 let mut p = self.progress.lock().unwrap();
                 p.job_id = Some(slot.job.id.clone());
-                p.part_to_ms = part_end;
+                p.part_from_ms = range.start;
+                p.part_to_ms = range.end;
             }
             let mut result = 'work: {
                 let part = self.part(app, revoked, &slot, plan, &base, source);
@@ -403,11 +442,14 @@ impl Run {
             }
             drop(slot);
             let (_, part, reused) = result?;
+            match self.order {
+                Order::NewestFirst => remaining.to_ms = Some(range.start),
+                Order::OldestFirst => remaining.from_ms = part.to_ms,
+            }
             {
                 let mut p = self.progress.lock().unwrap();
                 p.job_id = None;
-                p.next_ms = part.to_ms;
-                p.part_to_ms = part.to_ms;
+                p.next_ms = self.order.cursor(&remaining.window());
                 p.parts += 1;
                 p.bytes += part.bytes;
                 p.rows += part.rows;
@@ -418,13 +460,12 @@ impl Run {
                 }
                 p.missing_bars += part.missing_bars;
             }
-            if part.to_ms == end {
+            if remaining.window().is_empty() {
                 return Ok(());
             }
-            remaining.from_ms = part.to_ms;
-            plan = remaining
-                .series_part(now_ms(), app.history.ranges.get())
-                .map_err(invalid)?;
+            plan = self
+                .order
+                .plan(&remaining, now_ms(), app.history.ranges.get())?;
         }
     }
 
@@ -435,15 +476,15 @@ impl Run {
         slot: &queue::Permit,
         plan: Plan,
         base: &std::path::Path,
-        source: Option<reuse::Saved>,
+        source: reuse::Source,
     ) -> Result<(Option<storage::Stage>, storage::Receipt, bool), ApiError> {
         slot.wait(app, revoked).await?;
         let job = &slot.job;
         let range = plan.request.window();
         let dir = base.join("exports").join(&self.key);
-        let end = self.request.window().end;
+        let end = range.end;
         let start = range.start;
-        let first = start == self.request.from_ms;
+        let first = self.order.cursor(&range) == self.order.cursor(&self.request.window());
         let worker = job.clone();
         let stop = self.cancel.clone();
         let version = self.schema_version;
@@ -457,10 +498,16 @@ impl Run {
         .await
         .map_err(anyhow::Error::from)??;
         let (stage, file) = match existing {
-            storage::Part::Complete(receipt) => return Ok((None, receipt, true)),
+            storage::Part::Complete(receipt) if receipt.to_ms == end => {
+                return Ok((None, receipt, true));
+            }
+            storage::Part::Complete(_) => return Err(reuse::conflict(start)),
+            storage::Part::Pending(..) if matches!(source, reuse::Source::Existing) => {
+                return Err(reuse::conflict(start));
+            }
             storage::Part::Pending(stage, file) => (stage, file),
         };
-        if let Some(source) = source {
+        if let reuse::Source::Saved(source) = source {
             let app = app.clone();
             let worker = job.clone();
             let (stage, receipt) = tokio::task::spawn_blocking(move || {

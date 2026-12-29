@@ -150,9 +150,10 @@
           </div>
           <p id="saved-coverage" aria-live="polite" hidden></p>
           <div id="history-server-option" hidden>
-            <p class="sub" id="history-server-hint"><strong>Multi-year export</strong> · Save NDJSON.gz parts on the server, one at a time. No browser download.
+            <div><label for="history-order">Server export order</label><select id="history-order"></select></div>
+            <p class="sub" id="history-server-hint"><strong>Save in parts</strong> · Each NDJSON.gz file is available as soon as it is saved. Rows stay in time order.
               <span id="history-reuse" hidden></span> Repeat the same range to resume.
-              <span id="history-server-budget"></span> Saved parts use persistent storage and leave at least 2 GiB free.</p>
+              <span id="history-server-budget"></span> Saved parts leave at least 2 GiB free.</p>
             <button type="button" id="history-server-save" aria-describedby="history-mode history-server-hint" disabled>Save on server</button>
           </div>
           <div class="two" id="history-resume" hidden>

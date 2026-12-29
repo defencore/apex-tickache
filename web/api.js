@@ -448,7 +448,7 @@ const apiGuide = (() => {
       const from = control(period, "From (UTC)", "from", "datetime-local");
       const to = control(period, "To (UTC, exclusive)", "to", "datetime-local");
       from.step = to.step = "0.001";
-      let priority, conversion, afterId;
+      let priority, conversion, afterId, order;
       if (!list) {
         afterId = control(inputs, "After aggregate ID (optional)", "history-after-id", "text");
         Object.assign(afterId, {inputMode: "numeric", spellcheck: false, autocomplete: "off"});
@@ -459,20 +459,25 @@ const apiGuide = (() => {
         historyGuide.priorityOptions(priority, previous?.priority);
         historyGuide.conversionOptions(conversion, series ? "sequential" : previous?.conversion);
         priority.onchange = conversion.onchange = build;
+        if (series) {
+          order = control(scheduling, "Server export order", "history-order");
+          historyGuide.orderOptions(order, previous?.order);
+          order.onchange = build;
+        }
       }
       let option;
       function build() {
         const s = sources[market.selectedIndex];
         archiveSelection = {market: market.value, symbol: symbol.value, feed: feed.value, candle: candle.value,
-          priority: priority?.value ?? previous?.priority, conversion: series ? previous?.conversion : conversion?.value ?? previous?.conversion,
+          order: order?.value ?? previous?.order, priority: priority?.value ?? previous?.priority, conversion: series ? previous?.conversion : conversion?.value ?? previous?.conversion,
           source: option.source, mode: historyGuide.dateMode(option), from: from.value, to: to.value};
         try {
           const query = historyGuide.buildQuery(s.exchange, s.market, option, symbol.value,
             from.valueAsNumber, to, candle.value, series);
           if (series) {
             const params = historyGuide.withOptions(query, priority.value, "sequential");
-            return setRequest({method, path, body: historyGuide.jobBody(params)},
-              "Range limits apply per part. Only temporary inputs use the scratch budget. Allow space for saved files plus at least 2 GiB free. Exchange limits still apply.");
+            return setRequest({method, path: historyGuide.seriesEndpoint(order.value), body: historyGuide.jobBody(params)},
+              "Order applies to parts. Rows stay in time order. Range limits apply per part. Only temporary inputs use the scratch budget. Allow space for saved files plus at least 2 GiB free. Exchange limits still apply.");
           }
           let note = historyGuide.description(option);
           if (list) return setRequest({method, path: path + "?" + query}, note);

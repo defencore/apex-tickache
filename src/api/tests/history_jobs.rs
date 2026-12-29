@@ -27,21 +27,39 @@ async fn live_history_series_thirteen_months_of_trades() {
 }
 
 async fn run_series(client: &Client, q: Value, seconds: u64) -> Value {
+    run_ordered(client, q, seconds, "/history/series").await
+}
+
+async fn run_ordered(client: &Client, q: Value, seconds: u64, path: &str) -> Value {
     let start = q["from_ms"].as_u64().unwrap();
     let end = q["to_ms"].as_u64().unwrap();
-    let run = json_body(
-        client
-            .call(Method::POST, "/history/series", Some(q), 202)
-            .await,
-    )
-    .await;
+    let run = json_body(client.call(Method::POST, path, Some(q), 202).await).await;
     let key = run["key"].as_str().unwrap();
     assert_eq!(run["from_ms"], start);
     assert_eq!(run["to_ms"], end);
+    let newest = !path.ends_with("oldest_first");
+    assert_eq!(
+        run["order"],
+        if newest {
+            "newest_first"
+        } else {
+            "oldest_first"
+        }
+    );
+    let mut previous = if newest { end } else { start };
+    assert_eq!(run["next_ms"], previous);
     timeout(Duration::from_secs(seconds), async {
         loop {
             let job = client.get(JOBS).await["server_export"].clone();
             assert_eq!(job["key"], key);
+            let cursor = job["next_ms"].as_u64().unwrap();
+            assert!((start..=end).contains(&cursor));
+            assert!(if newest {
+                cursor <= previous
+            } else {
+                cursor >= previous
+            });
+            previous = cursor;
             if job["state"] != "running" {
                 break job;
             }
@@ -59,7 +77,12 @@ fn assert_fully_reused(done: &Value, parts: u64) {
     assert_eq!(done["reused_rows"], done["rows"]);
     assert_eq!(done["reused_bytes"], done["bytes"]);
     assert_eq!(done["missing_bars"], 0);
-    assert_eq!(done["next_ms"], done["to_ms"]);
+    let boundary = if done["order"] == "newest_first" {
+        "from_ms"
+    } else {
+        "to_ms"
+    };
+    assert_eq!(done["next_ms"], done[boundary]);
 }
 
 async fn verify_saved_series(mut q: Value, feed: Feed, version: u8, expected_parts: u64) -> u64 {
@@ -76,12 +99,11 @@ async fn verify_saved_series(mut q: Value, feed: Feed, version: u8, expected_par
     assert_eq!(done["state"], "ready", "{done}");
     assert_eq!(done["reused_parts"], 0);
     assert_eq!(done["missing_bars"], 0);
-    assert_eq!(done["next_ms"], end);
+    assert_eq!(done["next_ms"], start);
     client.close().await;
 
     let mut reader = Client::open(dir.path()).await;
-    // Both live ranges start with a full 31-day part. Reuse that file
-    // across keys and clip the second part after the restart.
+    // Reuse a complete part across keys and clip its neighbor after restart.
     q["to_ms"] = (start + 45 * 86_400_000).into();
     let overlap = run_series(&reader, q, 60).await;
     assert_ne!(overlap["key"], key);
@@ -243,6 +265,26 @@ async fn saved_trade_series_links_and_clips_across_keys_and_rejects_corruption()
     assert_eq!(part["to_ms"], cut);
     assert_eq!(part["sha256"], format!("{:x}", Sha256::digest(&clipped)));
 
+    // Resuming an older export with a saved prefix must fill only the
+    // suffix, without overwriting the original prefix or changing keys.
+    fs::remove_dir_all(target.join(split.to_string())).unwrap();
+    let resumed = run_series(&client, query(start, cut), 5).await;
+    assert_eq!(resumed["key"], done["key"]);
+    assert_fully_reused(&resumed, 2);
+    assert_eq!(fs::read(target.join(&file)).unwrap(), clipped);
+    // Conversely, keep a newly saved suffix while resuming oldest first.
+    fs::remove_dir_all(target.join(start.to_string())).unwrap();
+    let forward = run_ordered(
+        &client,
+        query(start, cut),
+        5,
+        "/history/series?order=oldest_first",
+    )
+    .await;
+    assert_eq!(forward["key"], done["key"]);
+    assert_fully_reused(&forward, 2);
+    assert_eq!(fs::read(target.join(&file)).unwrap(), clipped);
+
     // Only the original part covers this suffix. Corrupt bytes outside the
     // slice without changing its length. No replacement should be published.
     let original = saved.join(file);
@@ -296,7 +338,22 @@ async fn multi_year_server_export_is_bounded_and_can_be_cancelled_before_downloa
         )
         .await;
     assert_eq!(first["to_ms"], q["to_ms"]);
-    assert_eq!(first["part_to_ms"], 1_706_745_600_000u64);
+    assert_eq!(first["order"], "newest_first");
+    assert_eq!(first["next_ms"], q["to_ms"]);
+    assert_eq!(first["part_from_ms"], 1_767_139_200_000u64);
+    assert_eq!(first["part_to_ms"], q["to_ms"]);
+    assert_eq!(
+        client.get("/history/sources").await["server_export_orders"],
+        json!(["newest_first", "oldest_first"])
+    );
+    client
+        .call(
+            Method::POST,
+            "/history/series?order=invalid",
+            Some(q.clone()),
+            400,
+        )
+        .await;
     client.call(Method::POST, path, Some(q.clone()), 409).await;
     client
         .call(Method::DELETE, "/history/series/wrong", None, 404)
