@@ -2,7 +2,7 @@
 
 // Saved files outlive queue entries and service restarts. Read their small
 // manifests on demand, independently of the exchange availability check.
-function createSavedHistory({selection, apply, download, copy}) {
+function createSavedHistory({selection, apply, download, copy, canDelete, deleteBlock, onDeleted}) {
   const panel = $("#saved-history"), title = $("#saved-title"), count = $("#saved-count");
   const refresh = $("#saved-refresh"), back = $("#saved-back"), info = $("#saved-message");
   const list = $("#saved-list"), pages = $("#saved-pages"), coverage = $("#saved-coverage");
@@ -58,6 +58,31 @@ function createSavedHistory({selection, apply, download, copy}) {
   function actionState(active) {
     busy = active;
     for (const b of panel.querySelectorAll(".use-period, .download")) b.disabled = busy;
+    const block = deleteBlock() || (busy || pending ? "Wait for the current operation to finish." : "") ||
+      (!loaded ? "Refresh saved data before deleting." : "");
+    for (const b of panel.querySelectorAll(".delete-export")) {
+      b.hidden = !canDelete();
+      b.title = block || b.dataset.block || "Permanently delete all files in this saved export.";
+      b.disabled = b.hidden || !!block || !!b.dataset.block;
+    }
+  }
+  function confirmDelete(item) {
+    if (!canDelete() || deleteBlock() || busy || pending || !loaded || !exports.includes(item)) return;
+    const params = new URLSearchParams({parts: item.parts, bytes: item.bytes});
+    const path = "/history/series/" + item.key + "/parts?" + params;
+    const dates = item.ranges.length === 1 ? period(item.ranges[0]) + " UTC" : counted(item.ranges.length, "saved range");
+    const warning = "Permanently delete this " + (item.complete ? "export" : "partial export") +
+      " from the server (" + counted(item.parts, "file") + ", " + bytes(item.bytes) + ")? " +
+      venue(item) + " · Requested " + preciseStamp(item.from_ms) + " to " + preciseStamp(item.to_ms) +
+      " UTC (exclusive). " + (item.complete ? "" : "Saved data covers " + dates + ". ") +
+      "Live data and other exports stay intact. Shared files still take up space until their last copy is removed.";
+    change("Delete " + label(item) + "?", warning, "Delete export", path, "DELETE", undefined, null, () => {
+      exports = exports.filter(entry => entry.key !== item.key);
+      showExports();
+      showNotice("Deleted saved export for " + label(item) + ".");
+      onDeleted();
+      load();
+    });
   }
   function showExports() {
     detail = null;
@@ -91,10 +116,14 @@ function createSavedHistory({selection, apply, download, copy}) {
       use.title = "Fill the form with the requested range. No download will start.";
       const view = button("View files", () => openFiles(item, [null]), "link");
       view.disabled = !item.parts;
+      const remove = button("Delete", () => confirmDelete(item), "link danger delete-export");
+      if (item.invalid_parts || !Number.isSafeInteger(item.parts) || !Number.isSafeInteger(item.bytes) || !item.parts || !item.bytes) {
+        remove.dataset.block = "Inspect the invalid files on the server before deleting this export.";
+      }
       return [
         element("div", "", element("strong", "", label(item)), sub(venue(item))),
         dates, element("div", "", number(item.rows), sub("Schema v" + item.schema_version)),
-        bytes(item.bytes), element("div", "row", use, view),
+        bytes(item.bytes), element("div", "row", use, view, remove),
       ];
     });
     list.replaceChildren(...(rows.length ? [table(["Stream", "Saved dates (UTC)", "Rows", "Size", "Actions"], rows)] : []));
@@ -141,6 +170,7 @@ function createSavedHistory({selection, apply, download, copy}) {
     const controller = pending = new AbortController();
     refresh.disabled = true;
     refresh.textContent = "Loading…";
+    actionState(busy);
     try {
       const data = await request(path, "GET", undefined, false, controller.signal);
       if (pending === controller) render(data);
@@ -155,6 +185,7 @@ function createSavedHistory({selection, apply, download, copy}) {
         pending = null;
         refresh.textContent = "Refresh";
         refresh.disabled = false;
+        actionState(busy);
       }
     }
   }

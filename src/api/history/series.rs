@@ -19,12 +19,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
-use tokio::sync::Semaphore;
+use tokio::sync::{RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 pub(super) struct Series {
     current: Mutex<Option<Arc<Run>>>,
     scans: Arc<Semaphore>,
+    // Serialize removal with admission, catalog scans and opening a file.
+    // An already opened download keeps its own descriptor until it finishes.
+    access: Arc<RwLock<()>>,
 }
 
 impl Default for Series {
@@ -32,6 +35,7 @@ impl Default for Series {
         Self {
             current: Mutex::default(),
             scans: Arc::new(Semaphore::new(2)),
+            access: Arc::default(),
         }
     }
 }
@@ -116,6 +120,7 @@ impl Series {
     }
 
     fn begin(&self, run: Arc<Run>) -> Result<(), ApiError> {
+        let _access = self.access.try_read().map_err(|_| busy())?;
         let mut current = self.current.lock().unwrap();
         if current.as_ref().is_some_and(|s| s.active()) {
             return Err(ApiError::new(
@@ -206,6 +211,13 @@ fn invalid(e: anyhow::Error) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, e.to_string())
 }
 
+fn busy() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "Saved History is busy. Retry shortly.",
+    )
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::api) struct SeriesQuery {
@@ -218,6 +230,13 @@ pub(in crate::api) struct SeriesQuery {
 pub(in crate::api) struct PartsQuery {
     after_ms: Option<u64>,
     limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::api) struct RemoveQuery {
+    parts: u64,
+    bytes: u64,
 }
 
 // Keep scans separate from the exchange listing permits. Hold the permit
@@ -252,8 +271,16 @@ async fn scan(
                 "Saved History is busy. Retry shortly.",
             )
         })?;
+    let access = app
+        .history
+        .series
+        .access
+        .clone()
+        .try_read_owned()
+        .map_err(|_| busy())?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _access = access;
         read(&root, limit).map(Json)
     })
     .await
@@ -279,6 +306,53 @@ pub(in crate::api) async fn parts(
         inventory::parts(root, &key, q.after_ms, limit)
     })
     .await
+}
+
+pub(in crate::api) async fn remove(
+    State(app): State<App>,
+    Extension(revoked): Extension<CancellationToken>,
+    Path(key): Path<String>,
+    Query(expected): Query<RemoveQuery>,
+) -> Result<StatusCode, ApiError> {
+    app.history.ensure_ready()?;
+    let series = &app.history.series;
+    let access = series
+        .access
+        .clone()
+        .try_write_owned()
+        .map_err(|_| busy())?;
+    if series
+        .current
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|r| r.active())
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Wait for the active server export to finish before deleting saved data.",
+        ));
+    }
+    // A disconnect cannot drop the lock while the filesystem is changing.
+    app.jobs
+        .clone()
+        .spawn_blocking(move || {
+            let _access = access;
+            let root = app
+                .history
+                .root
+                .parent()
+                .context("Missing data directory")?
+                .join("exports");
+            inventory::remove(&root, &key, expected, &revoked)?;
+            let mut current = app.history.series.current.lock().unwrap();
+            if current.as_ref().is_some_and(|r| r.key == key) {
+                *current = None;
+            }
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
+        .map_err(anyhow::Error::from)?
 }
 
 // A key names a committed export, independent of the ephemeral run ID.
@@ -311,9 +385,19 @@ async fn open_part(
         .parent()
         .context("Missing data directory")?
         .join("exports");
-    tokio::task::spawn_blocking(move || storage::open_saved(&root, &key, start, version))
-        .await
-        .map_err(anyhow::Error::from)?
+    let access = app
+        .history
+        .series
+        .access
+        .clone()
+        .try_read_owned()
+        .map_err(|_| busy())?;
+    tokio::task::spawn_blocking(move || {
+        let _access = access;
+        storage::open_saved(&root, &key, start, version)
+    })
+    .await
+    .map_err(anyhow::Error::from)?
 }
 
 pub(in crate::api) async fn receipt(

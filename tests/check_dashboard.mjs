@@ -384,7 +384,7 @@ try {
   assert(await run(async () => {
     const read = (path, status, body = null) =>
       readJson(new Response(body, {status}), session, "DELETE", false, path);
-    for (const path of ["/cache", "/cache?clear_id=key", "/cache/stream?clear_id=key"]) {
+    for (const path of ["/cache", "/cache?clear_id=key", "/cache/stream?clear_id=key", "/history/series/key/parts?parts=1&bytes=64"]) {
       await read(path, 204);
       for (const status of [401, 403, 409, 412]) {
         const error = await read(path, status).catch(e => e);
@@ -396,7 +396,7 @@ try {
       }
     }
     return (await read("/history/jobs/id", 200, "{}")) != null;
-  }), "Only 204 confirms a cache clear. Preserve HTTP rejection codes and check receipts for unexpected success responses");
+  }), "Only 204 confirms a cache clear or saved export deletion. Preserve HTTP rejection codes");
   assert(await run(() => candleCounts({pending_intervals: 1, overdue_intervals: 0}) === "1 pending close" &&
     candleCounts({pending_intervals: 0, overdue_intervals: 2}) === "2 overdue closes" &&
     candleCounts({missing_intervals: 1}) === "1 pending close" &&
@@ -545,6 +545,19 @@ try {
   await until(() => run(() => controls.el("api-hint").textContent.includes("No server export")), "empty server export queue");
   assert(await run(() => controls.el("api-copy").disabled && document.querySelector(".api-test").hidden),
     "Cancel requires an actual running server export");
+  await run(() => controls.select("api-operation", "historyDelete"));
+  await wait("#api-series-bytes");
+  assert(await run(({key, size}) => {
+    const {el, fill} = controls;
+    if (!el("api-copy").disabled || el("api-series-key").value) return false;
+    fill("api-series-key", key);
+    fill("api-series-parts", "1");
+    if (!el("api-copy").disabled) return false;
+    fill("api-series-bytes", String(size));
+    const command = el("api-command").textContent;
+    return document.querySelector(".api-test").hidden && command.includes("--request DELETE") &&
+      command.includes("/history/series/" + key + "/parts?parts=1&bytes=" + size);
+  }, {key: savedKey, size: payload.length}), "Permanent deletion must be copy-only with an explicit key and inventory totals");
   for (const [operation, download] of [["historyPart", false], ["historyPartDownload", true]]) {
     await run(id => controls.select("api-operation", id), operation);
     await wait("#api-series-key");
@@ -588,6 +601,37 @@ try {
     return valid;
   }, digest), "A published file must show its stored SHA-256 and download action");
   await wait("#saved-list .use-period:enabled");
+  await wait("#saved-list .delete-export:enabled:not([hidden])");
+  assert(await run(({symbol, start, size}) => {
+    const {el} = controls;
+    const modal = el("confirm");
+    el("saved-list").querySelector(".delete-export").click();
+    const warning = el("warning").textContent;
+    const details = modal.open && el("question").textContent.includes(symbol + " · Trades") &&
+      warning.includes("Permanently delete") && warning.includes("1 file") && warning.includes(bytes(size)) &&
+      warning.includes("Binance · USD-M Futures") && warning.includes(preciseStamp(start)) &&
+      warning.includes(preciseStamp(start + 1) + " UTC (exclusive)") && warning.includes("Shared files") &&
+      el("accept").classList.contains("danger");
+    modal.querySelector("[data-close]").click();
+    return details && !modal.open;
+  }, {symbol: capture.symbol, start: savedStart, size: payload.length}), "Deletion must identify the exact saved export and require confirmation");
+  assert(await run(async key => (await request("/history/series")).series.some(s => s.key === key), savedKey),
+    "Cancelling the dialog must leave the saved files intact");
+  if (process.env.GITHUB_ACTIONS) {
+    // Exercise deletion only on the temporary CI recorder created above.
+    await run(() => {
+      controls.el("saved-list").querySelector(".delete-export").click();
+      controls.el("accept").click();
+    });
+    await wait("#confirm:not([open])");
+    await wait("#saved-refresh:enabled");
+    assert(await run(async () => {
+      const {el} = controls;
+      return !(await request("/history/series")).series.length && !el("saved-list").children.length &&
+        el("saved-message").textContent.includes("No saved exports") &&
+        el("saved-coverage").textContent.includes("No matching dates saved");
+    }), "Deleting the test export must refresh the server inventory and selected coverage");
+  }
   assert(await run(async () => {
     const {el} = controls;
     const updated = el("history-updated").textContent;

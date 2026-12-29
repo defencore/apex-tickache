@@ -277,6 +277,7 @@ tickache_api --output SOLUSDT.ndjson.gz "$API/subscriptions/$ID/download" &&
 | `POST /history/series` | [Save a multi-year export on the server](#save-history-on-the-server) in consecutive parts (admin) |
 | `DELETE /history/series/{id}` | Cancel remaining work and keep saved parts (admin) |
 | `GET /history/series/{key}/parts` | [List published files](#find-saved-history) for one key, including parts on either side of a gap |
+| `DELETE /history/series/{key}/parts?parts=…&bytes=…` | [Permanently delete one saved export](#delete-a-saved-export) and all its parts (admin) |
 | `GET /history/series/{key}/parts/{from_ms}` | [Read one saved part's time bounds, schema version, counts and SHA-256](#read-saved-history-parts) |
 | `GET /history/series/{key}/parts/{from_ms}/download` | Download that part as normalized NDJSON.gz |
 | `GET /history/jobs` | Inspect the [export queue](#queue-historical-exports), progress and resource limits |
@@ -534,7 +535,7 @@ tickache_api "$API/history/jobs" | jq --arg id "$(echo "$SERIES" | jq -er '.id')
 
 Under `server_export`, `reused_parts`, `reused_rows` and `reused_bytes` show how much of this run came from saved parts. The `parts`, `rows` and `bytes` totals already include them. The compressed byte count measures the logical export size. A hard-linked file uses disk space until the last link is removed.
 
-**Plan for permanent disk use.** The returned `directory` is relative to `TICKACHE_DATA_DIR`. Each committed part contains `data.ndjson.gz` and `part.json` under `exports/<key>/<from_ms>/`. Ignore temporary `.writing-*` directories. Only temporary inputs and the input cache use the History scratch budget in this mode. Output stays outside both the scratch budget and rolling live cache, including while it is written. Keep exports on the data filesystem. Writes preserve the larger of 2 GiB or the live reserve plus 64 MiB. Cancellation keeps committed parts. Remove unneeded series on the recorder while the service is stopped.
+**Plan for permanent disk use.** The returned `directory` is relative to `TICKACHE_DATA_DIR`. Each committed part contains `data.ndjson.gz` and `part.json` under `exports/<key>/<from_ms>/`. Ignore temporary `.writing-*` directories. Only temporary inputs and the input cache use the History scratch budget in this mode. Output stays outside both the scratch budget and rolling live cache, including while it is written. Keep exports on the data filesystem. Writes preserve the larger of 2 GiB or the live reserve plus 64 MiB. Cancellation keeps committed parts. Administrators can [delete a saved export](#delete-a-saved-export) after the run stops.
 
 #### Find saved History
 
@@ -563,6 +564,25 @@ fi
 For the next page, pass `next_after` as `after` when listing series or `next_after_ms` as `after_ms` when listing files. Stop when the relevant cursor is null. The file cursor is an **exclusive start time**. Passing the last file’s end can skip the following file.
 
 The files list always sorts by increasing `from_ms`. During a newest-first run, newly published files appear **before** the previous page cursor. Refresh `GET /history/series/{key}/parts` without `after_ms` to see them. Track files by `key` and `from_ms` to avoid reading a part twice.
+
+#### Delete a saved export
+
+In **History → Saved on server**, choose **Delete** on the export you want to remove. Review the market, pair, feed, UTC range, file count and size before choosing **Delete export**. **This permanently removes every saved part under that key**, including completed parts of an interrupted run. Other saved exports, temporary queue results and live recordings remain available. Shared files can still occupy disk space until the last hard link and open download are gone.
+
+An administrator token and `server_export_delete: true` in `GET /history/sources` are required. Wait until no server export is running or cancelling. To stop a run and keep its files, use **Cancel export** or `DELETE /history/series/{id}` with the run ID.
+
+For API deletion, copy the exact `key`, `parts` and `bytes` from the same [inventory entry](#find-saved-history). Use the total compressed bytes for that key, even if its files are shared. This Bash example uses the [admin helper](#use-the-api) and asks for the values explicitly.
+
+```bash
+read -r -p 'Export key to permanently delete: ' export_key
+read -r -p 'Total parts and bytes, separated by a space: ' parts bytes
+if [[ $export_key =~ ^[a-zA-Z0-9_-]{1,180}-v[12]$ && $parts =~ ^[0-9]+$ && $bytes =~ ^[0-9]+$ ]]; then
+  tickache_api --include --request DELETE \
+    "$API/history/series/$export_key/parts?parts=$parts&bytes=$bytes"
+fi
+```
+
+HTTP 204 confirms deletion. On HTTP 409, refresh **Saved on server** and check for an active run or changed totals. If the recorder reports unexpected files, inspect the export directory before trying again.
 
 #### Read saved History parts
 

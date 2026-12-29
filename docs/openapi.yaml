@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: APEX Tickache
-  version: 1.15.0
+  version: 1.16.0
   description: |
     The service generates the admin bearer token in the token file on first
     start. An admin can issue a separate reader token in the reader-token file.
@@ -181,6 +181,8 @@ paths:
         The request limits then apply to each part of the export.
         If server_export_inventory is true, readers and admins can discover
         saved files with listHistorySeries and listHistorySeriesParts.
+        If server_export_delete is true, admins can permanently remove a
+        saved export with deleteHistorySeriesParts.
         No subscription is required. The dashboard's Recorder option uses
         listSnapshots and downloadPeriod with time_basis=source_ms. These
         return whole retained windows and use the live record schemas.
@@ -671,7 +673,8 @@ paths:
         Admin only. Use the run ID from createHistorySeries or listHistoryJobs.
         Cancellation is asynchronous. A part already synced can still be
         published. A request for the latest finished run also returns 204
-        and leaves all published files in place.
+        and leaves all published files in place. To delete saved files,
+        wait for cancellation to finish and use deleteHistorySeriesParts.
       parameters:
         - name: id
           in: path
@@ -722,6 +725,48 @@ paths:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '409': {$ref: '#/components/responses/HistoryInventoryInvalid'}
         '429': {$ref: '#/components/responses/HistoryInventoryBusy'}
+        '500': {$ref: '#/components/responses/Failure'}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
+    delete:
+      operationId: deleteHistorySeriesParts
+      summary: Permanently remove all saved parts of one export
+      description: |
+        Admin only. Check server_export_delete in listHistorySources.
+        Copy key, parts and bytes from the same listHistorySeries entry.
+        The totals cover the entire saved selection, including partial
+        exports. The recorder rejects the request if either total changed.
+        Review a fresh listing before retrying.
+
+        Wait until no server export is running or cancelling. This action
+        removes only the named series. Other saved exports, temporary
+        jobs and live recordings remain available. An existing download
+        may finish. Shared data occupies disk space until the last hard
+        link is removed and the last reader closes the file.
+      parameters:
+        - {$ref: '#/components/parameters/HistorySeriesKey'}
+        - name: parts
+          in: query
+          required: true
+          description: Total number of published parts listed for this key.
+          schema: {$ref: '#/components/schemas/UInt'}
+        - name: bytes
+          in: query
+          required: true
+          description: Logical compressed byte count listed for this key.
+          schema: {$ref: '#/components/schemas/UInt'}
+      responses:
+        '204': {description: The saved export was deleted.}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404':
+          description: No saved series exists for this key.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '409':
+          description: A server export is active, the totals changed or the directory contains unsafe or unexpected entries.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '500': {$ref: '#/components/responses/Failure'}
         '503': {$ref: '#/components/responses/HistoryUnavailable'}
   /api/v1/history/series/{key}/parts/{from_ms}:
@@ -2936,6 +2981,7 @@ components:
           description: Supported values of the order query parameter for createHistorySeries.
         server_export_reuse: {type: boolean, description: Whether createHistorySeries can reuse saved parts across ranges.}
         server_export_inventory: {type: boolean, description: Whether listHistorySeries and listHistorySeriesParts are available.}
+        server_export_delete: {type: boolean, description: Whether an administrator can use deleteHistorySeriesParts.}
         server_ms: {$ref: '#/components/schemas/UInt', description: Recorder time in UTC Unix milliseconds for selecting a historical range.}
         sources: {type: array, items: {$ref: '#/components/schemas/HistorySource'}}
         max_days: {type: integer, minimum: 1, maximum: 367, example: 31, description: Daily archive limit. Use the option's max_days for Kline.}

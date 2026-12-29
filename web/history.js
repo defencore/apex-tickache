@@ -82,6 +82,10 @@ const historyGuide = (() => {
   };
 
   const saved = createSavedHistory({
+    canDelete: () => canManage() && catalog?.server_export_delete === true,
+    deleteBlock: () => seriesActive() ? "Wait for the active server export to finish." :
+      !lastLimits ? "Waiting for the export queue." : "",
+    onDeleted: () => refreshJobs(true),
     selection() {
       if (current?.source !== "archive" && !(current?.source === "samples" && current.feed === "kline")) return;
       const pair = normalize(symbol.value), start = from.valueAsNumber, end = to.valueAsNumber;

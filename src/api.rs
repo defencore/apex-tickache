@@ -256,7 +256,10 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
             get(history::series::list).post(history::series::submit),
         )
         .route("/history/series/{id}", delete(history::series::cancel))
-        .route("/history/series/{key}/parts", get(history::series::parts))
+        .route(
+            "/history/series/{key}/parts",
+            get(history::series::parts).delete(history::series::remove),
+        )
         .route(
             "/history/series/{key}/parts/{from_ms}",
             get(history::series::receipt),

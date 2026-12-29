@@ -14,8 +14,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const DATA: &str = "data.ndjson.gz";
-const META: &str = "part.json";
+pub(super) const DATA: &str = "data.ndjson.gz";
+pub(super) const META: &str = "part.json";
 
 #[derive(Deserialize, Serialize)]
 pub(in crate::api) struct Receipt {

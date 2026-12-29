@@ -29,6 +29,8 @@ The kernel can briefly exceed the memory cap during reclaim. A worker that runs 
 
 For [multi-year server exports](../README.md#save-history-on-the-server), budget for all published parts plus the shared History scratch space, live recordings and free-space reserve. Server exports use scratch space for inputs only. Output stays under `TICKACHE_DATA_DIR/exports` on the same filesystem until you remove it. The live cache size limit does not apply to these files. The output and its temporary inputs preserve at least 2 GiB of free space or the live reserve plus 64 MiB, whichever is larger. Inspect free space on the recorder and its backing storage before starting. A container's filesystem can report more free space than the host volume or thin pool can supply.
 
+To reclaim storage, an administrator can [delete a saved export](../README.md#delete-a-saved-export) from **History → Saved on server** once all server exports have stopped. Cancelling a run keeps its completed files. The size shown is logical. Shared files stay on disk while other exports still link to them or a download holds them open.
+
 Use systemd 254 or newer with a unified cgroup v2 mount at `/sys/fs/cgroup`. The sample expects the [standard service](../deploy/apex-tickache.service) in `system.slice`, an unprivileged service identity and an ordinary host cgroup namespace. A container with a read-only cgroup mount or no delegation cannot use this profile.
 
 ```sh

@@ -187,6 +187,73 @@ fn directory(path: &Path) -> Result<bool, ApiError> {
     }
 }
 
+pub(super) fn remove(
+    root: &Path,
+    key: &str,
+    expected: super::RemoveQuery,
+    revoked: &tokio_util::sync::CancellationToken,
+) -> Result<(), ApiError> {
+    let selection = Selection::parse(key).ok_or_else(bad_key)?;
+    let dir = root.join(key);
+    if !directory(root)? || !directory(&dir)? {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Server export not found.",
+        ));
+    }
+    let unsafe_files = || {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "Unexpected files or invalid parts. Inspect this export on the server before deleting it.",
+        )
+    };
+    let coverage = selection.scan(&dir, |_, _| {})?;
+    if coverage.invalid_parts > 0 || coverage.parts == 0 {
+        return Err(unsafe_files());
+    }
+    if (expected.parts, expected.bytes) != (coverage.parts, coverage.bytes) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "The saved export changed. Refresh Saved on server and confirm the new size.",
+        ));
+    }
+    // Listing intentionally ignores unknown files and unfinished writes.
+    // Deletion must reject both, even in one subdirectory of a large export.
+    for entry in fs::read_dir(&dir).map_err(anyhow::Error::from)? {
+        let entry = entry.map_err(anyhow::Error::from)?;
+        let name = entry.file_name();
+        if !entry.file_type().map_err(anyhow::Error::from)?.is_dir()
+            || name.to_str().and_then(|v| v.parse::<u64>().ok()).is_none()
+        {
+            return Err(unsafe_files());
+        }
+        for child in fs::read_dir(entry.path()).map_err(anyhow::Error::from)? {
+            let child = child.map_err(anyhow::Error::from)?;
+            if !child.file_type().map_err(anyhow::Error::from)?.is_file()
+                || !matches!(
+                    child.file_name().to_str(),
+                    Some(storage::DATA | storage::META)
+                )
+            {
+                return Err(unsafe_files());
+            }
+        }
+    }
+    if revoked.is_cancelled() {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Token revoked"));
+    }
+    // A single rename takes only this key out of the visible inventory.
+    // Unlinking its files preserves open downloads and links in other exports.
+    let trash = tempfile::Builder::new()
+        .prefix(".deleting-")
+        .tempdir_in(root)
+        .context("Cannot stage server export removal")?;
+    fs::rename(&dir, trash.path().join("parts")).context("Cannot detach saved export")?;
+    trash.close().context("Cannot remove saved export files")?;
+    crate::files::sync_parent(&dir)?;
+    Ok(())
+}
+
 pub(super) fn list(root: &Path, after: Option<&str>, limit: usize) -> Result<Value, ApiError> {
     if after.is_some_and(|key| Selection::parse(key).is_none()) {
         return Err(bad_key());

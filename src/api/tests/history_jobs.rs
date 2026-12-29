@@ -358,6 +358,23 @@ async fn multi_year_server_export_is_bounded_and_can_be_cancelled_before_downloa
     client
         .call(Method::DELETE, "/history/series/wrong", None, 404)
         .await;
+    client
+        .call(
+            Method::DELETE,
+            "/history/series/00000000000000000000000000000000",
+            None,
+            404,
+        )
+        .await;
+    client
+        .call(
+            Method::DELETE,
+            &format!("{path}/{key}/parts?parts=0&bytes=0"),
+            None,
+            409,
+        )
+        .await;
+    assert_eq!(client.get(JOBS).await["server_export"]["state"], "running");
     let cancel = format!("{path}/{}", first["id"].as_str().unwrap());
     client.call(Method::DELETE, &cancel, None, 204).await;
     timeout(Duration::from_secs(5), async {
@@ -408,6 +425,151 @@ fn save_inventory_row(
     fs::write(part.join("part.json"), receipt.to_string()).unwrap();
     fs::write(part.join("data.ndjson.gz"), &data).unwrap();
     data.len() as u64
+}
+
+#[tokio::test]
+async fn saved_series_delete_requires_admin_and_preserves_other_links_and_open_reads() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("exports");
+    let trades = exchange::recorded_trades();
+    let start = trades[2].trade_ms;
+    let split = trades[3].trade_ms;
+    let end = trades[4].trade_ms;
+    let key = format!("binance-futures-SOLUSDT-trades-archive-{start}-{end}-v1");
+    let other = format!("binance-futures-SOLUSDT-trades-archive-{start}-{split}-v1");
+    let saved = root.join(&key);
+    let size = save_inventory_row(&saved, start, split, &trades[2], 1)
+        + save_inventory_row(&saved, split, end, &trades[3], 1);
+    let shared = root.join(&other).join(start.to_string());
+    fs::create_dir_all(&shared).unwrap();
+    for file in ["data.ndjson.gz", "part.json"] {
+        fs::hard_link(saved.join(start.to_string()).join(file), shared.join(file)).unwrap();
+    }
+    let expected = fs::read(shared.join("data.ndjson.gz")).unwrap();
+    fs::write(
+        dir.path().join("history-cooldowns.json"),
+        json!({"data.binance.vision":now_ms() + 60_000}).to_string(),
+    )
+    .unwrap();
+    let mut client = Client::open(dir.path()).await;
+    assert_eq!(
+        client.get("/history/sources").await["server_export_delete"],
+        true
+    );
+    let run = run_series(
+        &client,
+        json!({"exchange":"binance","market":"futures","symbol":"SOLUSDT",
+            "source":"archive","feed":"trades","from_ms":start,"to_ms":end}),
+        5,
+    )
+    .await;
+    assert_fully_reused(&run, 2);
+    let parts = format!("/history/series/{key}/parts");
+    let path = format!("{parts}?parts=2&bytes={size}");
+    let download = format!("{parts}/{start}/download");
+    let unauthenticated = HttpRequest::delete(format!("/api/v1{path}"))
+        .body(Body::empty())
+        .unwrap();
+    client.send(unauthenticated, 401).await;
+    let reader = client.issue("/reader-token").await;
+    let admin = std::mem::replace(&mut client.token, reader);
+    client.call(Method::DELETE, &path, None, 403).await;
+    let opened = client.call(Method::GET, &download, None, 200).await;
+    client.token = admin;
+    for query in ["", "?parts=2", "?bytes=0", "?parts=-1&bytes=0"] {
+        client
+            .call(Method::DELETE, &format!("{parts}{query}"), None, 400)
+            .await;
+    }
+    for query in [
+        format!("parts=1&bytes={size}"),
+        format!("parts=2&bytes={}", size - 1),
+    ] {
+        client
+            .call(Method::DELETE, &format!("{parts}?{query}"), None, 409)
+            .await;
+        assert_eq!(
+            client.get(&parts).await["parts"].as_array().unwrap().len(),
+            2
+        );
+    }
+    client.call(Method::DELETE, &path, None, 204).await;
+    assert!(!saved.exists());
+    assert_eq!(bytes(opened).await.as_ref(), expected);
+    assert!(client.get(JOBS).await["server_export"].is_null());
+    client.call(Method::DELETE, &path, None, 404).await;
+    client.call(Method::GET, &download, None, 404).await;
+    let list = client.get("/history/series").await;
+    assert_eq!(list["series"].as_array().unwrap().len(), 1);
+    assert_eq!(list["series"][0]["key"], other);
+    let kept = client
+        .call(Method::GET, &download.replace(&key, &other), None, 200)
+        .await;
+    assert_eq!(bytes(kept).await.as_ref(), expected);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn saved_series_delete_validates_the_whole_tree_before_unlinking_any_part() {
+    let dir = tempdir().unwrap();
+    let trades = exchange::recorded_trades();
+    let at = |i: usize| trades[i].trade_ms;
+    let key = format!(
+        "binance-futures-SOLUSDT-trades-archive-{}-{}-v1",
+        at(2),
+        at(6)
+    );
+    let saved = dir.path().join("exports").join(&key);
+    // A cancelled export has a hole and must still be removable.
+    for i in [2, 4] {
+        save_inventory_row(&saved, at(i), at(i + 1), &trades[i], 1);
+    }
+    let client = Client::open(dir.path()).await;
+    let original = client.get("/history/series").await;
+    let path = format!(
+        "/history/series/{key}/parts?parts=2&bytes={}",
+        original["series"][0]["bytes"]
+    );
+    for invalid in ["bad.name-v1", "%2e%2e%2fsecret-v1", "invalid-v3"] {
+        client
+            .call(Method::DELETE, &path.replace(&key, invalid), None, 400)
+            .await;
+    }
+    let part = saved.join(at(4).to_string());
+    for extra in [saved.join("notes.txt"), part.join("notes.txt")] {
+        fs::File::create(&extra).unwrap();
+        client.call(Method::DELETE, &path, None, 409).await;
+        assert!(extra.is_file());
+        assert_eq!(client.get("/history/series").await, original);
+        fs::remove_file(extra).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        let alias = key.replace("SOLUSDT", "BTCUSDT");
+        let link = dir.path().join("exports").join(&alias);
+        std::os::unix::fs::symlink(&saved, &link).unwrap();
+        client
+            .call(Method::DELETE, &path.replace(&key, &alias), None, 409)
+            .await;
+        assert!(link.is_symlink());
+        fs::remove_file(link).unwrap();
+        let outside = dir.path().join("detached");
+        fs::rename(&part, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &part).unwrap();
+        client.call(Method::DELETE, &path, None, 409).await;
+        assert!(part.is_symlink());
+        fs::remove_file(&part).unwrap();
+        fs::rename(&outside, &part).unwrap();
+        assert_eq!(client.get("/history/series").await, original);
+    }
+    client.call(Method::DELETE, &path, None, 204).await;
+    assert!(
+        client.get("/history/series").await["series"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    client.close().await;
 }
 
 #[tokio::test]

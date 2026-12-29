@@ -91,6 +91,7 @@ const apiGuide = (() => {
       ["historySeries", "POST", "Save on server", "/history/series", "Save an archive or Kline range spanning years as sequential NDJSON.gz parts in the recorder’s data directory. Parts stay on disk after the temporary queue expires. Repeat the same range to resume. Poll server_export in Export queue for progress and the directory."],
       ["historySeriesCancel", "DELETE", "Cancel server export", "/history/series/{id}", "Stop the active server export. Completed parts stay on disk. Use server_export.id from Export queue, separate from the job_id of the current part."],
       ["historyParts", "GET", "List saved parts", "/history/series/{key}/parts", "Use a key from Saved on server to see published files in time order. For the next page, enter next_after_ms. A null cursor ends the list. The recorder checks receipts and file sizes locally. Downloads verify the compressed bytes."],
+      ["historyDelete", "DELETE", "Delete saved export", "/history/series/{key}/parts", "Permanently delete all saved files for one key. Copy key, parts and bytes from the same Saved on server entry. A changed count or size returns 409. Wait for server exports to finish first. Live data and other exports are unaffected."],
       ["historyPart", "GET", "Saved part metadata", "/history/series/{key}/parts/{from_ms}", "Enter a key from Saved on server and a part’s from_ms from List saved parts. Check rows, bytes, sha256, schema_version and missing_bars."],
       ["historyPartDownload", "GET", "Download saved part", "/history/series/{key}/parts/{from_ms}/download", "Download a saved NDJSON.gz part without requesting exchange data again. Compare SHA-256 with Saved part metadata. Decode every gzip member. Use Data schemas → History for this feed and keep the exchange, pair, market and interval from the export."],
       ["historyJob", "GET", "Job status", "/history/jobs/{job_id}", "Inspect coverage for recent and sampled data. For Kline, compare effective_to_ms with the requested end and check missing_bars. downloaded_bytes tracks network input and cached_bytes tracks archive cache reads. reused_periods and reused_bytes track normalized output copied from ready exports. Both downloaded and converted include reused_files."],
@@ -314,6 +315,24 @@ const apiGuide = (() => {
 
   async function savedFields({method, path}, revision) {
     const key = path.includes("{key}") && control(inputs, "Server export key", "series-key", "text");
+    if (method === "DELETE") {
+      const guard = pair();
+      const parts = control(guard, "Saved parts", "series-parts", "text");
+      const bytes = control(guard, "Total bytes", "series-bytes", "text");
+      parts.inputMode = bytes.inputMode = "numeric";
+      const positive = value => /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
+      // Never preselect an export for a destructive command.
+      key.oninput = parts.oninput = bytes.oninput = () => {
+        const id = key.value.trim();
+        if (!/^[A-Za-z0-9_-]{1,180}-v[12]$/.test(id) || !positive(parts.value) || !positive(bytes.value)) {
+          return setRequest(null, "Enter the exact key, parts and bytes from Saved on server.");
+        }
+        const query = new URLSearchParams({parts: parts.value, bytes: bytes.value});
+        setRequest({method, path: path.replace("{key}", id) + "?" + query},
+          "Admin only. Running this command permanently deletes the entire saved export.");
+      };
+      return key.oninput();
+    }
     const start = path.includes("{from_ms}") && control(inputs, "Part start (UTC ms)", "series-from", "text");
     const page = !start && pair();
     const limit = page && control(page, "Page size", "series-limit", "number");

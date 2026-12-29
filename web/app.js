@@ -334,10 +334,11 @@ function isCacheClear(method, path) {
 }
 
 async function readJson(response, current, method = "GET", snapshots = false, path = "") {
-  if (isCacheClear(method, path) && response.ok && response.status !== 204) {
+  const deletingExport = method === "DELETE" && path.startsWith("/history/series/") && path.includes("/parts?");
+  if ((isCacheClear(method, path) || deletingExport) && response.ok && response.status !== 204) {
     // A proxy page or an acceptance response cannot confirm deletion.
-    // Leave the outcome unknown so the caller checks the receipt.
     response.body?.cancel().catch(() => {});
+    if (deletingExport) throw new Error("Deletion was not confirmed. Refresh Saved on server before retrying.");
     throw new Error("Cache clear was not confirmed.");
   }
   const body = response.status === 204 ? {} : await (snapshots
