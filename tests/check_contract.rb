@@ -82,7 +82,9 @@ def guide_operations
   # The guide is a literal array with optional trailing commas. Pause and
   # forget share a DELETE route and differ only by the query string.
   entries = JSON.parse(groups.gsub(/,\s*(?=\])/, '')).flat_map(&:last)
-  entries.map do |_, method, _, relative|
+  keys = Set.new
+  entries.map do |key, method, _, relative|
+    abort "Duplicate API guide key #{key}" unless keys.add?(key)
     path = relative.split('?', 2).first
     operation(method, path == '/healthz' ? path : base + path)
   end.to_set

@@ -545,7 +545,7 @@ try {
   await until(() => run(() => controls.el("api-hint").textContent.includes("No server export")), "empty server export queue");
   assert(await run(() => controls.el("api-copy").disabled && document.querySelector(".api-test").hidden),
     "Cancel requires an actual running server export");
-  await run(() => controls.select("api-operation", "historyDelete"));
+  await run(() => controls.select("api-operation", "historySeriesDelete"));
   await wait("#api-series-bytes");
   assert(await run(({key, size}) => {
     const {el, fill} = controls;
