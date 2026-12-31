@@ -109,6 +109,22 @@ compare('Shared queue fields', fields, queue.fetch('required').to_set)
 compare('Shared queue properties', fields, queue.fetch('properties').keys.to_set)
 abort 'Incorrect shared queue budget' unless queue.dig('properties', 'limit_bytes', 'const') == (8 << 20)
 
+quality = spec.fetch('paths').fetch('/api/v1/history/series/{key}/quality')
+%w[get post].each do |method|
+  operation = quality.fetch(method)
+  ref = operation.dig('responses', '200', 'content', 'application/json', 'schema', '$ref')
+  abort 'Both quality operations must return the saved report' unless ref == '#/components/schemas/HistoryQualityReport'
+  abort 'Quality requests take only a path key' if operation.key?('requestBody')
+end
+summary = '#/components/schemas/HistoryQualitySummary'
+series = schemas.fetch('SavedHistorySeries')
+report = schemas.fetch('HistoryQualityReport')
+unless series.fetch('required').include?('quality') &&
+       series.dig('properties', 'quality', '$ref') == summary &&
+       report.fetch('allOf').any? { |part| part['$ref'] == summary }
+  abort 'Saved exports and quality reports must share the same summary'
+end
+
 positive = schemas.fetch('PositiveTradeAmount')
 pattern = Regexp.new(positive.fetch('pattern'))
 %w[1 01 1.00 0.00000001 000.0100].each do |value|

@@ -19,7 +19,7 @@ pub(super) const META: &str = "part.json";
 
 #[derive(Deserialize, Serialize)]
 pub(in crate::api) struct Receipt {
-    from_ms: u64,
+    pub(super) from_ms: u64,
     pub to_ms: u64,
     pub rows: u64,
     pub bytes: u64,
@@ -70,7 +70,7 @@ pub(super) struct Stage {
     path: PathBuf,
 }
 
-fn directory(path: &Path) -> Result<()> {
+pub(super) fn directory(path: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -132,6 +132,15 @@ fn initialize(dir: &Path, first: bool) -> Result<()> {
 }
 
 pub(super) fn metadata(path: &Path, start: u64, end: u64, version: u8) -> Result<Receipt> {
+    Ok(inspect(path, start, end, version)?.0)
+}
+
+pub(super) fn inspect(
+    path: &Path,
+    start: u64,
+    end: u64,
+    version: u8,
+) -> Result<(Receipt, fs::Metadata)> {
     let meta = path.join(META);
     let data = path.join(DATA);
     let m = fs::symlink_metadata(&meta)?;
@@ -153,7 +162,7 @@ pub(super) fn metadata(path: &Path, start: u64, end: u64, version: u8) -> Result
         "Invalid part bounds or length"
     );
     receipt.digest()?;
-    Ok(receipt)
+    Ok((receipt, m))
 }
 
 fn load(path: &Path, start: u64, end: u64, version: u8) -> Result<(Receipt, File)> {

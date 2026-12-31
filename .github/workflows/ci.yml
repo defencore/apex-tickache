@@ -25,6 +25,12 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: Check MCP stdio and Streamable HTTP against disposable recorders
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tickache-mcp"
+          python="$RUNNER_TEMP/tickache-mcp/bin/python"
+          "$python" -m pip install --only-binary :all: -r mcp/requirements.txt
+          TICKACHE_MCP_TEST_BINARY="$PWD/target/debug/apex-tickache" "$python" -IB -m unittest discover -s mcp -v
       - run: python3 tests/check_diagrams.py
       - run: python3 -B -m unittest discover -s tests -p test_soak.py
       - run: ruby tests/check_contract.rb

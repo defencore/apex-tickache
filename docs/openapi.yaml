@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: APEX Tickache
-  version: 1.16.0
+  version: 1.17.0
   description: |
     The service generates the admin bearer token in the token file on first
     start. An admin can issue a separate reader token in the reader-token file.
@@ -10,8 +10,9 @@ info:
     and history routes. Only an admin can use POST, DELETE or high priority
     for a direct history export.
     Rotating or revoking a token disconnects live readers using that token.
-    GET /api/v1/status reports the authenticated role. Use HTTPS
-    outside loopback. Authenticated responses carry Cache-Control no-store.
+    GET /api/v1/status reports the authenticated role. Use HTTPS for
+    remote access. See the operator guide for private Tailscale deployments.
+    Authenticated responses carry Cache-Control no-store.
     All timestamps are Unix milliseconds in UTC. Latencies are measured in
     milliseconds, with up to three decimal places for local delays.
     Snapshot windows include the start and exclude the end.
@@ -549,7 +550,9 @@ paths:
         for the actual union of published intervals and listHistorySeriesParts
         for individual files. The recorder checks receipts and file lengths
         without reading the full compressed data. Download a part to verify
-        SHA-256. Time coverage alone cannot establish trade ID continuity.
+        SHA-256. The complete flag refers to published files. Read quality
+        for sample coverage and getHistorySeriesQuality for exact gaps.
+        Time coverage alone cannot establish trade ID continuity.
       parameters:
         - {$ref: '#/components/parameters/HistoryInventoryLimit'}
         - name: after
@@ -690,6 +693,77 @@ paths:
           content:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '503': {$ref: '#/components/responses/HistoryUnavailable'}
+  /api/v1/history/series/{key}/quality:
+    get:
+      operationId: getHistorySeriesQuality
+      summary: Read the latest saved data quality report
+      description: |
+        Readers and administrators can inspect a report without starting
+        verification or contacting an exchange. Use a key from listHistorySeries.
+        Changing the set or metadata of saved parts invalidates a previous check.
+        Check supported, status, checked_ms and reason before interpreting counts.
+        An empty gap list alone does not establish a continuous timeline.
+      parameters:
+        - {$ref: '#/components/parameters/HistorySeriesKey'}
+      responses:
+        '200':
+          description: The latest report or the current assessment if no matching check exists.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/HistoryQualityReport'}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/HistorySeriesMissing'}
+        '409': {$ref: '#/components/responses/HistoryInventoryInvalid'}
+        '429': {$ref: '#/components/responses/HistoryInventoryBusy'}
+        '500': {$ref: '#/components/responses/Failure'}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
+    post:
+      operationId: verifyHistorySeriesQuality
+      summary: Verify the timeline of a saved export
+      description: |
+        Admin only. Send no request body. Use a key with quality.supported
+        set to true. The service checks the saved files and compares the UTC
+        timestamps against the expected Kline openings or Binance USD-M
+        Futures open interest samples. A zero-volume candle counts as present.
+
+        Keep the connection open until the report arrives. Missing timestamps
+        inside saved parts can trigger up to eight source probes of up to
+        25 seconds each. Inconclusive checks leave the affected timestamps
+        unverified. A new check replaces the report without changing saved
+        records. Recheck after the exchange revises its history.
+      parameters:
+        - {$ref: '#/components/parameters/HistorySeriesKey'}
+      responses:
+        '200':
+          description: Completed check. Inspect status and gaps for the outcome.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/HistoryQualityReport'}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/HistorySeriesMissing'}
+        '409':
+          description: The saved export is unavailable for verification or changed during the check.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '413':
+          description: The check exceeds the verification limits, including the maximum of 4096 gap ranges.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '429':
+          description: Another timeline check is running. Wait before retrying.
+          headers:
+            Retry-After:
+              description: Suggested wait in seconds.
+              schema: {$ref: '#/components/schemas/UInt'}
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '500': {$ref: '#/components/responses/Failure'}
+        '503': {$ref: '#/components/responses/HistoryUnavailable'}
+        '507':
+          description: Saving the quality report would exceed the available disk budget.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
   /api/v1/history/series/{key}/parts:
     get:
       operationId: listHistorySeriesParts
@@ -2254,6 +2328,10 @@ components:
       description: Invalid or redirected server export directory.
       content:
         application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    HistorySeriesMissing:
+      description: No saved series exists for this key.
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
     HistoryInventoryBusy:
       description: Two inventory scans are already in progress. Retry later.
       content:
@@ -2548,7 +2626,7 @@ components:
         skipped_series: {$ref: '#/components/schemas/UInt', description: Unrecognized or redirected series directories skipped during the scan.}
     SavedHistorySeries:
       type: object
-      required: [key, exchange, market, symbol, feed, source, kline_interval, schema_version, from_ms, to_ms, parts, rows, bytes, missing_bars, invalid_parts, complete, ranges]
+      required: [key, exchange, market, symbol, feed, source, kline_interval, schema_version, from_ms, to_ms, parts, rows, bytes, missing_bars, invalid_parts, complete, ranges, quality]
       properties:
         key: {$ref: '#/components/schemas/HistorySeriesKey'}
         exchange: {$ref: '#/components/schemas/Exchange'}
@@ -2569,10 +2647,69 @@ components:
         missing_bars: {$ref: '#/components/schemas/UInt', description: Kline openings missing within the saved parts. Zero for other feeds.}
         invalid_parts: {$ref: '#/components/schemas/UInt', description: Parts excluded from totals and ranges because they failed metadata checks.}
         complete: {type: boolean, description: Valid parts span the full requested interval with no invalid parts. The exchange can still omit trades or candles.}
+        quality: {$ref: '#/components/schemas/HistoryQualitySummary'}
         ranges:
           type: array
           description: Merged saved intervals in ascending exchange time order. Gaps remain visible between intervals.
           items: {$ref: '#/components/schemas/CoverageRange'}
+    HistoryQualitySummary:
+      type: object
+      description: |
+        Sample coverage for a saved export. Null counts or percentages mean
+        that the value is unknown or does not apply. File coverage is tracked
+        separately by complete on the inventory entry.
+      required: [status, supported, checked_ms, interval_ms, expected, available, missing, coverage_percent, recoverable, source_missing, unverified, reason]
+      properties:
+        status:
+          type: string
+          enum: [complete, source_gaps, recoverable_gaps, corrupted, unchecked]
+          description: |
+            complete means each expected timestamp has a record.
+            source_gaps identifies confirmed omissions from the exchange.
+            recoverable_gaps indicates samples available at the exchange.
+            corrupted indicates a failed integrity check.
+            unchecked includes unsupported feeds and inconclusive checks.
+            Inspect the counts and gap reasons for a mixture of outcomes.
+        supported: {type: boolean, description: Whether the feed supports verification at a fixed interval.}
+        checked_ms: {$ref: '#/components/schemas/NullableUInt', description: Time of the saved check in UTC Unix milliseconds.}
+        interval_ms: {$ref: '#/components/schemas/NullableUInt', description: Kline duration or 300000 for the Binance Futures open interest archive.}
+        expected: {$ref: '#/components/schemas/NullableUInt', description: Number of expected UTC timestamps in the requested range.}
+        available: {$ref: '#/components/schemas/NullableUInt', description: Expected timestamps present in the saved data.}
+        missing: {$ref: '#/components/schemas/NullableUInt', description: Expected timestamps without a saved sample.}
+        coverage_percent: {type: [number, 'null'], minimum: 0, maximum: 100, description: Percentage of expected timestamps present.}
+        recoverable: {$ref: '#/components/schemas/NullableUInt', description: Missing timestamps found in the source during verification.}
+        source_missing: {$ref: '#/components/schemas/NullableUInt', description: Missing timestamps also absent from the checked source.}
+        unverified: {$ref: '#/components/schemas/NullableUInt', description: Missing timestamps whose availability has yet to be confirmed.}
+        reason: {type: [string, 'null'], description: Additional context for interpreting this report.}
+    HistoryQualityReport:
+      allOf:
+        - {$ref: '#/components/schemas/HistoryQualitySummary'}
+        - type: object
+          required: [key, gaps]
+          properties:
+            key: {$ref: '#/components/schemas/HistorySeriesKey'}
+            gaps:
+              type: array
+              maxItems: 4096
+              description: Contiguous intervals grouped by reason. The start is inclusive and the end exclusive.
+              items: {$ref: '#/components/schemas/HistoryQualityGap'}
+    HistoryQualityGap:
+      allOf:
+        - {$ref: '#/components/schemas/CoverageRange'}
+        - type: object
+          required: [missing, reason]
+          properties:
+            missing: {$ref: '#/components/schemas/UInt', minimum: 1, description: Number of missing timestamps in this interval.}
+            reason:
+              type: string
+              enum: [source_gap, recoverable, unverified, not_downloaded]
+              description: |
+                source_gap means the exchange also omitted the sample.
+                recoverable means a source probe returned the sample.
+                unverified means no reliable determination was possible.
+                not_downloaded means the interval lacks a saved part.
+      examples:
+        - {from_ms: 1756448700000, to_ms: 1756449600000, missing: 3, reason: source_gap}
     HistoryPartPage:
       type: object
       required: [key, parts, next_after_ms, invalid_parts]

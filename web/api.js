@@ -87,9 +87,11 @@ const apiGuide = (() => {
       ["historyDownload", "GET", "Download history", "/history/download", "Keep the connection open and verify the file with gzip -t. Normalized NDJSON.gz includes the UTC start and excludes the end. Trades use trade_ms and observations use source_ms. Cached rows retain the original retrieval time in received_ms."],
       ["historyJobs", "GET", "Export queue", "/history/jobs", "When history_ready is false, jobs and downloads return HTTP 503. Wait for Retry-After before retrying. Follow activity for file dates during availability checks, downloads and conversion. The next waiting job has position 1. One export runs at a time. Up to 12 more can wait, including paused jobs. Check limits for pressure, pressure_age_ms, pending_removals, effective_download_bps, effective_cpu_percent and output_bps. When pressure is critical or the latest measurement is at least 3 seconds old, new input and conversion wait for recovery."],
       ["historyEnqueue", "POST", "Add to queue", "/history/jobs", "Save the id from HTTP 202 and poll Job status. If reused is true, updates and cancellation affect everyone sharing this export. Sequential archive jobs can reuse matching periods and resume from checkpoints after a restart."],
-      ["historyList", "GET", "Saved on server", "/history/series", "Find permanent exports on this recorder, including earlier runs and partial results. Compare ranges with the requested UTC bounds. Complete time coverage does not guarantee continuous trade IDs. Use next_after for the next page and key to list saved parts."],
+      ["historyList", "GET", "Saved on server", "/history/series", "Find permanent exports, including earlier runs and partial results. Check complete and ranges for file coverage, then quality.status for verified sample coverage. Use next_after for the next page and key to list saved parts or read a quality report."],
       ["historySeries", "POST", "Save on server", "/history/series", "Save an archive or Kline range spanning years as sequential NDJSON.gz parts in the recorder’s data directory. Parts stay on disk after the temporary queue expires. Repeat the same range to resume. Poll server_export in Export queue for progress and the directory."],
       ["historySeriesCancel", "DELETE", "Cancel server export", "/history/series/{id}", "Stop the active server export. Completed parts stay on disk. Use server_export.id from Export queue, separate from the job_id of the current part."],
+      ["historyQuality", "GET", "Saved data quality", "/history/series/{key}/quality", "Read the last check without querying an exchange. Check supported, status and checked_ms before using coverage_percent. Each gap includes its first missing timestamp and excludes to_ms. A source_gap means the exchange also omitted the sample. Keep missing values null."],
+      ["historyQualityCheck", "POST", "Verify saved data", "/history/series/{key}/quality", "Check saved Kline or Binance USD-M Futures open interest against its expected timeline. Missing timestamps may require exchange queries. Keep the request open for the report. Verification never fills gaps or rewrites saved records."],
       ["historyParts", "GET", "List saved parts", "/history/series/{key}/parts", "Use a key from Saved on server to see published files in time order. For the next page, enter next_after_ms. A null cursor ends the list. The recorder checks receipts and file sizes locally. Downloads verify the compressed bytes."],
       ["historySeriesDelete", "DELETE", "Delete saved export", "/history/series/{key}/parts", "Permanently delete all saved files for one key. Copy key, parts and bytes from the same Saved on server entry. A changed count or size returns 409. Wait for server exports to finish first. Live data and other exports are unaffected."],
       ["historyPart", "GET", "Saved part metadata", "/history/series/{key}/parts/{from_ms}", "Enter a key from Saved on server and a part’s from_ms from List saved parts. Check rows, bytes, sha256, schema_version and missing_bars."],
@@ -334,7 +336,8 @@ const apiGuide = (() => {
       return key.oninput();
     }
     const start = path.includes("{from_ms}") && control(inputs, "Part start (UTC ms)", "series-from", "text");
-    const page = !start && pair();
+    const quality = path.endsWith("/quality");
+    const page = !start && !quality && pair();
     const limit = page && control(page, "Page size", "series-limit", "number");
     const after = page && control(page, key ? "After start (UTC ms)" : "After key", "series-after", "text");
     const validKey = id => /^[A-Za-z0-9_-]{1,180}-v[12]$/.test(id);
@@ -344,6 +347,9 @@ const apiGuide = (() => {
       const id = key && key.value.trim();
       if (key && !validKey(id)) return setRequest(null, "Enter a key from Saved on server.");
       const route = key ? path.replace("{key}", id) : path;
+      if (quality) return setRequest({method, path: route}, method === "POST"
+        ? "Admin only. Use a key with quality.supported set to true. This command replaces the previous report."
+        : "Use a saved export key. A null count means that the count is unknown.");
       if (start) {
         const ms = start.value.trim();
         if (!validMs(ms) || Number(ms) < 1483228800000) return setRequest(null, "Enter from_ms from List saved parts.");
@@ -364,7 +370,7 @@ const apiGuide = (() => {
     if (start) {
       start.inputMode = "numeric";
       start.oninput = () => { edited = true; build(); };
-    } else {
+    } else if (page) {
       Object.assign(limit, {min: 1, max: 100, step: 1, required: true, value: 50, oninput: build});
       if (key) after.inputMode = "numeric";
       after.oninput = build;
@@ -373,10 +379,12 @@ const apiGuide = (() => {
     key.oninput = () => { edited = true; build(); };
     setRequest(null, "Looking up saved exports…");
     try {
-      const {series} = await request("/history/series?limit=1");
+      const {series} = await request("/history/series?limit=" + (quality ? 20 : 1));
       if (revision !== generation || edited) return;
       if (!series.length) return setRequest(null, "No saved exports found. Enter a key or save a range in History.");
-      key.value = series[0].key;
+      const entry = quality ? series.find(s => s.quality?.supported) : series[0];
+      if (!entry && method === "POST") return setRequest(null, "Enter a saved key with quality.supported set to true.");
+      key.value = (entry ?? series[0]).key;
       if (start) start.value = series[0].ranges[0]?.from_ms ?? "";
       build();
     } catch (e) {

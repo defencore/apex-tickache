@@ -219,7 +219,7 @@ async fn history_ready(
     Ok(next.run(request).await)
 }
 
-pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
+pub fn router(app: App, origins: Vec<HeaderValue>, private_hosts: Vec<HeaderValue>) -> Router {
     app.history.start_cleanup(&app);
     let cors = CorsLayer::new()
         .allow_origin(origins)
@@ -256,6 +256,10 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
             get(history::series::list).post(history::series::submit),
         )
         .route("/history/series/{id}", delete(history::series::cancel))
+        .route(
+            "/history/series/{key}/quality",
+            get(history::series::quality::get).post(history::series::quality::verify),
+        )
         .route(
             "/history/series/{key}/parts",
             get(history::series::parts).delete(history::series::remove),
@@ -349,7 +353,7 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
     }
     Router::new()
         .nest("/api/v1", protected)
-        .route("/healthz", get(health))
+        .route("/healthz", get(health).layer(Extension(private_hosts)))
         .layer(cors)
         .route("/", asset!("web/index.html", "text/html; charset=utf-8"))
         .route(
@@ -408,8 +412,12 @@ pub fn router(app: App, origins: Vec<HeaderValue>) -> Router {
         .with_state(app)
 }
 
-async fn health(State(app): State<App>) -> (StatusCode, Json<Value>) {
-    if app.engine.healthy() {
+async fn health(
+    State(app): State<App>,
+    Extension(hosts): Extension<Vec<HeaderValue>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let mut response = if app.engine.healthy() {
         (StatusCode::OK, Json(json!({"status":"ok"})))
     } else {
         (
@@ -417,6 +425,17 @@ async fn health(State(app): State<App>) -> (StatusCode, Json<Value>) {
             Json(json!({"status":"busy_or_unhealthy"})),
         )
     }
+    .into_response();
+    if headers
+        .get(header::HOST)
+        .is_some_and(|host| hosts.contains(host))
+    {
+        response.headers_mut().insert(
+            "x-tickache-tailnet",
+            HeaderValue::from_static("same-origin"),
+        );
+    }
+    response
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

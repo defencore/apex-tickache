@@ -1,0 +1,4 @@
+cryptography==51.0.1
+mcp==2.4.1
+pydantic==2.14.4
+uvicorn==0.58.0

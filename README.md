@@ -2,6 +2,8 @@
 
 A Rust service for caching trades, [Kline candles](#record-and-download-kline-candles), order books, best quotes, liquidation reports, open interest and mark prices from [ten exchanges](#exchanges-and-feeds) on a small VPS. One binary serves a REST API, live NDJSON streams and a browser dashboard. The [hosted dashboard](https://apex.tickache.defencore.com/) connects directly to the API address you select. Market data comes from public exchange feeds and [historical data sources](#download-historical-data). No exchange credentials are needed.
 
+Start with the [operator guide](docs/operator-guide.md) for service access and private Tailscale connections. See [Check saved data quality](#check-saved-data-quality) for verification. The [MCP server](mcp/README.md) supports private Streamable HTTP on the recorder and local stdio. A reader can inspect saved data and quality reports. An operator can also control recording, plan and run History exports, manage queues and monitor the service. Remote exports stay on the recorder.
+
 ## How it works
 
 The dashboard and downstream services use the same authenticated HTTP API. Each subscription selects one exchange, market, pair and feed, with its own window length and retention period.
@@ -276,6 +278,8 @@ tickache_api --output SOLUSDT.ndjson.gz "$API/subscriptions/$ID/download" &&
 | `GET /history/series` | [List saved server exports](#find-saved-history) with actual UTC coverage, counts and compressed sizes |
 | `POST /history/series` | [Save a multi-year export on the server](#save-history-on-the-server) in consecutive parts (admin) |
 | `DELETE /history/series/{id}` | Cancel remaining work and keep saved parts (admin) |
+| `GET /history/series/{key}/quality` | [Read the latest data quality report](#check-saved-data-quality) and missing UTC intervals |
+| `POST /history/series/{key}/quality` | [Verify saved data](#check-saved-data-quality) and replace the report (admin) |
 | `GET /history/series/{key}/parts` | [List published files](#find-saved-history) for one key, including parts on either side of a gap |
 | `DELETE /history/series/{key}/parts?parts=…&bytes=…` | [Permanently delete one saved export](#delete-a-saved-export) and all its parts (admin) |
 | `GET /history/series/{key}/parts/{from_ms}` | [Read one saved part's time bounds, schema version, counts and SHA-256](#read-saved-history-parts) |
@@ -434,7 +438,7 @@ Open **History** to see [Saved on server](#find-saved-history), including perman
 
 ![Exchange exports filter records by exchange time and use the export queue. Recorder downloads include overlapping closed windows without converting them again. Both produce NDJSON.gz.](docs/history-flow.drawio.png)
 
-**Select dates in History.** For **Exchange archive** or **Exchange candles**, open **Date range (UTC)** and click the first and last dates in the same calendar. Both dates are included. Click the same date twice for one day, or choose **Yesterday**, **Last 7 days**, **Last 30 days** or **Last year**. The calendar covers complete UTC days through yesterday. Selecting dates does not start a transfer.
+**Select dates in History.** For **Exchange archive** or **Exchange candles**, open **Date range (UTC)**. Choose the month and year above each calendar independently, then click the first and last dates. Both days are included. The calendars can be years apart. If the months cross, the other calendar moves to the adjacent month. Reopening a multi-month range shows both ends. On narrow screens, choose both dates on one calendar. Click the same date twice for one day, or choose **Yesterday**, **Last 7 days**, **Last 30 days** or **Last year**. The calendar covers complete UTC days through yesterday. Selecting dates does not start a transfer.
 
 **Recent trades**, **Exchange samples** and **Recorder** keep precise time controls. The **API** tab and HTTP requests use UTC milliseconds with an inclusive start and exclusive end, `[from_ms, to_ms)`. For example, selecting May 5 through May 7 requests May 5 at 00:00 UTC up to May 8 at 00:00 UTC, covering all three days.
 
@@ -549,7 +553,7 @@ Open **History → Saved on server** to see what the connected recorder already 
 
 Reader and administrator tokens can use **API → History → Saved on server** and **List saved parts**. Check `server_export_inventory` in `GET /history/sources` when connecting to an older recorder. These lists read local receipts and file lengths without downloading data or recalculating file hashes.
 
-- Compare the requested `[from_ms, to_ms)` with `ranges`, the merged intervals actually stored in exchange time. A gap between two intervals is missing from this export. `complete` requires coverage of the whole selection with no invalid parts. Check trade IDs or `missing_bars` separately for gaps in the underlying data.
+- Compare the requested `[from_ms, to_ms)` with `ranges`, the merged intervals actually stored in exchange time. A gap between two intervals is missing from this export. `complete` requires coverage of the whole selection with no invalid parts. Check `quality.status` separately for missing samples. For trades, check ID continuity where the exchange supports it.
 - `parts`, `rows` and `bytes` count valid published files, their records and their logical compressed size. The same file can appear in more than one export via hard links. Adding these totals can double-count records and disk use.
 - Inspect `invalid_parts` and `skipped_series` for excluded files or directories. Unfinished writes stay out of the list. Verify the SHA-256 of each downloaded file before importing it.
 
@@ -558,7 +562,7 @@ This Bash example uses the [reader helper](#read-only-access) and `jq` to list s
 ```bash
 page=$(tickache_read "$API/history/series?limit=50")
 jq '.series[] | {key, exchange, market, symbol, feed, kline_interval,
-                 ranges, parts, rows, bytes, complete, invalid_parts}' <<<"$page"
+                 ranges, parts, rows, bytes, complete, invalid_parts, quality}' <<<"$page"
 if key=$(jq -er 'first(.series[] | select(.parts > 0) | .key)' <<<"$page"); then
   tickache_read "$API/history/series/$key/parts?limit=50" |
     jq '{parts, next_after_ms, invalid_parts}'
@@ -568,6 +572,42 @@ fi
 For the next page, pass `next_after` as `after` when listing series or `next_after_ms` as `after_ms` when listing files. Stop when the relevant cursor is null. The file cursor is an **exclusive start time**. Passing the last file’s end can skip the following file.
 
 The files list always sorts by increasing `from_ms`. During a newest-first run, newly published files appear **before** the previous page cursor. Refresh `GET /history/series/{key}/parts` without `after_ms` to see them. Track files by `key` and `from_ms` to avoid reading a part twice.
+
+#### Check saved data quality
+
+Open **History → Saved on server** and select the status in **Data quality**. The report shows how many timestamps have records and which UTC intervals have gaps. An administrator can choose **Verify data** or **Recheck data**. Readers can open the last report without starting work or contacting an exchange.
+
+**Download** and **Data quality** answer different questions. A download can be complete because its files span the whole requested range, even when the exchange omitted samples inside a file. The inventory field `complete` tracks file coverage. The receipt field `missing_bars` counts missing Kline openings within saved parts and is always zero for other feeds.
+
+Verification checks the expected UTC timeline for saved exchange candles (`open_ms`) and Binance USD-M Futures open interest archives (`source_ms` every five minutes). A closed candle with zero trades is a valid observation. Event streams such as trades have no fixed interval, so `quality.supported` is false for those streams.
+
+| `quality.status` | How to interpret it |
+| --- | --- |
+| `complete` | Every expected timestamp has a saved observation. |
+| `source_gaps` | The exchange also omitted the missing samples. Preserve the gaps unless the exchange revises its data. |
+| `recoverable_gaps` | The exchange returned samples missing from the saved data. Verification leaves the original export unchanged. |
+| `corrupted` | A file or its metadata failed an integrity check. Inspect the export before using it. |
+| `unchecked` | Check `supported`, `checked_ms`, `reason` and `unverified`. A report may be missing, stale or inconclusive. |
+
+**Example from Binance Vision.** On August 29, 2025, the [SOLUSDT metrics archive](https://data.binance.vision/data/futures/um/daily/metrics/SOLUSDT/SOLUSDT-metrics-2025-08-29.zip) contains 285 of 288 expected samples. Open interest is absent at 06:25, 06:30 and 06:35 UTC. The corresponding gap spans `[06:25, 06:40)` UTC. The [five-minute Kline archive](https://data.binance.vision/data/futures/um/daily/klines/SOLUSDT/5m/SOLUSDT-5m-2025-08-29.zip) includes all 288 candles, with zero trades in the candles opening at 06:20, 06:25 and 06:30. To align open interest with candle boundaries, keep each candle and left join the sample on `source_ms = close_ms + 1`. Leave missing values null.
+
+Use **API → History → Saved data quality** to read a report or **Verify saved data** to copy the administrator command. In Bash, set `key` to the exact value from [Saved on server](#find-saved-history). The following commands use the [admin helper](#use-the-api) for the optional check and the [reader helper](#read-only-access) for routine inspection.
+
+```bash
+read -r -p 'Saved export key: ' key
+if [[ $key =~ ^[a-zA-Z0-9_-]{1,180}-v[12]$ ]]; then
+  report="$API/history/series/$key/quality"
+  # Run only when a fresh check is needed. No request body is required.
+  tickache_api --request POST "$report" | jq '{status, checked_ms, reason}'
+  # Read the stored result without repeating the check.
+  tickache_read "$report" | jq '{status, expected, available, missing,
+    coverage_percent, source_missing, recoverable, unverified, gaps}'
+fi
+```
+
+Treat null counts as unknown. Inspect each gap's `reason` for mixed results. The API reports half-open ranges in UTC Unix milliseconds. A `source_gap` indicates a confirmed omission in the source, `recoverable` indicates a sample found there, `not_downloaded` identifies an interval outside the saved files and `unverified` means the probe could not confirm availability.
+
+Keep the POST connection open while the recorder checks the files. Only missing timestamps inside saved parts trigger source probes. A check permits up to eight probes of up to 25 seconds each and up to 4,096 gap ranges. A failed or limited probe leaves the affected slots unverified. Verification never interpolates or installs replacement data. If the set of files or their metadata changes, run a new check. For confirmed source gaps, recheck only when the provider revises the archive.
 
 #### Delete a saved export
 
@@ -1212,7 +1252,7 @@ sudo journalctl -u apex-tickache -f
 
 The unit reads optional overrides from `/etc/apex-tickache.env`. Restart the unit after changing environment variables. An API restart reloads the files using the existing executable and environment. After installing a new binary, restart the process on the host to load the new version. An intentional stop leaves the service stopped. Start again with `sudo systemctl start apex-tickache`.
 
-Keep the listener on loopback. For remote access use an HTTPS reverse proxy with a trusted certificate, for example [deploy/Caddyfile](deploy/Caddyfile) with your hostname, or an SSH tunnel to the local listener. A remote IP works with a certificate valid for that IP. Protect access to the full-control token. For a downstream service that only reads snapshots, restrict its network path to the required GET routes or use a separate proxy credential.
+Keep the listener on loopback when using a reverse proxy or SSH tunnel. For remote access use an HTTPS reverse proxy with a trusted certificate, for example [deploy/Caddyfile](deploy/Caddyfile) with your hostname, or an SSH tunnel to the local listener. A remote IP works with a certificate valid for that IP. For a private Tailscale connection, follow the [operator guide](docs/operator-guide.md). Protect access to the full-control token. For a downstream service that only reads snapshots, restrict its network path to the required GET routes or use a separate proxy credential.
 
 ### GitHub Pages
 

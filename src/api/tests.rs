@@ -59,7 +59,7 @@ impl Client {
             jobs: app.jobs.clone(),
             stop: app.stop.clone(),
             engine: app.engine.clone(),
-            router: router(app, vec![HeaderValue::from_static(ORIGIN)]),
+            router: router(app, vec![HeaderValue::from_static(ORIGIN)], Vec::new()),
             token: fs::read_to_string(dir.join("token")).unwrap().trim().into(),
             actions,
         }

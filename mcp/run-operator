@@ -1,0 +1,17 @@
+#!/bin/sh
+# Private stdio profile for a Tailscale recorder. The arguments are public
+# connection details. Credentials come only from local, protected files.
+set -eu
+if [ "$#" -lt 2 ]; then
+    echo "Usage: run-operator http://node.tailnet.ts.net:8787 TAILSCALE_IPV4 [--check]" >&2
+    exit 2
+fi
+base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+export TICKACHE_MCP_MODE=admin
+export TICKACHE_MCP_ORIGIN="$1"
+export TICKACHE_MCP_TAILSCALE_IP="$2"
+export TICKACHE_MCP_ALLOW_TAILSCALE_HTTP=1
+export TICKACHE_MCP_ADMIN_FILE="${TICKACHE_MCP_ADMIN_FILE:-$HOME/.config/apex-tickache/admin-token}"
+unset TICKACHE_MCP_DOWNLOAD_DIR TICKACHE_MCP_MAX_DOWNLOAD_BYTES
+shift 2
+exec "$HOME/.local/share/tickache-mcp/venv/bin/python" -IB "$base/tickache_mcp.py" "$@"

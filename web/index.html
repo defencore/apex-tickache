@@ -55,7 +55,7 @@
       <details>
         <summary>Connection help</summary>
         <p>Connect with an admin token from <code>data/token</code> or a read-only token from <code>data/reader-token</code>. The dashboard keeps it in this tab until you disconnect or reload.</p>
-        <p>Enter the HTTPS address of the server running Tickache. Choose <strong>Use localhost</strong> if it runs on this computer and allow local network access if prompted.</p>
+        <p>Use the server’s HTTPS address or <strong>Use localhost</strong> on this computer. On an enabled Tailscale node, open the built-in dashboard and keep its own address.</p>
         <p>For cross-origin access, add <code id="origin"></code> to <code>TICKACHE_ORIGINS</code> on the server.</p>
       </details>
       <a href="#schemas" class="schema-link">Browse data schemas</a>
@@ -415,6 +415,20 @@
     </div>
   </dialog>
 
+  <dialog id="saved-quality" class="wide" aria-labelledby="saved-quality-title" aria-describedby="saved-quality-stream">
+    <div class="between">
+      <h2 id="saved-quality-title">Data quality</h2>
+      <button type="button" class="icon" aria-label="Close data quality" data-close>×</button>
+    </div>
+    <p id="saved-quality-stream" class="sub"></p>
+    <div id="saved-quality-report"></div>
+    <p id="saved-quality-status" role="status"></p>
+    <div class="end">
+      <button type="button" id="saved-quality-refresh" class="link">Refresh report</button>
+      <button type="button" id="saved-quality-verify" class="primary" hidden>Verify data</button>
+    </div>
+  </dialog>
+
   <dialog id="history-calendar" aria-labelledby="history-calendar-title" aria-describedby="history-calendar-help">
     <div class="between">
       <h2 id="history-calendar-title">Date range <span class="sub">UTC</span></h2>
@@ -429,11 +443,14 @@
     </div>
     <div class="calendar-nav">
       <button type="button" id="history-calendar-prev" aria-label="Previous month">‹</button>
-      <div>
-        <select id="history-calendar-month" aria-label="Month"></select>
-        <select id="history-calendar-year" aria-label="Year"></select>
+      <div role="group" aria-label="First calendar">
+        <select id="history-calendar-month" aria-label="First month"></select>
+        <select id="history-calendar-year" aria-label="First year"></select>
       </div>
-      <strong id="history-calendar-next-title"></strong>
+      <div id="history-calendar-right" role="group" aria-label="Second calendar">
+        <select id="history-calendar-end-month" aria-label="Second month"></select>
+        <select id="history-calendar-end-year" aria-label="Second year"></select>
+      </div>
       <button type="button" id="history-calendar-next" aria-label="Next month">›</button>
     </div>
     <div id="history-calendar-days"></div>

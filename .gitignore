@@ -29,7 +29,10 @@ __pycache__/
 **/service.lock
 **/subscriptions.json
 **/token
+**/admin-token
 **/reader-token
+**/client-token
+**/binding.sealed
 **/streams/
 **/history/queue.json
 **/history-limits.json

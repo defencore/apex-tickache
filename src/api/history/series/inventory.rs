@@ -1,17 +1,18 @@
 //! Read only committed receipts. Listing checks file type and length without
 //! hashing or decoding payloads. Reuse and delivery still verify those bytes.
-use super::{ApiError, Feed, Request, StatusCode, storage};
+use super::{ApiError, Feed, Request, StatusCode, quality, storage};
 use crate::{exchange::archives::DAY, model::candle_ms};
 use anyhow::Context;
 use chrono::NaiveDate;
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{fs, io::ErrorKind, path::Path};
 
-struct Selection {
-    request: Request,
+pub(super) struct Selection {
+    pub(super) request: Request,
     version: u8,
-    step: Option<u64>,
+    pub(super) step: Option<u64>,
 }
 
 fn bad_key() -> ApiError {
@@ -89,7 +90,7 @@ impl Selection {
         })
     }
 
-    fn scan(
+    pub(super) fn scan(
         &self,
         path: &Path,
         mut visit: impl FnMut(u64, storage::Receipt),
@@ -115,7 +116,8 @@ impl Selection {
         starts.sort_unstable();
         for start in starts {
             let file = path.join(start.to_string());
-            let Ok(part) = storage::metadata(&file, start, window.end, self.version) else {
+            let Ok((part, metadata)) = storage::inspect(&file, start, window.end, self.version)
+            else {
                 result.invalid_parts += 1;
                 continue;
             };
@@ -150,6 +152,27 @@ impl Selection {
                 .missing_bars
                 .checked_add(part.missing_bars)
                 .context("Invalid candle count")?;
+            if quality::interval(self).is_some() {
+                let hash = &mut result.fingerprint;
+                for n in [start, part.to_ms, part.rows, part.bytes, part.missing_bars] {
+                    hash.update(n.to_le_bytes());
+                }
+                hash.update(part.sha256.as_bytes());
+                hash.update(
+                    metadata
+                        .modified()?
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_nanos()
+                        .to_le_bytes(),
+                );
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    hash.update(metadata.ino().to_le_bytes());
+                    hash.update(metadata.ctime().to_le_bytes());
+                    hash.update(metadata.ctime_nsec().to_le_bytes());
+                }
+            }
             visit(start, part);
         }
         result.complete = result.invalid_parts == 0
@@ -166,14 +189,33 @@ struct Span {
 }
 
 #[derive(Default, Serialize)]
-struct Coverage {
+pub(super) struct Coverage {
+    #[serde(skip)]
+    fingerprint: Sha256,
     ranges: Vec<Span>,
     parts: u64,
-    invalid_parts: u64,
+    pub(super) invalid_parts: u64,
     bytes: u64,
     rows: u64,
     missing_bars: u64,
     complete: bool,
+}
+
+impl Coverage {
+    pub(super) fn signature(&self) -> String {
+        format!("{:x}", self.fingerprint.clone().finalize())
+    }
+}
+
+pub(super) fn selection(root: &Path, key: &str) -> Result<Selection, ApiError> {
+    let selection = Selection::parse(key).ok_or_else(bad_key)?;
+    if !directory(root)? || !directory(&root.join(key))? {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Server export not found.",
+        ));
+    }
+    Ok(selection)
 }
 
 fn directory(path: &Path) -> Result<bool, ApiError> {
@@ -249,6 +291,7 @@ pub(super) fn remove(
         .tempdir_in(root)
         .context("Cannot stage server export removal")?;
     fs::rename(&dir, trash.path().join("parts")).context("Cannot detach saved export")?;
+    quality::forget(root, key);
     trash.close().context("Cannot remove saved export files")?;
     crate::files::sync_parent(&dir)?;
     Ok(())
@@ -299,6 +342,7 @@ pub(super) fn list(root: &Path, after: Option<&str>, limit: usize) -> Result<Val
             break;
         }
         let mut item = json!(coverage);
+        item["quality"] = quality::summary(root, &key, &selection, &coverage);
         let fields = item.as_object_mut().expect("Coverage object");
         fields.extend(
             json!(selection.request)

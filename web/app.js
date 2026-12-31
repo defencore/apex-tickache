@@ -242,7 +242,7 @@ function isPagesHost(hostname) {
   return host === pagesHost || host.endsWith(".github.io");
 }
 
-function endpoint(value) {
+async function endpoint(value) {
   const target = value.trim();
   const explicit = target.includes("://");
   let url;
@@ -256,13 +256,18 @@ function endpoint(value) {
   }
   const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
   if (!explicit && loopback) url.protocol = "http:";
-  if (url.protocol !== "https:" && !(loopback && url.protocol === "http:")) {
-    throw new Error("Remote connections require HTTPS. HTTP is only available for loopback addresses.");
-  }
   if (url.username || url.password || url.hash || url.search || !["/", api, api + "/"].includes(url.pathname)) {
     throw new Error("Enter only the server origin, such as https://ticks.example.com.");
   }
-  return url.origin;
+  if (url.protocol === "https:" || (loopback && url.protocol === "http:")) return url.origin;
+  // Check the opt-in on the embedded dashboard before sending any credentials.
+  // Hosted Pages and other origins cannot use this private HTTP path.
+  if (url.protocol === "http:" && url.origin === location.origin) {
+    const response = await fetch("/healthz", {mode: "same-origin", cache: "no-store", credentials: "omit",
+      redirect: "error", signal: AbortSignal.timeout(5000)});
+    if (response.headers.get("x-tickache-tailnet") === "same-origin") return url.origin;
+  }
+  throw new Error("Use HTTPS, localhost or the embedded dashboard on an enabled Tailscale node.");
 }
 
 const apiUrl = path => session.origin + (path === "/healthz" ? "" : api) + path;
@@ -281,7 +286,8 @@ async function apiResponse(path, method = "GET", data, download = false, cancel,
   }
   const discovery = path.startsWith("/pairs?") || (path === "/subscriptions" && method === "POST");
   // Allow the longest archive listing (744 hourly files) to return partial results.
-  const timeoutMs = path.startsWith("/history/archives?") ? 14 * 60_000 : discovery ? 65000 : 20000;
+  const inspection = method === "POST" && path.startsWith("/history/series/") && path.endsWith("/quality");
+  const timeoutMs = path.startsWith("/history/archives?") || inspection ? 14 * 60_000 : discovery ? 65000 : 20000;
   // A download may wait for a queue slot before the response starts. Once
   // headers arrive, only time spent waiting for new bytes counts.
   const deadline = download ? new AbortController() : null;
@@ -383,7 +389,9 @@ $("#connect").onsubmit = async event => {
   submit.textContent = "Connecting…";
   error($("#connect"), "");
   try {
-    const origin = endpoint($("#endpoint").value);
+    const address = $("#endpoint").value;
+    const origin = await endpoint(address);
+    if (address !== $("#endpoint").value) throw new Error("The server address changed. Connect again.");
     const token = $("#token").value.trim();
     if (!token) throw new Error("Enter your access token.");
     session = {origin, token, abort: new AbortController()};

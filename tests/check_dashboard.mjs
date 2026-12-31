@@ -113,21 +113,28 @@ try {
   const config = {exchange: "binance", market: "futures", symbol: "SOLUSDT",
     feed: "agg_trades", interval_minutes: 15, retention_hours: 48};
   const candles = {...config, feed: "kline", kline_interval: "1m", interval_minutes: 1440};
-  // Use a public capture to exercise discovery independently of the job queue.
+  // Use public captures to exercise discovery independently of the job queue.
   const schemas = JSON.parse(await readFile(new URL("../web/history-schemas.json", import.meta.url), "utf8"));
+  async function saveCapture(key, from, to, version, row) {
+    const folder = join(root, "exports", key, String(from));
+    await mkdir(folder, {recursive: true});
+    const payload = gzipSync(JSON.stringify(row) + "\n");
+    const digest = createHash("sha256").update(payload).digest("hex");
+    await writeFile(join(folder, "data.ndjson.gz"), payload);
+    await writeFile(join(folder, "part.json"), JSON.stringify({
+      from_ms: from, to_ms: to, rows: 1, bytes: payload.length,
+      missing_bars: 0, sha256: digest, schema_version: version,
+    }));
+    return {payload, digest};
+  }
   const capture = schemas["binance.futures.trades.archive"].example;
   const trade = JSON.parse(capture.row);
   const savedStart = trade.trade_ms;
   const savedKey = ["binance", "futures", capture.symbol, "trades", "archive", savedStart, savedStart + 1, "v1"].join("-");
-  const folder = join(root, "exports", savedKey, String(savedStart));
-  await mkdir(folder, {recursive: true});
-  const payload = gzipSync(JSON.stringify(trade) + "\n");
-  const digest = createHash("sha256").update(payload).digest("hex");
-  await writeFile(join(folder, "data.ndjson.gz"), payload);
-  await writeFile(join(folder, "part.json"), JSON.stringify({
-    from_ms: savedStart, to_ms: savedStart + 1, rows: 1, bytes: payload.length,
-    missing_bars: 0, sha256: digest, schema_version: 1,
-  }));
+  const {payload, digest} = await saveCapture(savedKey, savedStart, savedStart + 1, 1, trade);
+  const candleCapture = schemas["binance.futures.kline.samples"].example;
+  const bar = JSON.parse(candleCapture.row);
+  const barKey = ["binance", "futures", candleCapture.symbol, "kline", bar.interval, "samples", bar.open_ms, bar.close_ms + 1, "v2"].join("-");
   await writeFile(join(root, "subscriptions.json"), JSON.stringify([
     {config, enabled: false}, {config: candles, enabled: false},
   ]));
@@ -564,6 +571,20 @@ try {
     return document.querySelector(".api-test").hidden && command.includes("--request DELETE") &&
       command.includes("/history/series/" + key + "/parts?parts=1&bytes=" + size);
   }, {key: savedKey, size: payload.length}), "Permanent deletion must be copy-only with an explicit key and inventory totals");
+  for (const [operation, post] of [["historyQuality", false], ["historyQualityCheck", true]]) {
+    await run(id => controls.select("api-operation", id), operation);
+    await wait("#api-series-key");
+    assert(await run(({key, post}) => {
+      const {el, fill} = controls;
+      fill("api-series-key", key);
+      const command = el("api-command").textContent;
+      const valid = command.includes("/history/series/" + key + "/quality") &&
+        command.includes("--request POST") === post && document.querySelector(".api-test").hidden === post &&
+        !el("api-series-from") && !el("api-series-limit");
+      fill("api-series-key", "../" + key);
+      return valid && el("api-copy").disabled;
+    }, {key: barKey, post}), "Report requests need just a valid key. Only the GET should be runnable in the guide");
+  }
   for (const [operation, download] of [["historyPart", false], ["historyPartDownload", true]]) {
     await run(id => controls.select("api-operation", id), operation);
     await wait("#api-series-key");
@@ -587,6 +608,20 @@ try {
   await wait("#history-resources:enabled");
   await wait("#history-updated:not(:empty)");
   await wait("#saved-list .use-period:enabled");
+  assert(await run(() => {
+    const list = controls.el("saved-list");
+    const status = list.querySelector(".quality-status");
+    if (!list.textContent.includes("Complete") || status?.textContent !== "Unchecked") return false;
+    status.click();
+    return controls.el("saved-quality").open;
+  }), "A saved trade file can cover the download without implying verified interval coverage");
+  await wait("#saved-quality-refresh:enabled");
+  assert(await run(() => {
+    const {el} = controls;
+    const unsupported = el("saved-quality-verify").hidden && !el("saved-quality-status").textContent;
+    el("saved-quality").querySelector("[data-close]").click();
+    return unsupported;
+  }), "Trade reports should have no fixed interval check");
   assert(await run(({symbol, start}) => {
     const {el, fill} = controls;
     const saved = el("saved-list");
@@ -596,7 +631,7 @@ try {
     const full = el("saved-coverage").textContent.includes("Entire selection saved");
     fill("history-to", new Date(start + 2).toISOString().slice(0, 23));
     const partial = el("saved-coverage").textContent.includes("1 ms not saved");
-    saved.querySelector("button:not(.use-period)").click();
+    saved.querySelector(".view-files").click();
     return dates && full && partial && el("history-market").value === "futures" && el("history-symbol").value === symbol;
   }, {symbol: capture.symbol, start: savedStart}), "Select saved dates and compare partial coverage without an exchange request");
   await wait("#saved-list .download");
@@ -703,7 +738,8 @@ try {
     const day = 86400000, today = Math.floor(serverNow() / day) * day;
     if (!calendar.open || controls.calendarDay(today - day).disabled) return false;
     const todayButton = calendar.querySelector('button[data-date="' + new Date(today).toISOString().slice(0, 10) + '"]');
-    if (!todayButton?.disabled) return false;
+    // On the first of the month the last selectable month ends yesterday.
+    if (todayButton ? !todayButton.disabled : new Date(today).getUTCDate() !== 1) return false;
     calendar.querySelector('button[data-days="7"]').click();
     return !calendar.open && el("history-from").valueAsNumber === today - 7 * day &&
       el("history-to").valueAsNumber === today;
@@ -737,6 +773,38 @@ try {
       params.get("symbol") === "SOLUSDT" && el("history-source").value === "archive" &&
       Number(params.get("to_ms")) - Number(params.get("from_ms")) >= 365 * 86400000;
   }), "Saving History limits must refresh the catalog without losing dates or the selected instrument");
+  assert(await run(() => {
+    const {el, select} = controls;
+    const dialog = el("history-calendar"), trigger = el("history-date-range");
+    const date = s => dialog.querySelector('button[data-date="' + s + '"]');
+    const visible = () => Array.from(dialog.querySelectorAll(".calendar-grid"), g => g.getAttribute("aria-label")).join("/");
+    trigger.click();
+    select("history-calendar-year", "2019");
+    select("history-calendar-month", "11");
+    date("2019-12-31").click();
+    select("history-calendar-end-year", "2024");
+    select("history-calendar-end-month", "1");
+    if (visible() !== "December 2019/February 2024" || !date("2019-12-31").classList.contains("range-start")) return false;
+    date("2024-02-29").click();
+    const exact = () => el("history-from").valueAsNumber === Date.UTC(2019, 11, 31) &&
+      el("history-to").valueAsNumber === Date.UTC(2024, 2, 1);
+    if (dialog.open || !exact()) return false;
+    trigger.click();
+    if (visible() !== "December 2019/February 2024" || !date("2024-02-29").classList.contains("range-end")) return false;
+    el("history-calendar-prev").click();
+    if (visible() !== "November 2019/January 2024") return false;
+    el("history-calendar-next").click();
+    select("history-calendar-end-year", "2019");
+    if (visible() !== "January 2019/February 2019") return false;
+    select("history-calendar-year", "2021");
+    if (visible() !== "January 2021/February 2021") return false;
+    select("history-calendar-end-year", "2024");
+    date("2024-02-29").focus();
+    document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {key: "PageUp", bubbles: true}));
+    if (visible() !== "January 2021/January 2024" || document.activeElement.dataset.date !== "2024-01-29") return false;
+    el("history-calendar-close").click();
+    return exact();
+  }), "Both calendar headings must support independent years, leap days, reopening, crossing and keyboard navigation");
   assert(await run(() => {
     const {el, select} = controls;
     const calendar = el("history-calendar"), trigger = el("history-date-range");
@@ -903,10 +971,28 @@ try {
     const {el} = controls;
     el("history-date-range").click();
     const calendar = el("history-calendar");
-    const fits = calendar.open && calendar.offsetWidth <= window.innerWidth && calendar.scrollWidth <= calendar.clientWidth;
+    const fits = calendar.open && calendar.offsetWidth <= window.innerWidth && calendar.scrollWidth <= calendar.clientWidth &&
+      !el("history-calendar-right").getClientRects().length && calendar.querySelectorAll(".calendar-grid").length === 1;
     el("history-calendar-close").click();
     return fits;
   }), "The History calendar should fit a phone viewport without horizontal scrolling");
+  // One complete captured candle requires no network probe.
+  await saveCapture(barKey, bar.open_ms, bar.close_ms + 1, 2, bar);
+  await run(() => controls.el("saved-refresh").click());
+  await wait("#saved-refresh:enabled");
+  await run(() => controls.el("saved-list").querySelector('.quality-status[aria-label*="Kline"]').click());
+  await wait("#saved-quality-verify:enabled:not([hidden])");
+  await run(() => controls.el("saved-quality-verify").click());
+  await wait("#saved-quality-verify:enabled");
+  assert(await run(() => {
+    const {el} = controls;
+    const dialog = el("saved-quality");
+    const valid = dialog.open && dialog.scrollWidth <= dialog.clientWidth &&
+      !el("saved-quality-status").textContent && el("saved-quality-report").textContent.includes("100.00000%") &&
+      el("saved-list").querySelector('.quality-status[aria-label*="Kline"]').textContent === "Complete";
+    dialog.querySelector("[data-close]").click();
+    return valid;
+  }), "Manual verification should update the saved report and the inventory status on mobile");
   await run(() => controls.show("schemas"));
   await wait("#schema-content:not([hidden])");
   assert(await run(() => {

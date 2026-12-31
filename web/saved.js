@@ -6,9 +6,12 @@ function createSavedHistory({selection, apply, download, copy, canDelete, delete
   const panel = $("#saved-history"), title = $("#saved-title"), count = $("#saved-count");
   const refresh = $("#saved-refresh"), back = $("#saved-back"), info = $("#saved-message");
   const list = $("#saved-list"), pages = $("#saved-pages"), coverage = $("#saved-coverage");
+  const quality = $("#saved-quality"), report = $("#saved-quality-report"), status = $("#saved-quality-status");
+  const reload = $("#saved-quality-refresh"), verify = $("#saved-quality-verify");
   const day = 86400000;
   let exports = [], more = null, skipped = 0, detail = null, cursors = [];
   let pending, loaded = false, busy = false, observed, updated = 0;
+  let checking;
 
   function label(item) {
     return [item.symbol, feedName(item.feed), item.kline_interval].filter(Boolean).join(" · ");
@@ -25,6 +28,138 @@ function createSavedHistory({selection, apply, download, copy, canDelete, delete
   const sub = text => element("span", "sub", text);
   const duration = ms => ms % day === 0 ? counted(ms / day, "day") : ms % 3600000 === 0
     ? counted(ms / 3600000, "hour") : ms % 60000 === 0 ? counted(ms / 60000, "minute") : number(ms) + " ms";
+
+  const states = {
+    complete: ["Complete", "live"], source_gaps: ["Source gaps", "caution"],
+    recoverable_gaps: ["Recoverable gaps", "caution"], corrupted: ["Corrupted", "failed"],
+    unchecked: ["Unchecked", ""],
+  };
+  const reasons = {
+    source_gap: "Absent at source", recoverable: "Available at source",
+    unverified: "Unverified", not_downloaded: "Not downloaded",
+  };
+  const state = q => Object.hasOwn(states, q.status) ? states[q.status] : states.unchecked;
+  const percentText = value => Number.isFinite(value) ? value.toFixed(5) + "%" : "—";
+  function qualityCell(item) {
+    const summary = sub("");
+    const link = button("", () => openQuality(item, update), "link quality-status");
+    link.setAttribute("aria-haspopup", "dialog");
+    link.setAttribute("aria-controls", quality.id);
+    function update(q) {
+      const [name, tone] = state(q);
+      link.textContent = name;
+      link.className = "link quality-status " + tone;
+      link.setAttribute("aria-label", "Data quality for " + label(item) + " · " + venue(item) + " · " + period(item) + " UTC · " + name);
+      summary.textContent = [
+        q.coverage_percent == null ? "" : percentText(q.coverage_percent),
+        q.missing ? number(q.missing) + " missing" : "",
+      ].filter(Boolean).join(" · ");
+      summary.hidden = !summary.textContent;
+    }
+    update(item.quality);
+    return element("div", "", link, summary);
+  }
+  function gapList(gaps) {
+    const section = element("section");
+    function page(start) {
+      const size = 25;
+      const rows = gaps.slice(start, start + size).map(g => [
+        preciseStamp(g.from_ms), preciseStamp(g.to_ms), number(g.missing), reasons[g.reason] ?? "Unverified",
+      ]);
+      section.replaceChildren(element("h3", "", counted(gaps.length, "missing range")),
+        table(["From (UTC)", "To (UTC, exclusive)", "Missing", "Reason"], rows));
+      if (gaps.length <= size) return;
+      const prev = button("Previous", () => page(start - size), "link");
+      const next = button("Next", () => page(start + size), "link");
+      prev.disabled = start === 0;
+      next.disabled = start + size >= gaps.length;
+      section.append(element("div", "row", prev,
+        sub("Page " + number(1 + start / size) + " of " + number(Math.ceil(gaps.length / size))), next));
+    }
+    page(0);
+    return section;
+  }
+  function showQuality(item, q) {
+    const [name, tone] = state(q);
+    const fields = {
+      Download: item.complete ? "Complete" : "Partial",
+      "Data quality": element("strong", tone, name),
+    };
+    if (q.supported) {
+      fields.Interval = q.interval_ms ? duration(q.interval_ms) : "—";
+      fields.Coverage = percentText(q.coverage_percent);
+      fields.Expected = number(q.expected);
+      fields.Available = number(q.available);
+      fields.Missing = number(q.missing);
+      fields.Recoverable = number(q.recoverable);
+      fields["Absent at source"] = number(q.source_missing);
+      fields.Unverified = number(q.unverified);
+    }
+    report.replaceChildren(details(fields));
+    if (q.checked_ms) report.append(element("p", "sub", "Last checked " + preciseStamp(q.checked_ms) + " UTC"));
+    if (q.reason) report.append(element("p", "", q.reason));
+    if (q.gaps?.length) report.append(gapList(q.gaps));
+    if (q.supported) {
+      const hint = canManage() ? "Verification reads saved files and may contact the exchange to check gaps. It does not modify the data."
+        : "An administrator can verify the data and check gaps at the exchange.";
+      report.append(element("p", "hint", hint));
+    } else if (!q.reason) {
+      report.append(element("p", "hint", "Time interval checks are unavailable for this stream."));
+    }
+    verify.hidden = !q.supported || !canManage();
+    verify.textContent = q.checked_ms ? "Recheck data" : "Verify data";
+  }
+  // Only an explicit administrator action starts a verification. Queue polls
+  // and report refreshes must never trigger exchange traffic.
+  function openQuality(item, update) {
+    if (quality.open || pending || !exports.includes(item)) return;
+    // A native close event may still be queued after switching reports.
+    if (checking) closeQuality();
+    $("#saved-quality-stream").textContent = label(item) + " · " + venue(item) + " · " + period(item) + " UTC";
+    const path = "/history/series/" + item.key + "/quality";
+    async function readQuality(method) {
+      if (checking || !quality.open || (method === "POST" && (!canManage() || verify.hidden))) return;
+      const controller = checking = new AbortController();
+      reload.disabled = verify.disabled = true;
+      status.className = "";
+      status.textContent = method === "POST" ? "Verifying saved data… Keep this dialog open." : "Loading report…";
+      try {
+        const data = await request(path, method, undefined, false, controller.signal);
+        if (checking !== controller || !quality.open) return;
+        if (data?.key !== item.key || !Object.hasOwn(states, data.status) || !Array.isArray(data.gaps)) {
+          throw new Error("Invalid quality report.");
+        }
+        showQuality(item, data);
+        const {gaps, ...summary} = data;
+        item.quality = summary;
+        update(summary);
+        status.textContent = "";
+      } catch (e) {
+        if (checking !== controller || !quality.open) return;
+        status.className = "failed";
+        status.textContent = (method === "POST" ? "Verification failed. " : "Could not load report. ") + e.message;
+      } finally {
+        if (checking === controller) {
+          checking = null;
+          reload.disabled = verify.disabled = false;
+        }
+      }
+    }
+    showQuality(item, item.quality);
+    reload.onclick = () => readQuality("GET");
+    verify.onclick = () => readQuality("POST");
+    quality.showModal();
+    readQuality("GET");
+  }
+  function closeQuality() {
+    checking?.abort();
+    checking = null;
+    reload.onclick = verify.onclick = null;
+    report.replaceChildren();
+    status.textContent = $("#saved-quality-stream").textContent = "";
+    dismiss(quality);
+  }
+  quality.onclose = () => { if (!quality.open) closeQuality(); };
 
   function compare() {
     const query = selection();
@@ -51,13 +186,15 @@ function createSavedHistory({selection, apply, download, copy, canDelete, delete
       ? number(saved / day) + " of " + counted(total / day, "day")
       : duration(saved) + " of " + duration(total);
     coverage.replaceChildren(element("strong", "", text), " · " + amount +
-      (incomplete && saved < total ? " · Inventory incomplete" : saved < total && saved ? " · " + duration(total - saved) + " not saved" : ""));
+      (incomplete && saved < total ? " · Inventory incomplete" : saved < total && saved ? " · " + duration(total - saved) + " not saved" : "") +
+      (saved ? " · File coverage only" : ""));
     coverage.hidden = false;
   }
 
   function actionState(active) {
     busy = active;
     for (const b of panel.querySelectorAll(".use-period, .download")) b.disabled = busy;
+    for (const b of panel.querySelectorAll(".quality-status")) b.disabled = !!pending;
     const block = deleteBlock() || (busy || pending ? "Wait for the current operation to finish." : "") ||
       (!loaded ? "Refresh saved data before deleting." : "");
     for (const b of panel.querySelectorAll(".delete-export")) {
@@ -93,6 +230,7 @@ function createSavedHistory({selection, apply, download, copy, canDelete, delete
     info.className = skipped ? "caution" : "";
     info.textContent = skipped ? counted(skipped, "unrecognized folder") + " skipped." : exports.length
       ? "" : "No saved exports yet. Use Save on server to keep files here. Temporary files appear in the export queue.";
+    const hasQuality = exports.some(item => item.quality);
     const rows = exports.map(item => {
       const dates = element("div");
       if (item.ranges.length <= 1) dates.append(item.ranges.length ? period(item.ranges[0]) : "No readable parts");
@@ -106,15 +244,14 @@ function createSavedHistory({selection, apply, download, copy, canDelete, delete
         dates.append(ranges);
       }
       const issues = [];
-      if (!item.complete) issues.push("Partial export");
       if (item.invalid_parts) issues.push(counted(item.invalid_parts, "invalid part"));
-      if (item.missing_bars) issues.push(counted(item.missing_bars, "missing candle"));
+      if (item.missing_bars && item.quality?.missing == null) issues.push(counted(item.missing_bars, "missing candle"));
       const size = item.ranges.reduce((ms, r) => ms + r.to_ms - r.from_ms, 0);
-      if (size) dates.append(sub(duration(size) + " · " + counted(item.parts, "file")));
+      dates.append(sub([item.complete ? "Complete" : "Partial", size ? duration(size) : "", counted(item.parts, "file")].filter(Boolean).join(" · ")));
       if (issues.length) dates.append(element("span", "sub caution", issues.join(" · ")));
       const use = button("Use range", () => apply(item), "link use-period");
       use.title = "Fill the form with the requested range. No download will start.";
-      const view = button("View files", () => openFiles(item, [null]), "link");
+      const view = button("View files", () => openFiles(item, [null]), "link view-files");
       view.disabled = !item.parts;
       const remove = button("Delete", () => confirmDelete(item), "link danger delete-export");
       if (item.invalid_parts || !Number.isSafeInteger(item.parts) || !Number.isSafeInteger(item.bytes) || !item.parts || !item.bytes) {
@@ -122,11 +259,13 @@ function createSavedHistory({selection, apply, download, copy, canDelete, delete
       }
       return [
         element("div", "", element("strong", "", label(item)), sub(venue(item))),
-        dates, element("div", "", number(item.rows), sub("Schema v" + item.schema_version)),
-        bytes(item.bytes), element("div", "row", use, view, remove),
+        dates, ...(hasQuality ? [item.quality ? qualityCell(item) : "—"] : []),
+        element("div", "", number(item.rows), sub(bytes(item.bytes) + " · v" + item.schema_version)),
+        element("div", "row", use, view, remove),
       ];
     });
-    list.replaceChildren(...(rows.length ? [table(["Stream", "Saved dates (UTC)", "Rows", "Size", "Actions"], rows)] : []));
+    const columns = ["Stream", "Download (UTC)", ...(hasQuality ? ["Data quality"] : []), "Rows", "Actions"];
+    list.replaceChildren(...(rows.length ? [table(columns, rows)] : []));
     pages.replaceChildren();
     if (more) pages.append(button("Load more exports", () => load(more), "link"));
     actionState(busy);
@@ -216,7 +355,7 @@ function createSavedHistory({selection, apply, download, copy, canDelete, delete
     if (enabled && !pending) load();
   }
   function observe(job) {
-    if (panel.hidden || detail || !job || pending || more) return;
+    if (panel.hidden || detail || quality.open || !job || pending || more) return;
     const key = [job.id, job.parts, job.state].join(":");
     if (key === observed) return;
     if (loaded && (job.state !== "running" || Date.now() - updated > 15000)) load();
@@ -224,6 +363,7 @@ function createSavedHistory({selection, apply, download, copy, canDelete, delete
     observed = key;
   }
   function reset() {
+    closeQuality();
     pending?.abort();
     pending = null;
     panel.hidden = coverage.hidden = true;
@@ -239,5 +379,5 @@ function createSavedHistory({selection, apply, download, copy, canDelete, delete
     title.textContent = "Saved on server";
     back.hidden = true;
   }
-  return {open, compare, reset, observe, actionState};
+  return {open, compare, reset, observe, actionState, closeQuality};
 }

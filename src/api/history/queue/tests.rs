@@ -557,7 +557,7 @@ async fn history_recovers_in_place_after_storage_returns() -> anyhow::Result<()>
     let history = Queue::deferred(dir.path())?;
     let app = history_test_app(dir.path(), history.clone()).await?;
     assert!(!history.is_ready());
-    let router = crate::api::router(app.clone(), vec![]);
+    let router = crate::api::router(app.clone(), vec![], vec![]);
     let token = fs::read_to_string(dir.path().join("token"))?;
     let get = async |path: &str, authorized: bool| {
         let mut request = HttpRequest::get(format!("/api/v1{path}"));

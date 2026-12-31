@@ -1,0 +1,40 @@
+[Unit]
+Description=APEX Tickache MCP over private Streamable HTTP
+Wants=tailscaled.service
+After=tailscaled.service apex-tickache.service
+StartLimitIntervalSec=180
+StartLimitBurst=5
+
+[Service]
+Type=exec
+DynamicUser=yes
+WorkingDirectory=/opt/apex-tickache-mcp/current
+EnvironmentFile=/etc/apex-tickache-mcp.env
+ExecStartPre=/usr/bin/env TICKACHE_BIND=${TICKACHE_MCP_HOST}:8787 /usr/local/libexec/apex-tickache-wait-tailnet
+ExecStart=/opt/apex-tickache-mcp/current/venv/bin/python -IB /opt/apex-tickache-mcp/current/mcp/http_server.py --host ${TICKACHE_MCP_HOST} --node ${TICKACHE_MCP_NODE} --port 8788 --api-port 8787
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=90s
+TimeoutStopSec=35s
+NoNewPrivileges=yes
+UMask=0077
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+InaccessiblePaths=-/var/lib/apex-tickache -/var/lib/apex-tickache-exports -/etc/apex-tickache.env
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=
+LockPersonality=yes
+LimitCORE=0
+TasksMax=48
+MemoryMax=256M
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

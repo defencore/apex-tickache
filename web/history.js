@@ -1535,6 +1535,7 @@ const historyGuide = (() => {
   }
   function leave() {
     calendar.close();
+    saved.closeQuality();
     stopPolling();
   }
   async function refreshJobs(force = false) {

@@ -385,6 +385,21 @@ impl Job {
     }
 }
 
+impl super::Queue {
+    pub(in crate::api::history) fn inspection_budget(
+        &self,
+        cancel: tokio_util::sync::CancellationToken,
+        revoked: tokio_util::sync::CancellationToken,
+    ) -> CpuBudget {
+        CpuBudget {
+            last: Instant::now(),
+            budget: self.resources.clone(),
+            job_cancel: revoked,
+            cancel,
+        }
+    }
+}
+
 pub(crate) struct CpuBudget {
     last: Instant,
     budget: Arc<Resources>,

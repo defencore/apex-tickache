@@ -21,6 +21,53 @@ use std::{
 use tokio::{net::TcpListener, signal, sync::mpsc};
 use tokio_util::task::TaskTracker;
 
+// Explicit opt-in for the dashboard served on this node's own Tailscale
+// listener. It does not add any cross-origin permissions.
+fn tailnet_hosts(bind: SocketAddr, name: Option<String>) -> Result<Vec<HeaderValue>> {
+    let Some(name) = name else {
+        return Ok(Vec::new());
+    };
+    ensure!(
+        matches!(bind.ip(), std::net::IpAddr::V4(ip) if u32::from(ip) >> 22 == u32::from(std::net::Ipv4Addr::new(100,64,0,0)) >> 22),
+        "TICKACHE_TAILNET_HOST requires a specific Tailscale IPv4 listener in 100.64.0.0/10"
+    );
+    // Some browsers force HTTPS for single-label addresses.
+    // Accept only the configured node, never a wildcard for its tailnet.
+    let name = name.to_ascii_lowercase();
+    let label = |s: &str| {
+        (1..=63).contains(&s.len())
+            && !s.starts_with('-')
+            && !s.ends_with('-')
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    let node = if let Some((node, tailnet)) = name.split_once('.') {
+        ensure!(
+            tailnet.strip_suffix(".ts.net").is_some_and(label),
+            "Specify the full node.tailnet.ts.net name in TICKACHE_TAILNET_HOST"
+        );
+        node
+    } else {
+        name.as_str()
+    };
+    ensure!(
+        label(node),
+        "Invalid MagicDNS node in TICKACHE_TAILNET_HOST"
+    );
+    let port = if bind.port() == 80 {
+        String::new()
+    } else {
+        format!(":{}", bind.port())
+    };
+    let mut hosts = vec![
+        format!("{node}{port}").parse()?,
+        format!("{}{port}", bind.ip()).parse()?,
+    ];
+    if name != node {
+        hosts.push(format!("{name}{port}").parse()?);
+    }
+    Ok(hosts)
+}
+
 fn origins(bind: SocketAddr) -> Result<Vec<HeaderValue>> {
     let mut allowed = vec![
         format!("http://localhost:{}", bind.port()),
@@ -81,6 +128,7 @@ async fn run(root: PathBuf, bind: SocketAddr, restarting: bool) -> Result<Action
         }
     });
     let origins = origins(bound)?;
+    let private_hosts = tailnet_hosts(bound, env::var("TICKACHE_TAILNET_HOST").ok())?;
     // Validate configuration now. History storage recovery runs separately
     // once the recorder has started and the API can report its progress.
     let history = api::HistoryQueue::deferred(&root)?;
@@ -103,6 +151,7 @@ async fn run(root: PathBuf, bind: SocketAddr, restarting: bool) -> Result<Action
             stop: stop.clone(),
         },
         origins,
+        private_hosts,
     );
     let mut server = tokio::spawn(
         axum::serve(listener, router)
@@ -174,5 +223,48 @@ fn main() -> Result<()> {
             return Ok(());
         }
         restarting = true;
+    }
+}
+
+#[cfg(test)]
+mod tailnet_tests {
+    use super::*;
+    #[test]
+    fn private_dashboard_requires_opt_in_and_a_tailnet_listener() {
+        let bind = "100.64.0.1:8787".parse().unwrap();
+        assert!(tailnet_hosts(bind, None).unwrap().is_empty());
+        let allowed = tailnet_hosts(bind, Some("node".into())).unwrap();
+        assert_eq!(allowed[0], "node:8787");
+        assert_eq!(allowed[1], "100.64.0.1:8787");
+        for addr in [
+            "0.0.0.0:8787",
+            "100.63.255.255:8787",
+            "100.128.0.1:8787",
+            "192.168.0.1:8787",
+        ] {
+            assert!(tailnet_hosts(addr.parse().unwrap(), Some("node".into())).is_err());
+        }
+        for name in [
+            "",
+            "node/path",
+            "node:80",
+            "other.example.org",
+            "node..ts.net",
+            "*.tailnet.ts.net",
+            "node.a.b.ts.net",
+            "node.example.ts.net.invalid",
+        ] {
+            assert!(tailnet_hosts(bind, Some(name.into())).is_err());
+        }
+    }
+
+    #[test]
+    fn private_dashboard_accepts_only_the_named_magicdns_node_and_ip() {
+        let bind = "100.64.0.1:8787".parse().unwrap();
+        let hosts = tailnet_hosts(bind, Some("Node.Example.ts.net".into())).unwrap();
+        assert_eq!(hosts.len(), 3);
+        assert_eq!(hosts[0], "node:8787");
+        assert_eq!(hosts[1], "100.64.0.1:8787");
+        assert_eq!(hosts[2], "node.example.ts.net:8787");
     }
 }

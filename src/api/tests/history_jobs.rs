@@ -1645,3 +1645,85 @@ async fn live_archive_check_detects_an_omitted_trade_and_invalidates_after_clear
     assert_eq!(client.get(&endpoint).await["state"], "stale");
     client.close().await;
 }
+
+#[tokio::test]
+async fn saved_quality_is_separate_from_download_status_and_never_trusts_changed_bytes() {
+    let dir = tempdir().unwrap();
+    let captures: Value =
+        serde_json::from_str(include_str!("../../../web/history-schemas.json")).unwrap();
+    let capture = &captures["binance.futures.kline.samples"]["example"];
+    let bar: Value = serde_json::from_str(capture["row"].as_str().unwrap()).unwrap();
+    let start = bar["open_ms"].as_u64().unwrap();
+    let end = bar["close_ms"].as_u64().unwrap() + 1;
+    let key = format!(
+        "binance-futures-{}-kline-1m-samples-{start}-{end}-v2",
+        capture["symbol"].as_str().unwrap()
+    );
+    let series = dir.path().join("exports").join(&key);
+    save_inventory_row(&series, start, end, &bar, 2);
+    let path = format!("/history/series/{key}/quality");
+    let mut client = Client::open(dir.path()).await;
+    assert_eq!(client.get(&path).await["status"], "unchecked");
+    let report = json_body(client.call(Method::POST, &path, None, 200).await).await;
+    assert_eq!(report["status"], "complete");
+    assert_eq!(report["available"], 1);
+    assert_eq!(report["gaps"], json!([]));
+    let reader = client.issue("/reader-token").await;
+    let admin = std::mem::replace(&mut client.token, reader);
+    assert_eq!(client.get(&path).await, report);
+    client.call(Method::POST, &path, None, 403).await;
+    client.token = admin;
+    client.close().await;
+    let client = Client::open(dir.path()).await;
+    assert_eq!(client.get(&path).await, report);
+    let body = series.join(start.to_string()).join("data.ndjson.gz");
+    let mut bytes = fs::read(&body).unwrap();
+    bytes[4] ^= 1; // gzip header timestamp, same length and decoded rows
+    let replacement = body.with_extension("new");
+    fs::write(&replacement, &bytes).unwrap();
+    fs::rename(replacement, &body).unwrap();
+    assert_eq!(client.get(&path).await["status"], "unchecked");
+    let corrupt = json_body(client.call(Method::POST, &path, None, 200).await).await;
+    assert_eq!(corrupt["status"], "corrupted");
+    let listed = client.get("/history/series").await;
+    assert_eq!(listed["series"][0]["complete"], true);
+    assert_eq!(listed["series"][0]["quality"]["status"], "corrupted");
+    assert_eq!(fs::read(&body).unwrap(), bytes);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn saved_quality_does_not_attribute_unfinished_downloads_to_the_exchange() {
+    let dir = tempdir().unwrap();
+    let captures: Value =
+        serde_json::from_str(include_str!("../../../web/history-schemas.json")).unwrap();
+    let capture = &captures["binance.futures.open_interest.archive"]["example"];
+    let row: Value = serde_json::from_str(capture["row"].as_str().unwrap()).unwrap();
+    let start = row["source_ms"].as_u64().unwrap();
+    let end = start + 600_000;
+    let key = format!(
+        "binance-futures-{}-open_interest-archive-{start}-{end}-v2",
+        capture["symbol"].as_str().unwrap()
+    );
+    let series = dir.path().join("exports").join(&key);
+    save_inventory_row(&series, start, start + 300_000, &row, 2);
+    let client = Client::open(dir.path()).await;
+    let path = format!("/history/series/{key}/quality");
+    let report = json_body(client.call(Method::POST, &path, None, 200).await).await;
+    assert_eq!(report["status"], "unchecked");
+    assert_eq!(report["expected"], 2);
+    assert_eq!(report["coverage_percent"], 50.0);
+    assert_eq!(report["source_missing"], 0);
+    assert_eq!(report["unverified"], 1);
+    assert_eq!(
+        report["gaps"],
+        json!([{"reason":"not_downloaded","from_ms":start+300_000,"to_ms":end,"missing":1}])
+    );
+    assert!(
+        client.get(JOBS).await["jobs"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    client.close().await;
+}

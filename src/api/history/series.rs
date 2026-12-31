@@ -2,6 +2,7 @@
 //! live outside the scratch queue. Their receipts are the resume cursor.
 mod clip;
 mod inventory;
+pub(in crate::api) mod quality;
 mod reuse;
 mod storage;
 
@@ -23,6 +24,7 @@ use tokio::sync::{RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 pub(super) struct Series {
+    inspections: Arc<Semaphore>,
     current: Mutex<Option<Arc<Run>>>,
     scans: Arc<Semaphore>,
     // Serialize removal with admission, catalog scans and opening a file.
@@ -33,6 +35,7 @@ pub(super) struct Series {
 impl Default for Series {
     fn default() -> Self {
         Self {
+            inspections: Arc::new(Semaphore::new(1)),
             current: Mutex::default(),
             scans: Arc::new(Semaphore::new(2)),
             access: Arc::default(),
